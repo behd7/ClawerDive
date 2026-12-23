@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dive-core",
+    "crates/dive-providers",
+    "crates/dive-capture",
+    "crates/dive-windows",
+    "crates/dive-mcp",
+    "crates/dive-safety",
+    "apps/clawerdive",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+fast_image_resize = { version = "6.2", features = ["rayon"] }
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
+windows-capture = "2.0"
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"

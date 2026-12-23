@@ -1,0 +1,11 @@
+[package]
+name = "dive-safety"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dive-core = { path = "../dive-core" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

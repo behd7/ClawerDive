@@ -1,0 +1,9 @@
+# Optional Windows linker acceleration template.
+#
+# `lld-link` was not found on the Phase 0 development machine, so the default
+# MSVC linker (`link.exe` from Visual Studio Build Tools) is used.
+# Enable the snippet below only after confirming that `lld-link` is installed
+# and `cargo build` succeeds with it.
+#
+# [target.x86_64-pc-windows-msvc]
+# linker = "lld-link"

@@ -1,0 +1,17 @@
+[package]
+name = "clawerdive"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dive-capture = { path = "../../crates/dive-capture" }
+dive-core = { path = "../../crates/dive-core" }
+dive-mcp = { path = "../../crates/dive-mcp" }
+dive-providers = { path = "../../crates/dive-providers" }
+dive-safety = { path = "../../crates/dive-safety" }
+dive-windows = { path = "../../crates/dive-windows" }
+tracing.workspace = true
+
+[lints]
+workspace = true

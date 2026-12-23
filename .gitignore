@@ -1,0 +1,22 @@
+# Build artifacts
+/target
+
+# Logs
+*.log
+
+# Local environment / secrets
+.env
+.env.*
+config.local.toml
+*.local.toml
+
+# Temporary captures (screenshots, audio, scratch output)
+/screenshots/
+/captures/
+/tmp/
+*.tmp
+*.png
+*.jpg
+*.jpeg
+*.wav
+*.pcm

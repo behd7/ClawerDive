@@ -1,0 +1,139 @@
+mod bench;
+
+use anyhow::{anyhow, bail, Context, Result};
+
+use dive_core::config::AppConfig;
+use dive_core::logging::init_tracing;
+
+const HELP: &str = "\
+ClawerDive - realtime multimodal desktop assistant (Phase 1A capture pipeline)
+
+USAGE:
+    clawerdive --check-config <path>
+    clawerdive --bench-capture [frames] [--max-width <u32>] [--quality <u8>]
+    clawerdive --help
+
+OPTIONS:
+    --check-config <path>    Load, validate and summarize a configuration file
+    --bench-capture [frames] Windows capture + resize + JPEG benchmark (default frames: 30)
+    --max-width <u32>        Maximum benchmark output width (default: 1280)
+    --quality <u8>           Benchmark JPEG quality, 1..=100 (default: 70)
+    --help                   Print this help message
+";
+
+fn main() -> Result<()> {
+    ensure_workspace_linkage();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(command) = args.first().map(String::as_str) else {
+        print!("{HELP}");
+        return Ok(());
+    };
+
+    match command {
+        "--help" | "-h" => {
+            print!("{HELP}");
+            Ok(())
+        }
+        "--check-config" => {
+            if args.len() != 2 {
+                bail!("--check-config requires exactly one configuration file path\n\n{HELP}");
+            }
+            check_config(&args[1])
+        }
+        "--bench-capture" => {
+            let (frames, max_width, quality) = parse_bench_args(&args[1..])?;
+            bench::run_capture_bench(frames, max_width, quality)
+        }
+        other => bail!("unknown argument `{other}`\n\n{HELP}"),
+    }
+}
+
+fn parse_bench_args(args: &[String]) -> Result<(usize, u32, u8)> {
+    let mut frames: usize = 30;
+    let mut max_width: u32 = 1280;
+    let mut quality: u8 = 70;
+    let mut index = 0;
+
+    if let Some(first) = args.first() {
+        if !first.starts_with("--") {
+            frames = first
+                .parse::<usize>()
+                .with_context(|| format!("invalid frame count `{first}`"))?;
+            index = 1;
+        }
+    }
+
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--max-width" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| anyhow!("--max-width requires a value"))?;
+                max_width = value
+                    .parse::<u32>()
+                    .with_context(|| format!("invalid --max-width value `{value}`"))?;
+                index += 2;
+            }
+            "--quality" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| anyhow!("--quality requires a value"))?;
+                quality = value
+                    .parse::<u8>()
+                    .with_context(|| format!("invalid --quality value `{value}`"))?;
+                index += 2;
+            }
+            other => bail!("unknown argument `{other}`\n\n{HELP}"),
+        }
+    }
+
+    if frames == 0 {
+        bail!("--bench-capture frame count must be greater than 0");
+    }
+    if max_width == 0 {
+        bail!("--max-width must be greater than 0");
+    }
+    if !(1..=100).contains(&quality) {
+        bail!("--quality must be within 1..=100");
+    }
+
+    Ok((frames, max_width, quality))
+}
+
+fn check_config(path: &str) -> Result<()> {
+    init_tracing("info").context("failed to initialize tracing")?;
+    let config = AppConfig::load_from_file(path)
+        .with_context(|| format!("failed to load config `{path}`"))?;
+
+    tracing::info!(
+        mode = config.general.mode.as_str(),
+        realtime_provider = %config.realtime.active_provider,
+        grounding_provider = %config.grounding.active_provider,
+        "configuration loaded and validated"
+    );
+
+    println!("configuration ok");
+    println!("mode = {}", config.general.mode.as_str());
+    println!(
+        "realtime.active_provider = {}",
+        config.realtime.active_provider
+    );
+    println!(
+        "grounding.active_provider = {}",
+        config.grounding.active_provider
+    );
+    Ok(())
+}
+
+/// Reference every workspace library crate so the binary links the whole
+/// dependency tree and any circular dependency fails the build.
+fn ensure_workspace_linkage() {
+    let _ = std::any::type_name::<dive_core::CoreError>();
+    let _ = std::any::type_name::<dive_providers::ProviderError>();
+    let _ = std::any::type_name::<dive_capture::CaptureError>();
+    let _ = std::any::type_name::<dive_windows::WindowsError>();
+    let _ = std::any::type_name::<dive_mcp::McpError>();
+    let _ = std::any::type_name::<dive_safety::SafetyError>();
+}

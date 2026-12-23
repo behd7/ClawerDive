@@ -1,0 +1,40 @@
+[general]
+mode = "drive"                     # "drive" | "ask" | "guide"
+hotkey_toggle = "Ctrl+Shift+Space"
+language = "zh-CN"
+
+[realtime]
+active_provider = "dashscope"
+
+[realtime.providers.dashscope]
+kind = "qwen_omni_realtime"
+workspace_id = "${DASHSCOPE_WORKSPACE_ID}"
+api_key = "${DASHSCOPE_API_KEY}"   # 生产环境由 DPAPI 安全存储接管
+endpoint = "wss://{workspace_id}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime"
+model = "qwen3.8-omni-flash-realtime"
+vad_mode = "semantic_vad"          # "semantic_vad" | "server_vad" | "manual"
+voice = "Cherry"
+
+[grounding]
+active_provider = "dashscope_gui"
+
+[grounding.providers.dashscope_gui]
+kind = "openai_compat_grounding"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+api_key = "${DASHSCOPE_API_KEY}"
+model = "gui-plus"
+coord_scale = 1000
+
+[capture]
+idle_fps = 0.5
+active_fps = 1.5
+verify_delays_ms = [250, 700, 1400]
+stream_max_width = 1280
+grounding_max_width = 1920
+jpeg_quality = 70
+
+[safety]
+double_esc_abort = true
+mouse_override_px = 15
+confirm_high_risk = true
+privacy_window_patterns = ["(?i)1password", "(?i)bitwarden", "(?i)keepass"]

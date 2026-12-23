@@ -1,0 +1,207 @@
+//! Bounded latest-frame stream channel.
+//!
+//! Uses a `tokio::sync::watch` slot so producers never block and consumers
+//! always observe only the newest frame instead of a growing backlog.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use tokio::sync::watch;
+
+use crate::types::CapturedFrame;
+
+/// Factory for a bounded latest-frame channel.
+pub struct LatestFrameChannel;
+
+impl LatestFrameChannel {
+    /// Create a `(LatestFrameSender, LatestFrameReceiver)` pair.
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new() -> (LatestFrameSender, LatestFrameReceiver) {
+        let (tx, rx) = watch::channel::<Option<(u64, Arc<CapturedFrame>)>>(None);
+        let published = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let consumed_seq = Arc::new(AtomicU64::new(0));
+
+        let sender = LatestFrameSender {
+            tx,
+            published,
+            dropped,
+            consumed_seq: Arc::clone(&consumed_seq),
+        };
+        let receiver = LatestFrameReceiver {
+            rx,
+            consumed_seq: Arc::clone(&consumed_seq),
+            last_seen_seq: 0,
+        };
+        (sender, receiver)
+    }
+}
+
+/// Non-blocking publisher for the newest captured frame.
+#[derive(Clone)]
+pub struct LatestFrameSender {
+    tx: watch::Sender<Option<(u64, Arc<CapturedFrame>)>>,
+    published: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
+    consumed_seq: Arc<AtomicU64>,
+}
+
+impl LatestFrameSender {
+    /// Publish a frame, overwriting any unconsumed previous frame.
+    ///
+    /// Never blocks. If the previously published frame had not been consumed
+    /// by [`LatestFrameReceiver::recv_latest`], it is counted as dropped.
+    pub fn publish(&self, frame: CapturedFrame) {
+        let old_seq = self.published.fetch_add(1, Ordering::SeqCst);
+        if old_seq > 0 && old_seq > self.consumed_seq.load(Ordering::SeqCst) {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+        let new_seq = old_seq + 1;
+        self.tx.send_replace(Some((new_seq, Arc::new(frame))));
+    }
+
+    /// Total number of frames passed to [`publish`](Self::publish).
+    pub fn published_frames(&self) -> u64 {
+        self.published.load(Ordering::SeqCst)
+    }
+
+    /// Number of frames superseded before a consumer read them.
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped.load(Ordering::SeqCst)
+    }
+}
+
+/// Receiver that always observes only the latest published frame.
+pub struct LatestFrameReceiver {
+    rx: watch::Receiver<Option<(u64, Arc<CapturedFrame>)>>,
+    consumed_seq: Arc<AtomicU64>,
+    last_seen_seq: u64,
+}
+
+impl LatestFrameReceiver {
+    /// Wait for and return the next unconsumed latest frame.
+    ///
+    /// Returns `None` only when all senders are dropped and no unconsumed
+    /// frame is available. Intermediate frames superseded while waiting are
+    /// skipped. An already-consumed sequence is never returned again.
+    pub async fn recv_latest(&mut self) -> Option<Arc<CapturedFrame>> {
+        loop {
+            {
+                let current = self.rx.borrow_and_update();
+                if let Some((seq, frame)) = current.as_ref() {
+                    if *seq > self.last_seen_seq {
+                        self.last_seen_seq = *seq;
+                        self.consumed_seq.fetch_max(*seq, Ordering::SeqCst);
+                        return Some(Arc::clone(frame));
+                    }
+                }
+            }
+            if self.rx.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{FrameFormat, MonitorBounds};
+
+    fn make_frame(index: u64) -> CapturedFrame {
+        CapturedFrame {
+            bounds: MonitorBounds {
+                origin_x: 0,
+                origin_y: 0,
+                width: 64,
+                height: 48,
+            },
+            format: FrameFormat::Bgra8,
+            captured_at_ms: index,
+            data: index.to_le_bytes().to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn publishing_100_frames_without_consuming_keeps_only_latest() {
+        let (sender, mut receiver) = LatestFrameChannel::new();
+
+        for index in 0..100 {
+            sender.publish(make_frame(index));
+        }
+
+        assert_eq!(sender.published_frames(), 100);
+        assert_eq!(sender.dropped_frames(), 99);
+
+        let latest = receiver.recv_latest().await.expect("a frame is available");
+        assert_eq!(latest.captured_at_ms, 99);
+        assert_eq!(latest.data, 99u64.to_le_bytes());
+        assert_eq!(sender.published_frames(), 100);
+        assert_eq!(sender.dropped_frames(), 99);
+
+        // Once the latest frame is consumed, the next publish must not be
+        // counted as dropped.
+        sender.publish(make_frame(100));
+        assert_eq!(sender.published_frames(), 101);
+        assert_eq!(sender.dropped_frames(), 99);
+
+        let latest = receiver.recv_latest().await.expect("a frame is available");
+        assert_eq!(latest.captured_at_ms, 100);
+    }
+
+    #[tokio::test]
+    async fn recv_latest_waits_for_first_publish() {
+        let (sender, mut receiver) = LatestFrameChannel::new();
+        let publish_task = tokio::spawn(async move {
+            sender.publish(make_frame(7));
+            sender
+        });
+
+        let frame = receiver.recv_latest().await.expect("a frame is available");
+        assert_eq!(frame.captured_at_ms, 7);
+        let sender = publish_task.await.expect("publisher task should finish");
+        assert_eq!(sender.published_frames(), 1);
+        assert_eq!(sender.dropped_frames(), 0);
+    }
+
+    #[tokio::test]
+    async fn recv_latest_never_repeats_consumed_frame_and_wakes_on_next_publish() {
+        use std::time::Duration;
+
+        let (sender, mut receiver) = LatestFrameChannel::new();
+        sender.publish(make_frame(1));
+        let first = receiver.recv_latest().await.expect("first frame");
+        assert_eq!(first.captured_at_ms, 1);
+
+        // With no new publish, recv_latest must keep waiting instead of
+        // immediately returning the already-consumed frame again.
+        let pending = tokio::time::timeout(Duration::from_millis(50), receiver.recv_latest()).await;
+        assert!(
+            pending.is_err(),
+            "recv_latest must not repeat an already-consumed frame"
+        );
+
+        // A subsequent publish must wake the consumer and deliver the new frame.
+        let publisher = sender.clone();
+        let publish_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            publisher.publish(make_frame(2));
+        });
+        let second = tokio::time::timeout(Duration::from_secs(1), receiver.recv_latest())
+            .await
+            .expect("recv_latest should wake after a new publish")
+            .expect("a new frame is available");
+        assert_eq!(second.captured_at_ms, 2);
+        publish_task.await.expect("publisher task should finish");
+
+        // Dropping all senders ends the stream with None.
+        drop(sender);
+        let closed = tokio::time::timeout(Duration::from_secs(1), receiver.recv_latest())
+            .await
+            .expect("recv_latest should return promptly after all senders are dropped");
+        assert!(
+            closed.is_none(),
+            "recv_latest must return None after all senders are dropped"
+        );
+    }
+}
