@@ -11,5 +11,11 @@ dive-mcp = { path = "../../crates/dive-mcp" }
 dive-providers = { path = "../../crates/dive-providers" }
 dive-safety = { path = "../../crates/dive-safety" }
 dive-windows = { path = "../../crates/dive-windows" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "signal"] }
 tracing.workspace = true
 tokio-util.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true

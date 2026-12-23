@@ -1,0 +1,443 @@
+//! Interactive CLI (`--run-cli`) for the Phase 1D end-to-end session engine.
+
+use std::io::{self, Write};
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Context, Result};
+use dive_core::config::{AppConfig, ExecutionMode};
+use dive_core::events::RuntimeEvent;
+use dive_core::logging::init_tracing;
+use dive_providers::realtime::{RealtimeModality, RealtimeProvider, RealtimeSessionConfig};
+use dive_providers::{BoxFuture, DashScopeRealtimeProvider};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::runtime::{
+    core_tool_definitions, ConfirmationHandler, EngineDependencies, EngineOptions, SessionEngine,
+};
+
+/// Options parsed from `--run-cli`.
+#[derive(Debug, Clone)]
+pub struct RunCliOptions {
+    pub config_path: String,
+    pub text_only: bool,
+    pub dry_run: bool,
+    pub no_capture: bool,
+}
+
+const DEFAULT_SYSTEM_PROMPT: &str = "\
+你是 ClawerDive，一个运行在 Windows 桌面上的实时多模态助手。你可以看到当前屏幕画面，并可使用 8 个桌面工具：desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、system_open_app、system_clipboard、system_shell。\
+工作原则：\
+1. 优先使用只读的 L0 工具（desktop_inspect_ui、desktop_scroll、system_clipboard 读取、system_open_app）；点击或输入前先用 desktop_inspect_ui 核对控件名称或 automation_id，避免盲点，无法从 UI 树找到目标时才使用 approx_xy。\
+2. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发用户确认；不要尝试绕过。\
+3. 若工具返回 elevation_required（目标窗口权限高于当前程序）或 user_rejected（用户拒绝高风险操作），必须如实告知用户并停止重复尝试。\
+4. 回复简明清晰，操作完成后说明结果。";
+
+/// Entry point for `--run-cli`.
+pub fn run(options: RunCliOptions) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("failed to build Tokio runtime")?;
+        runtime.block_on(run_async(options))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = options;
+        bail!("--run-cli is only supported on Windows (Unsupported)")
+    }
+}
+
+struct PendingConfirmation {
+    tool_name: String,
+    summary: String,
+    reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+struct ChannelConfirmationHandler {
+    tx: mpsc::Sender<PendingConfirmation>,
+}
+
+impl ConfirmationHandler for ChannelConfirmationHandler {
+    fn confirm<'a>(&'a self, tool_name: &'a str, summary: &'a str) -> BoxFuture<'a, bool> {
+        let tool_name = tool_name.to_owned();
+        let summary = summary.to_owned();
+        let tx = self.tx.clone();
+        Box::pin(async move {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            if tx
+                .send(PendingConfirmation {
+                    tool_name,
+                    summary,
+                    reply: reply_tx,
+                })
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            reply_rx.await.unwrap_or(false)
+        })
+    }
+}
+
+type SharedLines = Arc<tokio::sync::Mutex<mpsc::Receiver<String>>>;
+
+async fn next_line(lines: &SharedLines) -> Option<String> {
+    let mut guard = lines.lock().await;
+    guard.recv().await
+}
+
+fn out_inline(text: &str) {
+    let mut stdout = io::stdout();
+    let _ = write!(stdout, "{text}");
+    let _ = stdout.flush();
+}
+
+fn out_line(text: &str) {
+    let mut stdout = io::stdout();
+    let _ = writeln!(stdout, "{text}");
+    let _ = stdout.flush();
+}
+
+fn err_line(text: &str) {
+    let mut stderr = io::stderr();
+    let _ = writeln!(stderr, "{text}");
+}
+
+fn parse_mode(raw: &str) -> Option<ExecutionMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "drive" => Some(ExecutionMode::Drive),
+        "ask" => Some(ExecutionMode::Ask),
+        "guide" => Some(ExecutionMode::Guide),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn run_async(options: RunCliOptions) -> Result<()> {
+    init_tracing("info").context("failed to initialize tracing")?;
+    let config = AppConfig::load_from_file(&options.config_path)
+        .with_context(|| format!("failed to load config `{}`", options.config_path))?;
+    let provider_name = config.realtime.active_provider.clone();
+    let provider_config = config
+        .realtime
+        .providers
+        .get(&provider_name)
+        .cloned()
+        .ok_or_else(|| anyhow!("active realtime provider `{provider_name}` is not configured"))?;
+    if provider_config.kind != "qwen_omni_realtime" {
+        bail!(
+            "unsupported realtime provider kind `{}` for --run-cli",
+            provider_config.kind
+        );
+    }
+
+    let modalities = if options.text_only {
+        vec![RealtimeModality::Text]
+    } else {
+        vec![RealtimeModality::Text, RealtimeModality::Audio]
+    };
+    let session = RealtimeSessionConfig {
+        modalities,
+        instructions: Some(DEFAULT_SYSTEM_PROMPT.to_owned()),
+        voice: if provider_config.voice.trim().is_empty() {
+            None
+        } else {
+            Some(provider_config.voice.clone())
+        },
+        input_audio_format: Some("pcm".to_owned()),
+        vad_mode: provider_config.vad_mode,
+        tools: core_tool_definitions(),
+    };
+    let provider = Arc::new(DashScopeRealtimeProvider::new(
+        provider_name.clone(),
+        provider_config,
+    ));
+
+    out_line("ClawerDive CLI starting");
+    out_line(&format!("  provider: {provider_name}"));
+    out_line(&format!("  model: {}", provider.model_name()));
+    out_line(&format!("  mode: {}", config.general.mode.as_str()));
+    out_line(&format!(
+        "  capture: {}",
+        if options.no_capture {
+            "disabled"
+        } else {
+            "enabled"
+        }
+    ));
+    out_line(&format!("  dry_run: {}", options.dry_run));
+    out_line(&format!(
+        "  modalities: {}",
+        if options.text_only {
+            "text"
+        } else {
+            "text+audio"
+        }
+    ));
+
+    let parts = crate::runtime::win_adapter::build_runtime_parts(
+        &config,
+        options.dry_run,
+        options.no_capture,
+    )
+    .map_err(|error| anyhow!("{error}"))
+    .context("failed to assemble Windows runtime")?;
+    let mut capture_guard = parts.capture_guard;
+
+    let (line_tx, line_rx) = mpsc::channel::<String>(16);
+    let lines: SharedLines = Arc::new(tokio::sync::Mutex::new(line_rx));
+    let stdin_handle = tokio::spawn(async move {
+        let mut reader = BufReader::new(tokio::io::stdin());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let value = line.trim_end_matches(['\r', '\n']).to_owned();
+                    if line_tx.send(value).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let (confirm_tx, mut confirm_rx) = mpsc::channel::<PendingConfirmation>(4);
+    let confirmation: Arc<dyn ConfirmationHandler> =
+        Arc::new(ChannelConfirmationHandler { tx: confirm_tx });
+    let dependencies = EngineDependencies {
+        executor: parts.executor,
+        confirmation,
+        kill_switch_factory: parts.kill_switch_factory,
+        frames: parts.frames,
+        force_encode: parts.force_encode,
+    };
+    let engine_options = EngineOptions {
+        mode: config.general.mode,
+        confirm_high_risk: config.safety.confirm_high_risk,
+        idle_fps: config.capture.idle_fps,
+    };
+    let mut engine = SessionEngine::start(
+        provider.as_ref() as &dyn RealtimeProvider,
+        session,
+        dependencies,
+        engine_options,
+    )
+    .await
+    .context("failed to start session engine")?;
+
+    let mut event_rx = engine.subscribe_events();
+    let event_shutdown = CancellationToken::new();
+    let event_shutdown_task = event_shutdown.clone();
+    let event_task = tokio::spawn(async move {
+        let mut printing_text = false;
+        loop {
+            tokio::select! {
+                _ = event_shutdown_task.cancelled() => break,
+                event = event_rx.recv() => {
+                    match event {
+                        Ok(RuntimeEvent::AssistantTextDelta { text }) => {
+                            out_inline(&text);
+                            printing_text = true;
+                        }
+                        Ok(RuntimeEvent::AssistantTextDone { text }) => {
+                            if !printing_text && !text.is_empty() {
+                                out_inline(&text);
+                            }
+                            out_line("");
+                            printing_text = false;
+                        }
+                        Ok(RuntimeEvent::ToolStarted { action_id, tool_name, .. }) => {
+                            if printing_text {
+                                out_line("");
+                                printing_text = false;
+                            }
+                            out_line(&format!("[tool] {tool_name} started (action {action_id})"));
+                        }
+                        Ok(RuntimeEvent::ToolFinished { action_id, tool_name, success, elapsed_ms, .. }) => {
+                            let verdict = if success { "ok" } else { "failed" };
+                            out_line(&format!(
+                                "[tool] {tool_name} {verdict} (action {action_id}, {elapsed_ms} ms)"
+                            ));
+                        }
+                        Ok(RuntimeEvent::Aborted { reason }) => {
+                            out_line(&format!("[aborted] {reason}"));
+                            printing_text = false;
+                        }
+                        Ok(RuntimeEvent::ProviderError { message }) => {
+                            err_line(&format!("[provider error] {message}"));
+                        }
+                        Ok(RuntimeEvent::ConfirmationRequested { .. })
+                        | Ok(RuntimeEvent::StateChanged { .. })
+                        | Ok(RuntimeEvent::SessionStopped) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    out_line("Type text and press Enter. Commands: /quit, /abort, /mode drive|ask|guide");
+    let mut pending_mode: Option<ExecutionMode> = None;
+    let mut shutdown_requested = false;
+
+    'outer: loop {
+        if let Some(mode) = pending_mode.take() {
+            engine.set_mode(mode);
+        }
+        out_inline(&format!("\n[{}] > ", engine.mode().as_str()));
+        let line = tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                shutdown_requested = true;
+                None
+            }
+            line = next_line(&lines) => line,
+        };
+        let Some(line) = line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed {
+            "/quit" | "/exit" => break,
+            "/abort" => out_line("(no active turn to abort)"),
+            _ if trimmed.starts_with("/mode") => {
+                let arg = trimmed.trim_start_matches("/mode").trim();
+                match parse_mode(arg) {
+                    Some(mode) => {
+                        engine.set_mode(mode);
+                        out_line(&format!("mode = {}", mode.as_str()));
+                    }
+                    None => out_line("usage: /mode drive|ask|guide"),
+                }
+            }
+            _ => {
+                let text = trimmed.to_owned();
+                let turn_abort = engine.abort_handle();
+                let mut turn = Box::pin(engine.handle_user_text(&text));
+                let mut pending_confirmation: Option<PendingConfirmation> = None;
+
+                loop {
+                    if let Some(request) = pending_confirmation.take() {
+                        out_inline(&format!(
+                            "\n[确认高危操作] {} : {} 是否允许？(y/N): ",
+                            request.tool_name, request.summary
+                        ));
+                        tokio::select! {
+                            result = &mut turn => {
+                                let _ = request.reply.send(false);
+                                match result {
+                                    Ok(()) => {}
+                                    Err(error) => err_line(&format!("[turn error] {error}")),
+                                }
+                                break;
+                            }
+                            _ = tokio::signal::ctrl_c() => {
+                                let _ = request.reply.send(false);
+                                turn_abort.cancel();
+                                shutdown_requested = true;
+                            }
+                            line = next_line(&lines) => {
+                                let answer = line.unwrap_or_default();
+                                let lower = answer.trim().to_ascii_lowercase();
+                                if answer.trim() == "/abort" {
+                                    turn_abort.cancel();
+                                }
+                                if answer.trim() == "/quit" || answer.trim() == "/exit" {
+                                    turn_abort.cancel();
+                                    shutdown_requested = true;
+                                }
+                                let allowed = matches!(lower.as_str(), "y" | "yes");
+                                let _ = request.reply.send(allowed);
+                            }
+                        }
+                        continue;
+                    }
+
+                    tokio::select! {
+                        result = &mut turn => {
+                            match result {
+                                Ok(()) => {}
+                                Err(error) => err_line(&format!("[turn error] {error}")),
+                            }
+                            break;
+                        }
+                        Some(request) = confirm_rx.recv() => {
+                            pending_confirmation = Some(request);
+                        }
+                        line = next_line(&lines) => {
+                            let Some(line) = line else {
+                                turn_abort.cancel();
+                                shutdown_requested = true;
+                                continue;
+                            };
+                            let command = line.trim();
+                            if command.is_empty() {
+                                continue;
+                            }
+                            match command {
+                                "/abort" => {
+                                    out_line("[abort] cancelling current turn...");
+                                    turn_abort.cancel();
+                                }
+                                "/quit" | "/exit" => {
+                                    turn_abort.cancel();
+                                    shutdown_requested = true;
+                                }
+                                _ if command.starts_with("/mode") => {
+                                    let arg = command.trim_start_matches("/mode").trim();
+                                    match parse_mode(arg) {
+                                        Some(mode) => {
+                                            pending_mode = Some(mode);
+                                            out_line(&format!(
+                                                "mode will change to {} after current turn",
+                                                mode.as_str()
+                                            ));
+                                        }
+                                        None => out_line("usage: /mode drive|ask|guide"),
+                                    }
+                                }
+                                _ => {
+                                    let preview: String = command.chars().take(40).collect();
+                                    out_line(&format!(
+                                        "(busy with current turn; ignored `{preview}`; use /abort to cancel)"
+                                    ));
+                                }
+                            }
+                        }
+                        _ = tokio::signal::ctrl_c() => {
+                            out_line("[ctrl-c] stopping...");
+                            turn_abort.cancel();
+                            shutdown_requested = true;
+                        }
+                    }
+                }
+                if shutdown_requested {
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    event_shutdown.cancel();
+    let _ = event_task.await;
+    let shutdown_result = engine.shutdown().await;
+    if let Some(guard) = capture_guard.as_mut() {
+        if let Err(error) = guard.stop() {
+            err_line(&format!("[capture stop error] {error}"));
+        }
+    }
+    stdin_handle.abort();
+    shutdown_result.context("failed to shut down session engine")?;
+    out_line("bye.");
+    Ok(())
+}

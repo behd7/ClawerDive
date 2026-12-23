@@ -4,4 +4,4 @@ pub mod error;
 pub mod risk;
 
 pub use error::SafetyError;
-pub use risk::{evaluate, GateDecision, RiskLevel};
+pub use risk::{classify_tool_action, evaluate, GateDecision, RiskLevel};

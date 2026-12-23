@@ -1,0 +1,383 @@
+//! Windows runtime adapter assembling capture, Win32 tools and kill switch.
+
+use std::io::{ErrorKind, Read};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use dive_capture::pipeline::{EncodeOptions, FrameProcessor};
+use dive_capture::stream::LatestFrameChannel;
+use dive_capture::windows_backend::{
+    CaptureEvent, CaptureEventHandler, CaptureSession, CaptureStreamOptions, WindowsFrameSource,
+};
+use dive_capture::{FrameSource, LatestFrameReceiver, LatestFrameSender};
+use dive_core::config::AppConfig;
+use dive_windows::kill_switch::KillSwitchConfig;
+use dive_windows::win32::clipboard::Win32Clipboard;
+use dive_windows::win32::dpi::{try_enable_per_monitor_v2_dpi, virtual_desktop_rect};
+use dive_windows::win32::hook::Win32KillSwitch;
+use dive_windows::win32::input::Win32InputController;
+use dive_windows::win32::uia::Win32UiaProvider;
+use dive_windows::{MonitorRect, WindowsError};
+use tokio_util::sync::CancellationToken;
+use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+use super::engine::{KillSwitch, KillSwitchFactory};
+use super::executor::{DesktopToolExecutor, ShellOutput, SystemToolRunner};
+
+const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
+const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Windows-only real `SystemToolRunner` using `Command` and PowerShell.
+#[derive(Debug, Default)]
+pub struct Win32SystemRunner;
+
+fn wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn shell_execute_open(target: &str, args: &[String]) -> Result<(), WindowsError> {
+    let operation = wide_null("open");
+    let file = wide_null(target);
+    let parameters = if args.is_empty() {
+        None
+    } else {
+        Some(wide_null(&args.join(" ")))
+    };
+    let parameters_ptr = parameters
+        .as_ref()
+        .map_or(PCWSTR::null(), |value| PCWSTR::from_raw(value.as_ptr()));
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR::from_raw(operation.as_ptr()),
+            PCWSTR::from_raw(file.as_ptr()),
+            parameters_ptr,
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code <= 32 {
+        Err(WindowsError::Platform(format!(
+            "ShellExecuteW failed to open `{target}` (code {code})"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+impl SystemToolRunner for Win32SystemRunner {
+    fn open_app(&self, name_or_path: &str, args: &[String]) -> Result<(), WindowsError> {
+        let lower = name_or_path.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return shell_execute_open(name_or_path, args);
+        }
+        match Command::new(name_or_path)
+            .args(args)
+            .stdin(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                shell_execute_open(name_or_path, args)
+            }
+            Err(error) => Err(WindowsError::Platform(format!(
+                "failed to open `{name_or_path}`: {error}"
+            ))),
+        }
+    }
+
+    fn run_shell(&self, command: &str, cwd: Option<&str>) -> Result<ShellOutput, WindowsError> {
+        let mut child_command = Command::new("powershell.exe");
+        child_command
+            .args(["-NoProfile", "-NonInteractive", "-Command", command])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = cwd {
+            child_command.current_dir(dir);
+        }
+
+        let mut child = child_command.spawn().map_err(|error| {
+            WindowsError::Platform(format!("failed to spawn powershell.exe: {error}"))
+        })?;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buffer);
+            }
+            buffer
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buffer);
+            }
+            buffer
+        });
+
+        let deadline = Instant::now() + SHELL_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(SHELL_POLL_INTERVAL);
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+        let Some(status) = status else {
+            return Err(WindowsError::Platform(format!(
+                "PowerShell command timed out after {}s",
+                SHELL_TIMEOUT.as_secs()
+            )));
+        };
+        Ok(ShellOutput {
+            exit_code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        })
+    }
+}
+
+struct Win32KillSwitchHandle {
+    token: CancellationToken,
+    switch: Mutex<Option<Win32KillSwitch>>,
+}
+
+impl Win32KillSwitchHandle {
+    fn new(token: CancellationToken, switch: Win32KillSwitch) -> Self {
+        Self {
+            token,
+            switch: Mutex::new(Some(switch)),
+        }
+    }
+}
+
+impl KillSwitch for Win32KillSwitchHandle {
+    fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+
+    fn arm(&self) {
+        if let Ok(guard) = self.switch.lock() {
+            if let Some(switch) = guard.as_ref() {
+                switch.arm();
+            }
+        }
+    }
+
+    fn disarm(&self) {
+        if let Ok(guard) = self.switch.lock() {
+            if let Some(switch) = guard.as_ref() {
+                switch.disarm();
+            }
+        }
+    }
+
+    fn stop(&self) {
+        if let Ok(mut guard) = self.switch.lock() {
+            if let Some(switch) = guard.take() {
+                let _ = switch.stop();
+            }
+        }
+    }
+}
+
+impl Drop for Win32KillSwitchHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Factory creating fresh `Win32KillSwitch` instances with new tokens.
+#[derive(Debug, Clone)]
+pub struct Win32KillSwitchFactory {
+    config: KillSwitchConfig,
+}
+
+impl Win32KillSwitchFactory {
+    pub fn new(config: KillSwitchConfig) -> Self {
+        Self { config }
+    }
+}
+
+impl KillSwitchFactory for Win32KillSwitchFactory {
+    fn create(&self) -> Result<Box<dyn KillSwitch>, String> {
+        let token = CancellationToken::new();
+        let switch = Win32KillSwitch::start(self.config, token.clone())
+            .map_err(|error| error.to_string())?;
+        Ok(Box::new(Win32KillSwitchHandle::new(token, switch)))
+    }
+}
+
+/// Guard that stops the capture session/thread on drop.
+pub struct WindowsCaptureGuard {
+    session: Option<CaptureSession>,
+}
+
+impl WindowsCaptureGuard {
+    /// Stop capture and join the capture worker thread.
+    pub fn stop(&mut self) -> Result<(), String> {
+        if let Some(session) = self.session.take() {
+            session.stop().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WindowsCaptureGuard {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+struct CaptureEncodeHandler {
+    processor: FrameProcessor,
+    options: EncodeOptions,
+    sender: LatestFrameSender,
+    min_encode_interval: Duration,
+    last_encoded_at: Option<Instant>,
+    force_encode: Arc<AtomicBool>,
+}
+
+impl CaptureEventHandler for CaptureEncodeHandler {
+    fn on_capture_event(&mut self, event: CaptureEvent<'_>) {
+        let force = self.force_encode.swap(false, Ordering::AcqRel);
+        if !force {
+            if let Some(last) = self.last_encoded_at {
+                if last.elapsed() < self.min_encode_interval {
+                    return;
+                }
+            }
+        }
+        self.last_encoded_at = Some(Instant::now());
+        match self.processor.process_to_jpeg(event.frame, self.options) {
+            Ok(encoded) => self.sender.publish(encoded.frame),
+            Err(error) => {
+                tracing::warn!(%error, "capture frame encode failed");
+            }
+        }
+    }
+}
+
+/// Assembled Windows runtime pieces for the CLI session engine.
+pub struct WindowsRuntimeParts {
+    pub executor: Arc<DesktopToolExecutor>,
+    pub kill_switch_factory: Arc<dyn KillSwitchFactory>,
+    pub frames: Option<LatestFrameReceiver>,
+    pub capture_guard: Option<WindowsCaptureGuard>,
+    pub force_encode: Option<Arc<AtomicBool>>,
+}
+
+fn start_capture_pipeline(
+    config: &AppConfig,
+) -> Result<(LatestFrameReceiver, WindowsCaptureGuard, Arc<AtomicBool>), String> {
+    let (sender, receiver) = LatestFrameChannel::new();
+    let options = EncodeOptions {
+        max_width: config.capture.stream_max_width,
+        jpeg_quality: config.capture.jpeg_quality,
+    };
+    let min_encode_interval =
+        Duration::from_secs_f64((1.0 / config.capture.active_fps.max(1.0)).clamp(0.1, 1.0));
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let handler = CaptureEncodeHandler {
+        processor: FrameProcessor::new(),
+        options,
+        sender,
+        min_encode_interval,
+        last_encoded_at: None,
+        force_encode: Arc::clone(&force_encode),
+    };
+    let stream_options = CaptureStreamOptions {
+        warmup_frames: 2,
+        max_frames: None,
+        poll_timeout_ms: 16,
+        emit_cached_on_timeout: true,
+    };
+    let session = CaptureSession::start(0, stream_options, handler)
+        .map_err(|error| format!("failed to start screen capture: {error}"))?;
+    Ok((
+        receiver,
+        WindowsCaptureGuard {
+            session: Some(session),
+        },
+        force_encode,
+    ))
+}
+
+/// Build Windows tools, kill-switch factory and optional latest-frame capture.
+pub fn build_runtime_parts(
+    config: &AppConfig,
+    dry_run: bool,
+    no_capture: bool,
+) -> Result<WindowsRuntimeParts, String> {
+    try_enable_per_monitor_v2_dpi().map_err(|error| error.to_string())?;
+    let source = WindowsFrameSource::new();
+    let monitor = match source.list_monitors() {
+        Ok(monitors) if !monitors.is_empty() => {
+            let first = monitors[0];
+            MonitorRect {
+                origin_x: first.origin_x,
+                origin_y: first.origin_y,
+                width: first.width,
+                height: first.height,
+            }
+        }
+        _ => {
+            let desktop = virtual_desktop_rect().map_err(|error| error.to_string())?;
+            MonitorRect {
+                origin_x: desktop.left,
+                origin_y: desktop.top,
+                width: desktop.width,
+                height: desktop.height,
+            }
+        }
+    };
+    let executor = Arc::new(DesktopToolExecutor::new(
+        Box::new(Win32InputController::new()),
+        Arc::new(Win32UiaProvider),
+        Arc::new(Win32Clipboard),
+        Arc::new(Win32SystemRunner),
+        monitor,
+        dry_run,
+    ));
+    let kill_config = KillSwitchConfig {
+        mouse_override_px: config.safety.mouse_override_px,
+        double_esc_abort: config.safety.double_esc_abort,
+        double_esc_window_ms: 1000,
+    };
+    let kill_switch_factory: Arc<dyn KillSwitchFactory> =
+        Arc::new(Win32KillSwitchFactory::new(kill_config));
+    let (frames, capture_guard, force_encode) = if no_capture {
+        (None, None, None)
+    } else {
+        let (receiver, guard, force) = start_capture_pipeline(config)?;
+        (Some(receiver), Some(guard), Some(force))
+    };
+    Ok(WindowsRuntimeParts {
+        executor,
+        kill_switch_factory,
+        frames,
+        capture_guard,
+        force_encode,
+    })
+}

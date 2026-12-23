@@ -5,11 +5,13 @@
 
 pub mod config;
 pub mod error;
+pub mod events;
 pub mod logging;
 pub mod secret;
 pub mod state;
 
 pub use config::AppConfig;
 pub use error::CoreError;
+pub use events::{ActionId, ActionIdGenerator, EventBus, RuntimeEvent, DEFAULT_EVENT_BUS_CAPACITY};
 pub use secret::SecretString;
 pub use state::{SessionState, SessionStateMachine};

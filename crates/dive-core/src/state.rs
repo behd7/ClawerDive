@@ -46,7 +46,7 @@ impl SessionState {
         match (self, next) {
             (Self::Idle, Self::Listening) => true,
             (Self::Listening, Self::Thinking | Self::Idle) => true,
-            (Self::Thinking, Self::ToolRouting) => true,
+            (Self::Thinking, Self::ToolRouting | Self::Listening) => true,
             (Self::ToolRouting, Self::Grounding | Self::Confirming | Self::Acting) => true,
             (Self::Grounding, Self::Confirming | Self::Acting) => true,
             (Self::Confirming, Self::Acting | Self::Listening) => true,
@@ -123,6 +123,15 @@ mod tests {
         SessionState::Acting,
         SessionState::Verifying,
     ];
+
+    #[test]
+    fn allows_thinking_to_listening_for_direct_reply() {
+        let mut machine = SessionStateMachine::with_state(SessionState::Thinking);
+        machine
+            .transition_to(SessionState::Listening)
+            .expect("Thinking -> Listening should be legal");
+        assert_eq!(machine.state(), SessionState::Listening);
+    }
 
     #[test]
     fn follows_happy_path_transitions() {

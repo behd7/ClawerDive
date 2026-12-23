@@ -1,0 +1,715 @@
+//! Phase 1 core desktop tool definitions and argument parsing.
+
+use dive_providers::realtime::{FunctionCallRequest, ToolDefinition};
+use dive_windows::{
+    parse_hotkey_tokens, MouseButton, NormalizedPoint, ScrollDirection, VirtualKey,
+};
+use serde_json::{json, Map, Value};
+
+/// Clipboard actions supported by `system_clipboard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardAction {
+    Read,
+    Write,
+}
+
+impl ClipboardAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+/// Strongly typed Phase 1 desktop primitive call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DesktopToolCall {
+    DesktopClick {
+        target: Option<String>,
+        button: MouseButton,
+        approx_xy: Option<NormalizedPoint>,
+    },
+    DesktopType {
+        text: String,
+        target: Option<String>,
+        press_enter: bool,
+        clear_first: bool,
+    },
+    DesktopHotkey {
+        keys: Vec<VirtualKey>,
+    },
+    DesktopScroll {
+        direction: ScrollDirection,
+        amount: i32,
+        target: Option<String>,
+    },
+    DesktopInspectUi {
+        limit: usize,
+    },
+    SystemOpenApp {
+        name_or_path: String,
+        args: Vec<String>,
+    },
+    SystemClipboard {
+        action: ClipboardAction,
+        text: Option<String>,
+    },
+    SystemShell {
+        command: String,
+        cwd: Option<String>,
+    },
+}
+
+impl DesktopToolCall {
+    /// Stable wire tool name.
+    pub fn tool_name(&self) -> &'static str {
+        match self {
+            Self::DesktopClick { .. } => "desktop_click",
+            Self::DesktopType { .. } => "desktop_type",
+            Self::DesktopHotkey { .. } => "desktop_hotkey",
+            Self::DesktopScroll { .. } => "desktop_scroll",
+            Self::DesktopInspectUi { .. } => "desktop_inspect_ui",
+            Self::SystemOpenApp { .. } => "system_open_app",
+            Self::SystemClipboard { .. } => "system_clipboard",
+            Self::SystemShell { .. } => "system_shell",
+        }
+    }
+
+    /// Subject used by the risk classifier.
+    pub fn classification_target(&self) -> Option<&str> {
+        match self {
+            Self::DesktopClick { target, .. } => target.as_deref(),
+            Self::DesktopType { target, .. } => target.as_deref(),
+            Self::DesktopHotkey { .. } => None,
+            Self::DesktopScroll { target, .. } => target.as_deref(),
+            Self::DesktopInspectUi { .. } => None,
+            Self::SystemOpenApp { name_or_path, .. } => Some(name_or_path.as_str()),
+            Self::SystemClipboard { action, .. } => Some(action.as_str()),
+            Self::SystemShell { command, .. } => Some(command.as_str()),
+        }
+    }
+
+    /// Short human-readable summary for confirmation prompts and logs.
+    pub fn summary(&self) -> String {
+        let raw = match self {
+            Self::DesktopClick {
+                target,
+                button,
+                approx_xy,
+            } => {
+                let where_text = target
+                    .as_deref()
+                    .map(|value| format!("target={value:?}"))
+                    .or_else(|| {
+                        approx_xy.map(|point| format!("approx_xy=({:.0},{:.0})", point.x, point.y))
+                    })
+                    .unwrap_or_else(|| "no target".to_owned());
+                format!("desktop_click {where_text} button={button:?}")
+            }
+            Self::DesktopType {
+                text,
+                target,
+                press_enter,
+                clear_first,
+            } => format!(
+                "desktop_type text_len={} target={:?} press_enter={press_enter} clear_first={clear_first}",
+                text.chars().count(),
+                target
+            ),
+            Self::DesktopHotkey { keys } => {
+                format!("desktop_hotkey keys={} (count={})", key_names(keys), keys.len())
+            }
+            Self::DesktopScroll {
+                direction,
+                amount,
+                target,
+            } => format!(
+                "desktop_scroll direction={direction:?} amount={amount} target={target:?}"
+            ),
+            Self::DesktopInspectUi { limit } => format!("desktop_inspect_ui limit={limit}"),
+            Self::SystemOpenApp { name_or_path, args } => {
+                format!("system_open_app name_or_path={name_or_path:?} args={args:?}")
+            }
+            Self::SystemClipboard { action, text } => format!(
+                "system_clipboard action={} text_len={}",
+                action.as_str(),
+                text.as_ref().map(|value| value.chars().count()).unwrap_or(0)
+            ),
+            Self::SystemShell { command, cwd } => {
+                format!("system_shell command={command:?} cwd={cwd:?}")
+            }
+        };
+        truncate_text(&raw, 300)
+    }
+}
+
+fn truncate_text(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+fn key_names(keys: &[VirtualKey]) -> String {
+    keys.iter()
+        .map(|key| match key {
+            VirtualKey::Ctrl => "ctrl".to_owned(),
+            VirtualKey::Alt => "alt".to_owned(),
+            VirtualKey::Shift => "shift".to_owned(),
+            VirtualKey::Win => "win".to_owned(),
+            VirtualKey::Enter => "enter".to_owned(),
+            VirtualKey::Escape => "esc".to_owned(),
+            VirtualKey::Tab => "tab".to_owned(),
+            VirtualKey::Backspace => "backspace".to_owned(),
+            VirtualKey::Delete => "delete".to_owned(),
+            VirtualKey::Space => "space".to_owned(),
+            VirtualKey::Up => "up".to_owned(),
+            VirtualKey::Down => "down".to_owned(),
+            VirtualKey::Left => "left".to_owned(),
+            VirtualKey::Right => "right".to_owned(),
+            VirtualKey::F1 => "f1".to_owned(),
+            VirtualKey::F2 => "f2".to_owned(),
+            VirtualKey::F3 => "f3".to_owned(),
+            VirtualKey::F4 => "f4".to_owned(),
+            VirtualKey::F5 => "f5".to_owned(),
+            VirtualKey::F6 => "f6".to_owned(),
+            VirtualKey::F7 => "f7".to_owned(),
+            VirtualKey::F8 => "f8".to_owned(),
+            VirtualKey::F9 => "f9".to_owned(),
+            VirtualKey::F10 => "f10".to_owned(),
+            VirtualKey::F11 => "f11".to_owned(),
+            VirtualKey::F12 => "f12".to_owned(),
+            VirtualKey::Letter(letter) => letter.to_ascii_lowercase().to_string(),
+            VirtualKey::Digit(digit) => digit.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Tool definitions registered on every Phase 1 realtime session.
+pub fn core_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "desktop_click".to_owned(),
+            description: "Click a UI control identified by semantic target or normalized approximate coordinates."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Visible control name or automation id."},
+                    "button": {"type": "string", "enum": ["left", "right", "double"], "default": "left"},
+                    "approx_xy": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Normalized [0,1000] fallback coordinates."
+                    }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "desktop_type".to_owned(),
+            description: "Type Unicode text, optionally focusing a target control first."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "target": {"type": "string"},
+                    "press_enter": {"type": "boolean", "default": false},
+                    "clear_first": {"type": "boolean", "default": false}
+                },
+                "required": ["text"]
+            }),
+        },
+        ToolDefinition {
+            name: "desktop_hotkey".to_owned(),
+            description: "Send a keyboard shortcut combination, for example [\"ctrl\", \"s\"]."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "keys": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1
+                    }
+                },
+                "required": ["keys"]
+            }),
+        },
+        ToolDefinition {
+            name: "desktop_scroll".to_owned(),
+            description: "Scroll a target area or the current focus."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                    "amount": {"type": "integer", "minimum": 1, "default": 3},
+                    "target": {"type": "string"}
+                },
+                "required": ["direction"]
+            }),
+        },
+        ToolDefinition {
+            name: "desktop_inspect_ui".to_owned(),
+            description: "Read a bounded UI Automation snapshot of the foreground window."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 150, "default": 50}
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "system_open_app".to_owned(),
+            description: "Open an application or document by executable name or path."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name_or_path": {"type": "string"},
+                    "args": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["name_or_path"]
+            }),
+        },
+        ToolDefinition {
+            name: "system_clipboard".to_owned(),
+            description: "Read or write the Windows clipboard text."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["read", "write"]},
+                    "text": {"type": "string"}
+                },
+                "required": ["action"]
+            }),
+        },
+        ToolDefinition {
+            name: "system_shell".to_owned(),
+            description: "Run a PowerShell command with a timeout; destructive commands require confirmation."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "cwd": {"type": "string"}
+                },
+                "required": ["command"]
+            }),
+        },
+    ]
+}
+
+fn parse_object(arguments_json: &str) -> Result<Map<String, Value>, String> {
+    let value: Value = serde_json::from_str(arguments_json)
+        .map_err(|error| format!("invalid arguments JSON: {error}"))?;
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err("arguments must be a JSON object".to_owned()),
+    }
+}
+
+fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("`{key}` must be a string")),
+    }
+}
+
+fn required_string(map: &Map<String, Value>, key: &str) -> Result<String, String> {
+    let value =
+        optional_string(map, key)?.ok_or_else(|| format!("missing required string `{key}`"))?;
+    if value.trim().is_empty() {
+        return Err(format!("`{key}` must not be empty"));
+    }
+    Ok(value)
+}
+
+fn optional_bool(map: &Map<String, Value>, key: &str) -> Result<bool, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("`{key}` must be a boolean")),
+    }
+}
+
+fn optional_i64(map: &Map<String, Value>, key: &str) -> Result<Option<i64>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be an integer")),
+        Some(_) => Err(format!("`{key}` must be an integer")),
+    }
+}
+
+fn optional_string_array(map: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let text = item
+                    .as_str()
+                    .ok_or_else(|| format!("`{key}` must contain only strings"))?;
+                values.push(text.to_owned());
+            }
+            Ok(values)
+        }
+        Some(_) => Err(format!("`{key}` must be an array of strings")),
+    }
+}
+
+fn optional_normalized_point(
+    map: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<NormalizedPoint>, String> {
+    let raw = match map.get(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(value) => value,
+    };
+    let items = raw
+        .as_array()
+        .ok_or_else(|| format!("`{key}` must be an array [x, y]"))?;
+    if items.len() != 2 {
+        return Err(format!("`{key}` must contain exactly two numbers"));
+    }
+    let x = items[0]
+        .as_f64()
+        .ok_or_else(|| format!("`{key}` coordinates must be numbers"))?;
+    let y = items[1]
+        .as_f64()
+        .ok_or_else(|| format!("`{key}` coordinates must be numbers"))?;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !(0.0..=1000.0).contains(&x)
+        || !(0.0..=1000.0).contains(&y)
+    {
+        return Err(format!("`{key}` must be finite numbers within [0, 1000]"));
+    }
+    Ok(Some(NormalizedPoint { x, y }))
+}
+
+fn parse_button(map: &Map<String, Value>) -> Result<MouseButton, String> {
+    match optional_string(map, "button")? {
+        None => Ok(MouseButton::Left),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Ok(MouseButton::Left),
+            "right" => Ok(MouseButton::Right),
+            "middle" => Ok(MouseButton::Middle),
+            "double" | "double_left" => Ok(MouseButton::DoubleLeft),
+            other => Err(format!(
+                "`button` must be left/right/middle/double, got `{other}`"
+            )),
+        },
+    }
+}
+
+fn parse_direction(map: &Map<String, Value>) -> Result<ScrollDirection, String> {
+    let raw = required_string(map, "direction")?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "up" => Ok(ScrollDirection::Up),
+        "down" => Ok(ScrollDirection::Down),
+        "left" => Ok(ScrollDirection::Left),
+        "right" => Ok(ScrollDirection::Right),
+        other => Err(format!(
+            "`direction` must be up/down/left/right, got `{other}`"
+        )),
+    }
+}
+
+/// Parse a [`FunctionCallRequest`] into a strongly typed [`DesktopToolCall`].
+pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall, String> {
+    let map = parse_object(&request.arguments_json)?;
+    match request.name.as_str() {
+        "desktop_click" => {
+            let target = optional_string(&map, "target")?;
+            let target = target.and_then(|value| {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            });
+            let button = parse_button(&map)?;
+            let approx_xy = optional_normalized_point(&map, "approx_xy")?;
+            if target.is_none() && approx_xy.is_none() {
+                return Err("desktop_click requires `target` or `approx_xy`".to_owned());
+            }
+            Ok(DesktopToolCall::DesktopClick {
+                target,
+                button,
+                approx_xy,
+            })
+        }
+        "desktop_type" => {
+            let text = optional_string(&map, "text")?
+                .ok_or_else(|| "missing required string `text`".to_owned())?;
+            let target = optional_string(&map, "target")?
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            Ok(DesktopToolCall::DesktopType {
+                text,
+                target,
+                press_enter: optional_bool(&map, "press_enter")?,
+                clear_first: optional_bool(&map, "clear_first")?,
+            })
+        }
+        "desktop_hotkey" => {
+            let raw_keys = optional_string_array(&map, "keys")?;
+            if raw_keys.is_empty() {
+                return Err("desktop_hotkey requires a non-empty `keys` array".to_owned());
+            }
+            let key_refs: Vec<&str> = raw_keys.iter().map(String::as_str).collect();
+            let keys = parse_hotkey_tokens(&key_refs).map_err(|error| error.to_string())?;
+            Ok(DesktopToolCall::DesktopHotkey { keys })
+        }
+        "desktop_scroll" => {
+            let direction = parse_direction(&map)?;
+            let amount = optional_i64(&map, "amount")?.unwrap_or(3);
+            if amount <= 0 || amount > i64::from(i32::MAX) {
+                return Err("`amount` must be a positive 32-bit integer".to_owned());
+            }
+            let target = optional_string(&map, "target")?
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            Ok(DesktopToolCall::DesktopScroll {
+                direction,
+                amount: i32::try_from(amount).map_err(|_| "`amount` is out of range".to_owned())?,
+                target,
+            })
+        }
+        "desktop_inspect_ui" => {
+            let limit = optional_i64(&map, "limit")?.unwrap_or(50);
+            if limit <= 0 {
+                return Err("`limit` must be positive".to_owned());
+            }
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX).min(150);
+            Ok(DesktopToolCall::DesktopInspectUi { limit })
+        }
+        "system_open_app" => {
+            let name_or_path = required_string(&map, "name_or_path")?;
+            let args = optional_string_array(&map, "args")?;
+            Ok(DesktopToolCall::SystemOpenApp { name_or_path, args })
+        }
+        "system_clipboard" => {
+            let action_raw = required_string(&map, "action")?;
+            let action = match action_raw.trim().to_ascii_lowercase().as_str() {
+                "read" => ClipboardAction::Read,
+                "write" => ClipboardAction::Write,
+                other => {
+                    return Err(format!("`action` must be read or write, got `{other}`"));
+                }
+            };
+            let text = optional_string(&map, "text")?;
+            if action == ClipboardAction::Write && text.is_none() {
+                return Err("system_clipboard write requires `text`".to_owned());
+            }
+            Ok(DesktopToolCall::SystemClipboard { action, text })
+        }
+        "system_shell" => {
+            let command = required_string(&map, "command")?;
+            let cwd = optional_string(&map, "cwd")?
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            Ok(DesktopToolCall::SystemShell { command, cwd })
+        }
+        other => Err(format!("unsupported tool `{other}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(name: &str, args: &str) -> FunctionCallRequest {
+        FunctionCallRequest {
+            call_id: "call_1".to_owned(),
+            name: name.to_owned(),
+            arguments_json: args.to_owned(),
+            item_id: None,
+            response_id: None,
+        }
+    }
+
+    #[test]
+    fn registers_exactly_eight_core_tools() {
+        let definitions = core_tool_definitions();
+        assert_eq!(definitions.len(), 8);
+        let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "desktop_click",
+                "desktop_type",
+                "desktop_hotkey",
+                "desktop_scroll",
+                "desktop_inspect_ui",
+                "system_open_app",
+                "system_clipboard",
+                "system_shell"
+            ]
+        );
+        assert!(definitions
+            .iter()
+            .all(|tool| tool.parameters["type"] == "object"));
+    }
+
+    #[test]
+    fn parses_valid_calls_for_all_tools() {
+        let click = parse_tool_call(&request(
+            "desktop_click",
+            r#"{"target":"保存","button":"double"}"#,
+        ))
+        .expect("click parses");
+        assert!(matches!(
+            click,
+            DesktopToolCall::DesktopClick {
+                ref target,
+                button: MouseButton::DoubleLeft,
+                approx_xy: None
+            } if target.as_deref() == Some("保存")
+        ));
+
+        let typed = parse_tool_call(&request(
+            "desktop_type",
+            r#"{"text":"你好","target":"搜索框","press_enter":true,"clear_first":true}"#,
+        ))
+        .expect("type parses");
+        assert!(matches!(
+            typed,
+            DesktopToolCall::DesktopType {
+                ref text,
+                press_enter: true,
+                clear_first: true,
+                ..
+            } if text == "你好"
+        ));
+
+        let hotkey = parse_tool_call(&request(
+            "desktop_hotkey",
+            r#"{"keys":["Ctrl","Shift","Esc"]}"#,
+        ))
+        .expect("hotkey parses");
+        assert!(matches!(
+            hotkey,
+            DesktopToolCall::DesktopHotkey { ref keys }
+                if keys == &vec![VirtualKey::Ctrl, VirtualKey::Shift, VirtualKey::Escape]
+        ));
+
+        let scroll = parse_tool_call(&request(
+            "desktop_scroll",
+            r#"{"direction":"down","amount":5,"target":"列表"}"#,
+        ))
+        .expect("scroll parses");
+        assert!(matches!(
+            scroll,
+            DesktopToolCall::DesktopScroll {
+                direction: ScrollDirection::Down,
+                amount: 5,
+                ref target
+            } if target.as_deref() == Some("列表")
+        ));
+
+        let inspect = parse_tool_call(&request("desktop_inspect_ui", r#"{"limit":500}"#))
+            .expect("inspect parses");
+        assert!(matches!(
+            inspect,
+            DesktopToolCall::DesktopInspectUi { limit: 150 }
+        ));
+
+        let open = parse_tool_call(&request(
+            "system_open_app",
+            r#"{"name_or_path":"notepad.exe","args":["a.txt"]}"#,
+        ))
+        .expect("open parses");
+        assert!(matches!(
+            open,
+            DesktopToolCall::SystemOpenApp { ref name_or_path, ref args }
+                if name_or_path == "notepad.exe" && args == &vec!["a.txt".to_owned()]
+        ));
+
+        let clipboard = parse_tool_call(&request(
+            "system_clipboard",
+            r#"{"action":"write","text":"hello"}"#,
+        ))
+        .expect("clipboard parses");
+        assert!(matches!(
+            clipboard,
+            DesktopToolCall::SystemClipboard {
+                action: ClipboardAction::Write,
+                text: Some(ref value)
+            } if value == "hello"
+        ));
+
+        let shell = parse_tool_call(&request(
+            "system_shell",
+            r#"{"command":"echo hi","cwd":"C:\\tmp"}"#,
+        ))
+        .expect("shell parses");
+        assert!(matches!(
+            shell,
+            DesktopToolCall::SystemShell { ref command, cwd: Some(ref dir) }
+                if command == "echo hi" && dir == r"C:\tmp"
+        ));
+
+        let approx = parse_tool_call(&request(
+            "desktop_click",
+            r#"{"approx_xy":[500,250],"button":"right"}"#,
+        ))
+        .expect("approx click parses");
+        assert!(matches!(
+            approx,
+            DesktopToolCall::DesktopClick {
+                target: None,
+                button: MouseButton::Right,
+                approx_xy: Some(NormalizedPoint { x: 500.0, y: 250.0 })
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_json_and_missing_fields() {
+        for (name, args) in [
+            ("desktop_click", "not-json"),
+            ("desktop_click", "{}"),
+            ("desktop_click", r#"{"approx_xy":[2000,0]}"#),
+            ("desktop_type", r#"{}"#),
+            ("desktop_hotkey", r#"{"keys":[]}"#),
+            ("desktop_hotkey", r#"{"keys":["notakey"]}"#),
+            ("desktop_scroll", r#"{"direction":"sideways"}"#),
+            ("desktop_scroll", r#"{"direction":"up","amount":0}"#),
+            ("desktop_inspect_ui", r#"{"limit":0}"#),
+            ("system_clipboard", r#"{"action":"write"}"#),
+            ("system_clipboard", r#"{"action":"copy"}"#),
+            ("system_shell", r#"{"command":"   "}"#),
+            ("unknown_tool", r#"{}"#),
+        ] {
+            let error =
+                parse_tool_call(&request(name, args)).expect_err("invalid call must be rejected");
+            assert!(!error.is_empty(), "{name} {args}");
+        }
+    }
+
+    #[test]
+    fn summaries_and_classification_targets_are_safe() {
+        let call = parse_tool_call(&request("system_shell", r#"{"command":"echo hello"}"#))
+            .expect("shell parses");
+        assert_eq!(call.tool_name(), "system_shell");
+        assert_eq!(call.classification_target(), Some("echo hello"));
+        assert!(call.summary().contains("system_shell"));
+    }
+}
