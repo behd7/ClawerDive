@@ -1,0 +1,551 @@
+//! Protocol helpers for OpenAI-compatible Chat Completions streaming.
+
+use std::collections::BTreeMap;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+use crate::realtime::ToolDefinition;
+
+/// Maximum number of non-system history messages retained for a request.
+pub(crate) const MAX_HISTORY_MESSAGES: usize = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompletedToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolCallDelta {
+    pub index: usize,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SseChunk {
+    pub text_delta: Option<String>,
+    pub tool_call_deltas: Vec<ToolCallDelta>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SsePayload {
+    Done,
+    Chunk(SseChunk),
+    Error {
+        code: Option<String>,
+        message: String,
+    },
+    Ignored,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Accumulates incremental text and tool-call fragments from SSE chunks.
+#[derive(Debug, Default)]
+pub(crate) struct SseAccumulator {
+    text: String,
+    saw_text: bool,
+    tool_calls: BTreeMap<usize, PartialToolCall>,
+}
+
+impl SseAccumulator {
+    pub(crate) fn apply(&mut self, chunk: SseChunk) -> Option<String> {
+        let delta = chunk.text_delta.filter(|text| !text.is_empty());
+        if let Some(text) = &delta {
+            self.saw_text = true;
+            self.text.push_str(text);
+        }
+        for tool in chunk.tool_call_deltas {
+            let entry = self.tool_calls.entry(tool.index).or_default();
+            if let Some(id) = tool.id {
+                entry.id.push_str(&id);
+            }
+            if let Some(name) = tool.name {
+                entry.name.push_str(&name);
+            }
+            if let Some(arguments) = tool.arguments {
+                entry.arguments.push_str(&arguments);
+            }
+        }
+        delta
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn saw_text(&self) -> bool {
+        self.saw_text
+    }
+
+    pub(crate) fn finish(self) -> Vec<CompletedToolCall> {
+        self.tool_calls
+            .into_iter()
+            .map(|(index, call)| CompletedToolCall {
+                call_id: if call.id.is_empty() {
+                    format!("call_{index}")
+                } else {
+                    call.id
+                },
+                name: call.name,
+                arguments_json: if call.arguments.trim().is_empty() {
+                    "{}".to_owned()
+                } else {
+                    call.arguments
+                },
+            })
+            .collect()
+    }
+}
+
+fn value_to_code(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// Parse one SSE `data:` payload (the text after `data:`).
+pub(crate) fn parse_sse_data(payload: &str) -> SsePayload {
+    let payload = payload.trim();
+    if payload == "[DONE]" {
+        return SsePayload::Done;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(payload) else {
+        return SsePayload::Ignored;
+    };
+    if let Some(error) = value.get("error") {
+        let code = error
+            .get("code")
+            .and_then(value_to_code)
+            .or_else(|| value.get("code").and_then(value_to_code));
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| error.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string());
+        return SsePayload::Error { code, message };
+    }
+    if value.get("choices").is_none() {
+        if let Some(message) = value.get("message").and_then(Value::as_str) {
+            return SsePayload::Error {
+                code: value.get("code").and_then(value_to_code),
+                message: message.to_owned(),
+            };
+        }
+        return SsePayload::Ignored;
+    }
+    let delta = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("delta"));
+    let Some(delta) = delta else {
+        return SsePayload::Ignored;
+    };
+    let text_delta = delta
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let mut tool_call_deltas = Vec::new();
+    if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let function = call.get("function");
+            let name = function
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
+            let arguments = function
+                .and_then(|function| function.get("arguments"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if id.is_some() || name.is_some() || arguments.is_some() {
+                tool_call_deltas.push(ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+        }
+    }
+    if text_delta.is_none() && tool_call_deltas.is_empty() {
+        SsePayload::Ignored
+    } else {
+        SsePayload::Chunk(SseChunk {
+            text_delta,
+            tool_call_deltas,
+        })
+    }
+}
+
+/// Extract a human-readable error message and code from a non-streaming body.
+pub(crate) fn summarize_error_body(body: &str) -> (Option<String>, String) {
+    let trimmed = body.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(error) = value.get("error") {
+            let code = error
+                .get("code")
+                .and_then(value_to_code)
+                .or_else(|| value.get("code").and_then(value_to_code));
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| error.to_string());
+            return (code, message);
+        }
+        if let Some(message) = value.get("message").and_then(Value::as_str) {
+            return (
+                value.get("code").and_then(value_to_code),
+                message.to_owned(),
+            );
+        }
+    }
+    (None, trimmed.to_owned())
+}
+
+fn message_has_image(message: &Value) -> bool {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| parts.iter().any(is_image_part))
+}
+
+fn is_image_part(part: &Value) -> bool {
+    part.get("type").and_then(Value::as_str) == Some("image_url")
+}
+
+fn replace_images_with_placeholder(message: &mut Value) {
+    if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
+        for part in parts {
+            if is_image_part(part) {
+                *part = json!({"type": "text", "text": "[previous screenshot omitted]"});
+            }
+        }
+    }
+}
+
+/// Keep the image only in the latest image-bearing message and replace older
+/// images with a short placeholder to avoid re-uploading stale screenshots.
+pub(crate) fn compress_old_images(messages: &[Value]) -> Vec<Value> {
+    let mut result = messages.to_vec();
+    let Some(keep_index) = result.iter().rposition(message_has_image) else {
+        return result;
+    };
+    for (index, message) in result.iter_mut().enumerate() {
+        if index != keep_index {
+            replace_images_with_placeholder(message);
+        }
+    }
+    result
+}
+
+pub(crate) fn build_chat_request(
+    model: &str,
+    instructions: Option<&str>,
+    messages: &[Value],
+    tools: &[ToolDefinition],
+) -> Value {
+    let mut start = messages.len().saturating_sub(MAX_HISTORY_MESSAGES);
+    while start < messages.len()
+        && messages[start].get("role").and_then(Value::as_str) == Some("tool")
+    {
+        start += 1;
+    }
+    let compressed = compress_old_images(&messages[start..]);
+    let mut wire_messages = Vec::with_capacity(compressed.len() + 1);
+    if let Some(instructions) = instructions.filter(|text| !text.trim().is_empty()) {
+        wire_messages.push(json!({"role": "system", "content": instructions}));
+    }
+    wire_messages.extend(compressed);
+
+    let mut body = json!({
+        "model": model,
+        "stream": true,
+        "messages": wire_messages,
+    });
+    if !tools.is_empty() {
+        let wire_tools: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                })
+            })
+            .collect();
+        if let Some(object) = body.as_object_mut() {
+            object.insert("tools".to_owned(), Value::Array(wire_tools));
+        }
+    }
+    body
+}
+
+pub(crate) fn user_message(text: &str, jpeg: Option<&[u8]>) -> Value {
+    match jpeg {
+        Some(bytes) => {
+            let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes));
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text},
+                    {"type": "image_url", "image_url": {"url": url}}
+                ]
+            })
+        }
+        None => json!({"role": "user", "content": text}),
+    }
+}
+
+pub(crate) fn tool_message(call_id: &str, content: &str) -> Value {
+    json!({
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": content,
+    })
+}
+
+pub(crate) fn assistant_message(text: &str, tool_calls: &[CompletedToolCall]) -> Value {
+    if tool_calls.is_empty() {
+        return json!({"role": "assistant", "content": text});
+    }
+    let calls: Vec<Value> = tool_calls
+        .iter()
+        .map(|call| {
+            json!({
+                "id": call.call_id,
+                "type": "function",
+                "function": {
+                    "name": call.name,
+                    "arguments": call.arguments_json,
+                }
+            })
+        })
+        .collect();
+    let content = if text.is_empty() {
+        Value::Null
+    } else {
+        json!(text)
+    };
+    json!({
+        "role": "assistant",
+        "content": content,
+        "tool_calls": calls,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dive_core::config::RealtimeProviderConfig;
+    use dive_core::secret::SecretString;
+
+    use crate::openai_compat::OpenAiCompatVlmProvider;
+
+    fn sample_provider() -> OpenAiCompatVlmProvider {
+        OpenAiCompatVlmProvider::new(
+            "vlm".to_owned(),
+            RealtimeProviderConfig {
+                kind: "openai_compat_vlm".to_owned(),
+                workspace_id: Some(SecretString::new("ws-secret-xyz")),
+                api_key: SecretString::new("sk-secret-xyz"),
+                endpoint: "https://example.invalid/v1/{workspace_id}/".to_owned(),
+                model: "test-vlm".to_owned(),
+                vad_mode: None,
+                voice: None,
+            },
+        )
+    }
+
+    #[test]
+    fn resolves_url_and_redacts_credentials() {
+        let provider = sample_provider();
+        let url = provider
+            .resolve_chat_completions_url()
+            .expect("url resolves");
+        assert_eq!(
+            url,
+            "https://example.invalid/v1/ws-secret-xyz/chat/completions"
+        );
+        let redacted = provider.redacted_url().expect("redacted url");
+        assert!(!redacted.contains("ws-secret-xyz"));
+        assert!(!redacted.contains("sk-secret-xyz"));
+        assert!(redacted.contains("[REDACTED]"));
+        let debug = format!("{provider:?}");
+        assert!(!debug.contains("ws-secret-xyz"));
+        assert!(!debug.contains("sk-secret-xyz"));
+
+        let already = OpenAiCompatVlmProvider::new(
+            "vlm".to_owned(),
+            RealtimeProviderConfig {
+                kind: "openai_compat_vlm".to_owned(),
+                workspace_id: None,
+                api_key: SecretString::new("k"),
+                endpoint: "http://127.0.0.1:9/v1/chat/completions".to_owned(),
+                model: "m".to_owned(),
+                vad_mode: None,
+                voice: None,
+            },
+        );
+        assert_eq!(
+            already
+                .resolve_chat_completions_url()
+                .expect("already joined"),
+            "http://127.0.0.1:9/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn missing_workspace_id_with_placeholder_is_authentication_error() {
+        let provider = OpenAiCompatVlmProvider::new(
+            "vlm".to_owned(),
+            RealtimeProviderConfig {
+                kind: "openai_compat_vlm".to_owned(),
+                workspace_id: None,
+                api_key: SecretString::new("k"),
+                endpoint: "https://example.invalid/{workspace_id}/v1".to_owned(),
+                model: "m".to_owned(),
+                vad_mode: None,
+                voice: None,
+            },
+        );
+        assert!(matches!(
+            provider.resolve_chat_completions_url(),
+            Err(crate::ProviderError::Authentication(_))
+        ));
+    }
+
+    #[test]
+    fn parses_sse_ignores_reasoning_and_accumulates_parallel_tools() {
+        assert!(matches!(
+            parse_sse_data(r#"{"choices":[{"delta":{"reasoning_content":"hidden"}}]}"#),
+            SsePayload::Ignored
+        ));
+        let mut acc = SseAccumulator::default();
+        let chunks = [
+            r#"{"choices":[{"delta":{"content":"你"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"好"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_","function":{"name":"desk","arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"click","arguments":"{\"b\":2}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"1","function":{"name":"top_click","arguments":"1}"}}]}}]}"#,
+        ];
+        let mut deltas = Vec::new();
+        for payload in chunks {
+            if let SsePayload::Chunk(chunk) = parse_sse_data(payload) {
+                if let Some(delta) = acc.apply(chunk) {
+                    deltas.push(delta);
+                }
+            }
+        }
+        assert_eq!(deltas, vec!["你", "好"]);
+        assert!(acc.saw_text());
+        assert_eq!(acc.text(), "你好");
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].call_id, "call_1");
+        assert_eq!(calls[0].name, "desktop_click");
+        assert_eq!(calls[0].arguments_json, "{\"a\":1}");
+        assert_eq!(calls[1].call_id, "call_2");
+        assert_eq!(calls[1].name, "click");
+        assert_eq!(calls[1].arguments_json, "{\"b\":2}");
+        assert!(matches!(parse_sse_data("[DONE]"), SsePayload::Done));
+    }
+
+    #[test]
+    fn history_cut_never_starts_with_orphan_tool_message() {
+        let mut messages = vec![
+            json!({"role": "user", "content": "a"}),
+            json!({"role": "assistant", "content": "b"}),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "{}"}),
+        ];
+        for index in 0..39 {
+            messages.push(json!({"role": "user", "content": format!("m{index}")}));
+        }
+        assert_eq!(messages.len(), 42);
+        let body = build_chat_request("test-vlm", None, &messages, &[]);
+        let wire = body["messages"].as_array().expect("messages");
+        assert_eq!(wire.len(), 39);
+        assert_eq!(wire[0]["role"], "user");
+        assert!(!wire.iter().any(|message| message["role"] == "tool"));
+    }
+
+    #[test]
+    fn empty_tool_arguments_default_to_empty_object() {
+        let mut acc = SseAccumulator::default();
+        if let SsePayload::Chunk(chunk) = parse_sse_data(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"desktop_inspect_ui"}}]}}]}"#,
+        ) {
+            acc.apply(chunk);
+        } else {
+            panic!("expected tool call chunk");
+        }
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments_json, "{}");
+        assert_eq!(calls[0].name, "desktop_inspect_ui");
+    }
+
+    #[test]
+    fn compresses_old_images_and_limits_history() {
+        let mut messages = vec![
+            user_message("first", Some(&[1, 2, 3])),
+            json!({"role": "assistant", "content": "ok"}),
+            user_message("second", Some(&[4, 5, 6])),
+        ];
+        for index in 0..45 {
+            messages.push(json!({"role": "user", "content": format!("msg {index}")}));
+        }
+        let messages_a = vec![
+            user_message("first", Some(&[1, 2, 3])),
+            json!({"role": "assistant", "content": "ok"}),
+            user_message("second", Some(&[4, 5, 6])),
+        ];
+        let compressed = compress_old_images(&messages_a);
+        let first_json = compressed[0].to_string();
+        assert!(first_json.contains("[previous screenshot omitted]"));
+        assert!(!first_json.contains("data:image/jpeg"));
+        let second_json = compressed[2].to_string();
+        assert!(second_json.contains("data:image/jpeg;base64,"));
+
+        let tools = vec![ToolDefinition {
+            name: "desktop_click".to_owned(),
+            description: "click".to_owned(),
+            parameters: json!({"type": "object"}),
+        }];
+        let body = build_chat_request("test-vlm", Some("be helpful"), &messages, &tools);
+        assert_eq!(body["model"], "test-vlm");
+        assert_eq!(body["stream"], true);
+        let wire = body["messages"].as_array().expect("messages");
+        assert_eq!(wire.len(), 41);
+        assert_eq!(wire[0]["role"], "system");
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "desktop_click");
+        assert!(!body.to_string().contains("data:image/jpeg"));
+    }
+}

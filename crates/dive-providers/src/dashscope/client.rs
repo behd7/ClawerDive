@@ -44,7 +44,11 @@ impl SecretRedactor {
     fn new(provider: &DashScopeRealtimeProvider) -> Self {
         Self {
             api_key: provider.api_key.expose().to_owned(),
-            workspace_id: provider.workspace_id.expose().to_owned(),
+            workspace_id: provider
+                .workspace_id
+                .as_ref()
+                .map(|value| value.expose().to_owned())
+                .unwrap_or_default(),
         }
     }
 
@@ -325,12 +329,12 @@ mod tests {
             "dashscope".to_owned(),
             RealtimeProviderConfig {
                 kind: "qwen_omni_realtime".to_owned(),
-                workspace_id: SecretString::new("ws-fake"),
+                workspace_id: Some(SecretString::new("ws-fake")),
                 api_key: SecretString::new("   "),
                 endpoint: "ws://127.0.0.1:1/realtime".to_owned(),
                 model: "test-model".to_owned(),
-                vad_mode: VadMode::SemanticVad,
-                voice: "Cherry".to_owned(),
+                vad_mode: Some(VadMode::SemanticVad),
+                voice: Some("Cherry".to_owned()),
             },
         );
         let session = RealtimeSessionConfig {

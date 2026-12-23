@@ -3,6 +3,7 @@
 pub mod dashscope;
 pub mod error;
 pub mod grounding;
+pub mod openai_compat;
 pub mod realtime;
 
 pub use dashscope::{
@@ -11,6 +12,10 @@ pub use dashscope::{
 };
 pub use error::ProviderError;
 pub use grounding::{GroundingProvider, GroundingRequest, GroundingResult, NormalizedPoint};
+pub use openai_compat::{
+    OpenAiCompatVlmProvider, OPENAI_COMPAT_COMMAND_CHANNEL_CAPACITY,
+    OPENAI_COMPAT_EVENT_CHANNEL_CAPACITY,
+};
 pub use realtime::{
     BoxFuture, FunctionCallOutput, FunctionCallRequest, RealtimeCommand, RealtimeConnection,
     RealtimeEvent, RealtimeEventStream, RealtimeModality, RealtimeProvider, RealtimeSender,

@@ -35,15 +35,18 @@ fn parses_repo_example_config_with_env_substitution() {
     assert_eq!(config.realtime.active_provider, "dashscope");
     let realtime = &config.realtime.providers["dashscope"];
     assert_eq!(realtime.kind, "qwen_omni_realtime");
-    assert_eq!(realtime.workspace_id.expose(), FAKE_WORKSPACE_ID);
+    assert_eq!(
+        realtime.workspace_id.as_ref().map(SecretString::expose),
+        Some(FAKE_WORKSPACE_ID)
+    );
     assert_eq!(realtime.api_key.expose(), FAKE_API_KEY);
     assert_eq!(
         realtime.endpoint,
         "wss://{workspace_id}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime"
     );
     assert_eq!(realtime.model, "qwen3.8-omni-flash-realtime");
-    assert_eq!(realtime.vad_mode, VadMode::SemanticVad);
-    assert_eq!(realtime.voice, "Cherry");
+    assert_eq!(realtime.vad_mode, Some(VadMode::SemanticVad));
+    assert_eq!(realtime.voice.as_deref(), Some("Cherry"));
 
     assert_eq!(config.grounding.active_provider, "dashscope_gui");
     let grounding = &config.grounding.providers["dashscope_gui"];
@@ -154,7 +157,7 @@ fn tracing_output_never_contains_secret_values() {
         tracing::info!(
             config = ?config,
             api_key = %config.realtime.providers["dashscope"].api_key,
-            workspace_id = %config.realtime.providers["dashscope"].workspace_id,
+            workspace_id = ?config.realtime.providers["dashscope"].workspace_id,
             "loaded configuration"
         );
     });

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -65,12 +65,15 @@ pub struct RealtimeConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RealtimeProviderConfig {
     pub kind: String,
-    pub workspace_id: SecretString,
+    #[serde(default)]
+    pub workspace_id: Option<SecretString>,
     pub api_key: SecretString,
     pub endpoint: String,
     pub model: String,
-    pub vad_mode: VadMode,
-    pub voice: String,
+    #[serde(default)]
+    pub vad_mode: Option<VadMode>,
+    #[serde(default)]
+    pub voice: Option<String>,
 }
 
 /// Voice activity detection mode for realtime sessions.
@@ -130,6 +133,80 @@ impl AppConfig {
         Self::from_toml_str(&contents)
     }
 
+    /// Load a configuration file and auto-discover `.env` for placeholder
+    /// fallback. Process environment variables take precedence over `.env`.
+    pub fn load_from_file_with_dotenv(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, Option<PathBuf>), CoreError> {
+        Self::load_from_file_with_dotenv_and_provider(path, None)
+    }
+
+    /// Same as [`Self::load_from_file_with_dotenv`], optionally overriding
+    /// `realtime.active_provider` before strict placeholder resolution.
+    pub fn load_from_file_with_dotenv_and_provider(
+        path: impl AsRef<Path>,
+        realtime_provider_override: Option<&str>,
+    ) -> Result<(Self, Option<PathBuf>), CoreError> {
+        let path = path.as_ref();
+        let contents = std::fs::read_to_string(path).map_err(|source| CoreError::ConfigRead {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+        let mut dotenv_path = None;
+        let mut dotenv = BTreeMap::new();
+        let mut candidates = Vec::new();
+        if let Some(parent) = path.parent() {
+            candidates.push(parent.join(".env"));
+        } else {
+            candidates.push(PathBuf::from(".env"));
+        }
+        candidates.push(PathBuf::from(".env"));
+        for candidate in candidates {
+            if candidate.is_file() {
+                if let Ok(dotenv_contents) = std::fs::read_to_string(&candidate) {
+                    dotenv = crate::dotenv::parse_dotenv(&dotenv_contents);
+                    dotenv_path = Some(candidate);
+                    break;
+                }
+            }
+        }
+
+        let config = Self::from_toml_str_with_env_and_provider(
+            &contents,
+            realtime_provider_override,
+            |name| {
+                std::env::var(name)
+                    .ok()
+                    .or_else(|| dotenv.get(name).cloned())
+            },
+        )?;
+        Ok((config, dotenv_path))
+    }
+
+    /// Discover the default local configuration path in priority order:
+    /// `./config.local.toml`, `%APPDATA%\ClawerDive\config.toml`,
+    /// `./config.example.toml`.
+    pub fn discover_config_path() -> Option<PathBuf> {
+        let local = PathBuf::from("config.local.toml");
+        if local.is_file() {
+            return Some(local);
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let appdata_path = PathBuf::from(appdata)
+                .join("ClawerDive")
+                .join("config.toml");
+            if appdata_path.is_file() {
+                return Some(appdata_path);
+            }
+        }
+        let example = PathBuf::from("config.example.toml");
+        if example.is_file() {
+            return Some(example);
+        }
+        None
+    }
+
     /// Parse a TOML string, resolving placeholders from the process environment.
     pub fn from_toml_str(input: &str) -> Result<Self, CoreError> {
         Self::from_toml_str_with_env(input, |name| std::env::var(name).ok())
@@ -137,16 +214,56 @@ impl AppConfig {
 
     /// Parse a TOML string using an injected environment lookup.
     ///
-    /// The lookup closure receives the variable name without `${` or `}` and
-    /// returns `None` when the variable is not set. Validation is performed
-    /// after placeholders are resolved.
+    /// Only placeholders in the active realtime and grounding providers are
+    /// mandatory; inactive providers resolve variables when present and keep
+    /// unresolved placeholders otherwise.
     pub fn from_toml_str_with_env<F>(input: &str, lookup: F) -> Result<Self, CoreError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::from_toml_str_with_env_and_provider(input, None, lookup)
+    }
+
+    /// Parse a TOML string with an optional realtime provider override applied
+    /// before active-provider placeholder resolution and validation.
+    pub fn from_toml_str_with_env_and_provider<F>(
+        input: &str,
+        realtime_provider_override: Option<&str>,
+        lookup: F,
+    ) -> Result<Self, CoreError>
     where
         F: Fn(&str) -> Option<String>,
     {
         let raw: toml::Value =
             toml::from_str(input).map_err(|error| CoreError::ConfigParse(error.to_string()))?;
-        let resolved = resolve_env_placeholders(raw, &lookup)?;
+        let realtime_active = realtime_provider_override.map(str::to_owned).or_else(|| {
+            raw.get("realtime")
+                .and_then(|value| value.get("active_provider"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        });
+        let grounding_active = raw
+            .get("grounding")
+            .and_then(|value| value.get("active_provider"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned);
+        let mut resolved = resolve_root(
+            raw,
+            &lookup,
+            realtime_active.as_deref(),
+            grounding_active.as_deref(),
+        )?;
+        if let Some(override_name) = realtime_provider_override {
+            if let Some(realtime) = resolved
+                .get_mut("realtime")
+                .and_then(toml::Value::as_table_mut)
+            {
+                realtime.insert(
+                    "active_provider".to_owned(),
+                    toml::Value::String(override_name.to_owned()),
+                );
+            }
+        }
         let config: Self = resolved
             .try_into()
             .map_err(|error: toml::de::Error| CoreError::ConfigParse(error.to_string()))?;
@@ -223,23 +340,83 @@ impl AppConfig {
     }
 }
 
-fn resolve_env_placeholders<F>(value: toml::Value, lookup: &F) -> Result<toml::Value, CoreError>
+fn resolve_root<F>(
+    value: toml::Value,
+    lookup: &F,
+    realtime_active: Option<&str>,
+    grounding_active: Option<&str>,
+) -> Result<toml::Value, CoreError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let toml::Value::Table(table) = value else {
+        return resolve_env_placeholders(value, lookup, true);
+    };
+    let mut resolved = toml::map::Map::new();
+    for (key, item) in table {
+        let item = match key.as_str() {
+            "realtime" => resolve_section(item, lookup, realtime_active)?,
+            "grounding" => resolve_section(item, lookup, grounding_active)?,
+            _ => resolve_env_placeholders(item, lookup, true)?,
+        };
+        resolved.insert(key, item);
+    }
+    Ok(toml::Value::Table(resolved))
+}
+
+fn resolve_section<F>(
+    value: toml::Value,
+    lookup: &F,
+    active_provider: Option<&str>,
+) -> Result<toml::Value, CoreError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let toml::Value::Table(table) = value else {
+        return resolve_env_placeholders(value, lookup, true);
+    };
+    let mut resolved = toml::map::Map::new();
+    for (key, item) in table {
+        if key == "providers" {
+            let toml::Value::Table(providers) = item else {
+                resolved.insert(key, resolve_env_placeholders(item, lookup, true)?);
+                continue;
+            };
+            let mut resolved_providers = toml::map::Map::new();
+            for (name, provider) in providers {
+                let strict = active_provider.is_some_and(|active| active == name);
+                resolved_providers
+                    .insert(name, resolve_env_placeholders(provider, lookup, strict)?);
+            }
+            resolved.insert(key, toml::Value::Table(resolved_providers));
+        } else {
+            resolved.insert(key, resolve_env_placeholders(item, lookup, true)?);
+        }
+    }
+    Ok(toml::Value::Table(resolved))
+}
+
+fn resolve_env_placeholders<F>(
+    value: toml::Value,
+    lookup: &F,
+    strict: bool,
+) -> Result<toml::Value, CoreError>
 where
     F: Fn(&str) -> Option<String>,
 {
     match value {
-        toml::Value::String(raw) => Ok(toml::Value::String(resolve_string(&raw, lookup)?)),
+        toml::Value::String(raw) => Ok(toml::Value::String(resolve_string(&raw, lookup, strict)?)),
         toml::Value::Array(items) => {
             let mut resolved = Vec::with_capacity(items.len());
             for item in items {
-                resolved.push(resolve_env_placeholders(item, lookup)?);
+                resolved.push(resolve_env_placeholders(item, lookup, strict)?);
             }
             Ok(toml::Value::Array(resolved))
         }
         toml::Value::Table(table) => {
             let mut resolved = toml::map::Map::new();
             for (key, item) in table {
-                resolved.insert(key, resolve_env_placeholders(item, lookup)?);
+                resolved.insert(key, resolve_env_placeholders(item, lookup, strict)?);
             }
             Ok(toml::Value::Table(resolved))
         }
@@ -247,7 +424,7 @@ where
     }
 }
 
-fn resolve_string<F>(input: &str, lookup: &F) -> Result<String, CoreError>
+fn resolve_string<F>(input: &str, lookup: &F, strict: bool) -> Result<String, CoreError>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -265,14 +442,20 @@ where
                         "empty environment variable placeholder".to_owned(),
                     ));
                 }
-                let value =
-                    lookup(name).ok_or_else(|| CoreError::MissingEnvVar(name.to_owned()))?;
-                output.push_str(&value);
+                match lookup(name) {
+                    Some(value) => output.push_str(&value),
+                    None if strict => {
+                        return Err(CoreError::MissingEnvVar(name.to_owned()));
+                    }
+                    None => {
+                        output.push_str("${");
+                        output.push_str(name);
+                        output.push('}');
+                    }
+                }
                 rest = &after[end + 1..];
             }
             None => {
-                // Leave an unclosed placeholder untouched so schema validation
-                // can still report a meaningful configuration error.
                 output.push_str(&rest[start..]);
                 rest = "";
             }
@@ -339,7 +522,7 @@ privacy_window_patterns = []
         assert_eq!(config.general.mode, ExecutionMode::Ask);
         assert_eq!(
             config.realtime.providers["dashscope"].vad_mode,
-            VadMode::ServerVad
+            Some(VadMode::ServerVad)
         );
         assert_eq!(
             config.realtime.providers["dashscope"].api_key.expose(),
@@ -451,8 +634,11 @@ privacy_window_patterns = []
         })
         .expect("placeholders should resolve");
         assert_eq!(
-            config.realtime.providers["p"].workspace_id.expose(),
-            "ws-test"
+            config.realtime.providers["p"]
+                .workspace_id
+                .as_ref()
+                .map(SecretString::expose),
+            Some("ws-test")
         );
         assert_eq!(config.realtime.providers["p"].api_key.expose(), "sk-test");
         assert_eq!(config.grounding.providers["g"].api_key.expose(), "sk-test");
@@ -466,5 +652,154 @@ privacy_window_patterns = []
             CoreError::MissingEnvVar(name) => assert_eq!(name, "KEY"),
             other => panic!("unexpected error: {other}"),
         }
+    }
+
+    #[test]
+    fn only_active_provider_placeholders_are_required() {
+        let input = r#"
+[general]
+mode = "drive"
+hotkey_toggle = "Ctrl+Shift+Space"
+language = "zh-CN"
+
+[realtime]
+active_provider = "dashscope_vlm"
+
+[realtime.providers.dashscope]
+kind = "qwen_omni_realtime"
+workspace_id = "${MISSING_WS}"
+api_key = "${KEY}"
+endpoint = "wss://example.invalid"
+model = "m"
+
+[realtime.providers.dashscope_vlm]
+kind = "openai_compat_vlm"
+api_key = "${KEY}"
+endpoint = "https://example.invalid/v1"
+model = "vlm"
+
+[grounding]
+active_provider = "g"
+
+[grounding.providers.g]
+kind = "k"
+base_url = "https://example.invalid"
+api_key = "${KEY}"
+model = "m"
+coord_scale = 1000
+
+[capture]
+idle_fps = 1.0
+active_fps = 2.0
+verify_delays_ms = []
+stream_max_width = 640
+grounding_max_width = 1280
+jpeg_quality = 50
+
+[safety]
+double_esc_abort = true
+mouse_override_px = 15
+confirm_high_risk = true
+privacy_window_patterns = []
+"#;
+        let config = AppConfig::from_toml_str_with_env(input, |name| match name {
+            "KEY" => Some("sk-test".to_owned()),
+            _ => None,
+        })
+        .expect("inactive provider placeholder must not fail");
+        assert_eq!(
+            config.realtime.providers["dashscope_vlm"]
+                .workspace_id
+                .as_ref()
+                .map(SecretString::expose),
+            None
+        );
+        assert_eq!(
+            config.realtime.providers["dashscope"]
+                .workspace_id
+                .as_ref()
+                .map(SecretString::expose),
+            Some("${MISSING_WS}")
+        );
+
+        let active_missing = input.replace(
+            "active_provider = \"dashscope_vlm\"",
+            "active_provider = \"dashscope\"",
+        );
+        let error = AppConfig::from_toml_str_with_env(&active_missing, |name| match name {
+            "KEY" => Some("sk-test".to_owned()),
+            _ => None,
+        })
+        .expect_err("active provider missing variable must fail");
+        match error {
+            CoreError::MissingEnvVar(name) => assert_eq!(name, "MISSING_WS"),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn dotenv_loading_prefers_process_env_and_fills_missing_vars() {
+        let dir =
+            std::env::temp_dir().join(format!("clawerdive-dotenv-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let config_path = dir.join("config.toml");
+        let env_path = dir.join(".env");
+        std::fs::write(
+            &env_path,
+            "CLAWERDIVE_TEST_FROM_DOTENV=from-dotenv\nPATH=from-dotenv\n",
+        )
+        .expect("write .env");
+        std::fs::write(
+            &config_path,
+            sample_config()
+                .replace("ws-123", "${PATH}")
+                .replace("sk-123", "${CLAWERDIVE_TEST_FROM_DOTENV}"),
+        )
+        .expect("write config");
+        let (config, loaded_env) =
+            AppConfig::load_from_file_with_dotenv(&config_path).expect("config should load");
+        assert_eq!(loaded_env.as_deref(), Some(env_path.as_path()));
+        assert_eq!(
+            config.realtime.providers["dashscope"]
+                .workspace_id
+                .as_ref()
+                .map(SecretString::expose)
+                .map(str::to_owned),
+            std::env::var("PATH").ok()
+        );
+        assert_eq!(
+            config.realtime.providers["dashscope"].api_key.expose(),
+            "from-dotenv"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_override_is_applied_before_strict_placeholder_resolution() {
+        let input = sample_config().replacen(
+            "[grounding]",
+            "[realtime.providers.dashscope_vlm]\nkind = \"openai_compat_vlm\"\napi_key = \"${KEY}\"\nendpoint = \"https://example.invalid/v1\"\nmodel = \"vlm\"\n\n[grounding]",
+            1,
+        );
+        let input = input
+            .replace("ws-123", "${MISSING_WS}")
+            .replace("sk-123", "${KEY}");
+        let config =
+            AppConfig::from_toml_str_with_env_and_provider(&input, Some("dashscope_vlm"), |name| {
+                match name {
+                    "KEY" => Some("sk-test".to_owned()),
+                    _ => None,
+                }
+            })
+            .expect("override provider must avoid missing workspace error");
+        assert_eq!(config.realtime.active_provider, "dashscope_vlm");
+        assert_eq!(
+            config.realtime.providers["dashscope_vlm"]
+                .workspace_id
+                .as_ref()
+                .map(SecretString::expose),
+            None
+        );
     }
 }

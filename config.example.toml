@@ -15,6 +15,12 @@ model = "qwen3.8-omni-flash-realtime"
 vad_mode = "semantic_vad"          # "semantic_vad" | "server_vad" | "manual"
 voice = "Cherry"
 
+[realtime.providers.dashscope_vlm]
+kind = "openai_compat_vlm"
+endpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+api_key = "${DASHSCOPE_API_KEY}"
+model = "deepseek-v4.1-flash-1214"
+
 [grounding]
 active_provider = "dashscope_gui"
 

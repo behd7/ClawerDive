@@ -12,17 +12,19 @@ const HELP: &str = "\
 ClawerDive - realtime multimodal desktop assistant (Phase 1 MVP)
 
 USAGE:
-    clawerdive --check-config <path>
+    clawerdive --check-config [path]
     clawerdive --check-windows
-    clawerdive --run-cli --config <path> [--text-only] [--dry-run] [--no-capture]
+    clawerdive --run-cli [--config <path>] [--provider <name>] [--text-only] [--dry-run] [--no-capture]
     clawerdive --bench-capture [frames] [--max-width <u32>] [--quality <u8>]
     clawerdive --help
 
 OPTIONS:
-    --check-config <path>    Load, validate and summarize a configuration file
+    --check-config [path]    Load, validate and summarize a configuration file
+                             (auto-discovers config.local.toml, %APPDATA%\\ClawerDive\\config.toml, config.example.toml)
     --check-windows          Read-only Windows diagnostics (DPI, UIPI, UIA, kill switch)
     --run-cli                Interactive realtime CLI session (Windows; requires real API key)
-    --config <path>          Configuration file for --run-cli
+    --config <path>          Configuration file for --run-cli (optional; auto-discovered if omitted)
+    --provider <name>        Override realtime.active_provider for --run-cli
     --text-only              Request text-only realtime modalities for --run-cli
     --dry-run                Do not execute write tools in --run-cli
     --no-capture             Disable screen capture streaming in --run-cli
@@ -47,10 +49,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         "--check-config" => {
-            if args.len() != 2 {
-                bail!("--check-config requires exactly one configuration file path\n\n{HELP}");
+            if args.len() > 2 {
+                bail!("--check-config accepts at most one configuration file path\n\n{HELP}");
             }
-            check_config(&args[1])
+            check_config(args.get(1).map(String::as_str))
         }
         "--check-windows" => {
             if args.len() != 1 {
@@ -125,6 +127,7 @@ fn parse_bench_args(args: &[String]) -> Result<(usize, u32, u8)> {
 
 fn parse_run_cli_args(args: &[String]) -> Result<cli::RunCliOptions> {
     let mut config_path: Option<String> = None;
+    let mut provider: Option<String> = None;
     let mut text_only = false;
     let mut dry_run = false;
     let mut no_capture = false;
@@ -137,6 +140,13 @@ fn parse_run_cli_args(args: &[String]) -> Result<cli::RunCliOptions> {
                     .get(index + 1)
                     .ok_or_else(|| anyhow!("--config requires a path"))?;
                 config_path = Some(value.clone());
+                index += 2;
+            }
+            "--provider" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| anyhow!("--provider requires a name"))?;
+                provider = Some(value.clone());
                 index += 2;
             }
             "--text-only" => {
@@ -155,28 +165,43 @@ fn parse_run_cli_args(args: &[String]) -> Result<cli::RunCliOptions> {
         }
     }
 
-    let config_path = config_path.ok_or_else(|| anyhow!("--run-cli requires --config <path>"))?;
     Ok(cli::RunCliOptions {
         config_path,
+        provider,
         text_only,
         dry_run,
         no_capture,
     })
 }
 
-fn check_config(path: &str) -> Result<()> {
+fn check_config(path: Option<&str>) -> Result<()> {
     init_tracing("info").context("failed to initialize tracing")?;
-    let config = AppConfig::load_from_file(path)
-        .with_context(|| format!("failed to load config `{path}`"))?;
+    let path = match path {
+        Some(path) => std::path::PathBuf::from(path),
+        None => AppConfig::discover_config_path().ok_or_else(|| {
+            anyhow!(
+                "no configuration file found (looked for ./config.local.toml, %APPDATA%\\ClawerDive\\config.toml, ./config.example.toml)"
+            )
+        })?,
+    };
+    let (config, dotenv) = AppConfig::load_from_file_with_dotenv(&path)
+        .with_context(|| format!("failed to load config `{}`", path.display()))?;
 
     tracing::info!(
         mode = config.general.mode.as_str(),
         realtime_provider = %config.realtime.active_provider,
         grounding_provider = %config.grounding.active_provider,
+        config_path = %path.display(),
+        dotenv_loaded = dotenv.is_some(),
         "configuration loaded and validated"
     );
 
     println!("configuration ok");
+    println!("config_path = {}", path.display());
+    println!(
+        "dotenv = {}",
+        if dotenv.is_some() { "loaded" } else { "none" }
+    );
     println!("mode = {}", config.general.mode.as_str());
     println!(
         "realtime.active_provider = {}",

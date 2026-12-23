@@ -1,14 +1,15 @@
 //! Interactive CLI (`--run-cli`) for the Phase 1D end-to-end session engine.
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use dive_core::config::{AppConfig, ExecutionMode};
+use dive_core::config::{AppConfig, ExecutionMode, VadMode};
 use dive_core::events::RuntimeEvent;
 use dive_core::logging::init_tracing;
 use dive_providers::realtime::{RealtimeModality, RealtimeProvider, RealtimeSessionConfig};
-use dive_providers::{BoxFuture, DashScopeRealtimeProvider};
+use dive_providers::{BoxFuture, DashScopeRealtimeProvider, OpenAiCompatVlmProvider};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -20,7 +21,8 @@ use crate::runtime::{
 /// Options parsed from `--run-cli`.
 #[derive(Debug, Clone)]
 pub struct RunCliOptions {
-    pub config_path: String,
+    pub config_path: Option<String>,
+    pub provider: Option<String>,
     pub text_only: bool,
     pub dry_run: bool,
     pub no_capture: bool,
@@ -120,22 +122,40 @@ fn parse_mode(raw: &str) -> Option<ExecutionMode> {
 #[cfg(target_os = "windows")]
 async fn run_async(options: RunCliOptions) -> Result<()> {
     init_tracing("info").context("failed to initialize tracing")?;
-    let config = AppConfig::load_from_file(&options.config_path)
-        .with_context(|| format!("failed to load config `{}`", options.config_path))?;
-    let provider_name = config.realtime.active_provider.clone();
+    let (config_path, dotenv_loaded, config) = match &options.config_path {
+        Some(path) => {
+            let (config, dotenv) = AppConfig::load_from_file_with_dotenv_and_provider(
+                path,
+                options.provider.as_deref(),
+            )
+            .with_context(|| format!("failed to load config `{path}`"))?;
+            (PathBuf::from(path), dotenv, config)
+        }
+        None => {
+            let path = AppConfig::discover_config_path().ok_or_else(|| {
+                anyhow!(
+                    "no configuration file found (looked for ./config.local.toml, %APPDATA%\\ClawerDive\\config.toml, ./config.example.toml)"
+                )
+            })?;
+            let (config, dotenv) = AppConfig::load_from_file_with_dotenv_and_provider(
+                &path,
+                options.provider.as_deref(),
+            )
+            .with_context(|| format!("failed to load config `{}`", path.display()))?;
+            (path, dotenv, config)
+        }
+    };
+    let provider_name = options
+        .provider
+        .clone()
+        .unwrap_or_else(|| config.realtime.active_provider.clone());
     let provider_config = config
         .realtime
         .providers
         .get(&provider_name)
         .cloned()
-        .ok_or_else(|| anyhow!("active realtime provider `{provider_name}` is not configured"))?;
-    if provider_config.kind != "qwen_omni_realtime" {
-        bail!(
-            "unsupported realtime provider kind `{}` for --run-cli",
-            provider_config.kind
-        );
-    }
-
+        .ok_or_else(|| anyhow!("realtime provider `{provider_name}` is not configured"))?;
+    let kind = provider_config.kind.clone();
     let modalities = if options.text_only {
         vec![RealtimeModality::Text]
     } else {
@@ -144,22 +164,37 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
     let session = RealtimeSessionConfig {
         modalities,
         instructions: Some(DEFAULT_SYSTEM_PROMPT.to_owned()),
-        voice: if provider_config.voice.trim().is_empty() {
-            None
-        } else {
-            Some(provider_config.voice.clone())
-        },
+        voice: provider_config
+            .voice
+            .clone()
+            .filter(|value| !value.trim().is_empty()),
         input_audio_format: Some("pcm".to_owned()),
-        vad_mode: provider_config.vad_mode,
+        vad_mode: provider_config.vad_mode.unwrap_or(VadMode::SemanticVad),
         tools: core_tool_definitions(),
     };
-    let provider = Arc::new(DashScopeRealtimeProvider::new(
-        provider_name.clone(),
-        provider_config,
-    ));
+    let provider: Arc<dyn RealtimeProvider> = match kind.as_str() {
+        "qwen_omni_realtime" => Arc::new(DashScopeRealtimeProvider::new(
+            provider_name.clone(),
+            provider_config,
+        )),
+        "openai_compat_vlm" => Arc::new(OpenAiCompatVlmProvider::new(
+            provider_name.clone(),
+            provider_config,
+        )),
+        other => bail!("unsupported realtime provider kind `{other}`"),
+    };
 
     out_line("ClawerDive CLI starting");
+    out_line(&format!("  config: {}", config_path.display()));
+    out_line(&format!(
+        "  dotenv: {}",
+        dotenv_loaded
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "none".to_owned())
+    ));
     out_line(&format!("  provider: {provider_name}"));
+    out_line(&format!("  kind: {kind}"));
     out_line(&format!("  model: {}", provider.model_name()));
     out_line(&format!("  mode: {}", config.general.mode.as_str()));
     out_line(&format!(

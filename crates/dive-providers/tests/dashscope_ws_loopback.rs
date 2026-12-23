@@ -56,12 +56,12 @@ fn loopback_provider(endpoint: String) -> DashScopeRealtimeProvider {
         "dashscope_loopback".to_owned(),
         RealtimeProviderConfig {
             kind: "qwen_omni_realtime".to_owned(),
-            workspace_id: SecretString::new(FAKE_WORKSPACE_ID),
+            workspace_id: Some(SecretString::new(FAKE_WORKSPACE_ID)),
             api_key: SecretString::new(FAKE_API_KEY),
             endpoint,
             model: FAKE_MODEL.to_owned(),
-            vad_mode: VadMode::SemanticVad,
-            voice: "Cherry".to_owned(),
+            vad_mode: Some(VadMode::SemanticVad),
+            voice: Some("Cherry".to_owned()),
         },
     )
 }

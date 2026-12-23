@@ -184,6 +184,7 @@ stateDiagram-v2
 - `RealtimeProvider`：
   - Phase 1：`DashScopeQwenRealtime`（阿里云百炼）
   - Phase 3：`ZhipuGlmRealtime`（智谱 GLM-Realtime）、`OpenAiRealtime`、`GeminiLive`、`HttpVlmFallback`（用普通 VLM 兼容任意仅支持 HTTP 的模型）
+  - 已提前落地（Phase 1E）：`openai_compat_vlm`（OpenAI 兼容 Chat Completions 多模态 HTTP 流式适配器，支持 `deepseek-v4.1-flash-1214` 等 VLM 与并行工具调用）
 - `GroundingProvider`：
   - Phase 2：`OpenAiCompatGrounding`（一套实现直接通吃百炼 `gui-plus`/`qwen3-vl-plus`、火山方舟 `UI-TARS`、OpenRouter、本地 Ollama `qwen-vl`！）
 
@@ -318,6 +319,7 @@ privacy_window_patterns = ["(?i)1password", "(?i)bitwarden", "(?i)keepass"]
 - [x] `dive-windows`：实现 Per-Monitor V2 DPI 适配、`SendInput`（点击/双击/右键/滚动/快捷键/Unicode 输入）、`WH_MOUSE_LL`/`WH_KEYBOARD_LL` 急停 Hook、基础 UIA 树提取（自动验收覆盖纯逻辑单测与只读 `--check-windows`；真实 `SendInput` / 物理急停留待 Phase 1D 联调实测）
 - [x] `dive-providers`：实现 `DashScopeQwenRealtime` WebSocket 客户端（连接、`session.update`、推图片帧、文字/语音输入、接收并回传 Function Calling；已完成协议单测与本地回环 WebSocket 集成测试，真实百炼云端 `wss://` 联调留待 Phase 1D 配真实 Key 实测）
 - [x] `dive-core`：打通状态机与端到端闭环（已实现 `EventBus`/`ActionId`、`dive-safety` 风险分类器、平台无关 `SessionEngine`、8 个核心桌面原语、Windows 运行时适配与 `--run-cli` 交互闭环，通过 7 项离线端到端 Mock 集成测试；真机百炼凭证与 3 场景实测待主人体验验收）
+- [x] Phase 1E 增强（提前落地）：`openai_compat_vlm` 多模态 HTTP 流式适配器（支持 `deepseek-v4.1-flash-1214`、并行工具调用、取消保护与旧图裁剪）、`.env`/`config.local.toml` 自动发现与按激活 Provider 解析环境变量
 - **验收标准**：能用文字或语音完成 3 个跨应用实测任务（例如「打开记事本写一段内容并保存到桌面」、「打开浏览器搜索指定内容」），全程可随时晃动鼠标 20ms 内打断。
 
 ### Phase 2：精准操控质变 —— L1/L2 混合定位 + 安全门控（4~5 天）

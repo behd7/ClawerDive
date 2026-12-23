@@ -22,12 +22,12 @@ use crate::realtime::{FunctionCallOutput, RealtimeEvent, RealtimeSessionConfig};
 pub struct DashScopeRealtimeProvider {
     pub(crate) provider_name: String,
     pub(crate) kind: String,
-    pub(crate) workspace_id: SecretString,
+    pub(crate) workspace_id: Option<SecretString>,
     pub(crate) api_key: SecretString,
     pub(crate) endpoint: String,
     pub(crate) model: String,
     pub(crate) vad_mode: VadMode,
-    pub(crate) voice: String,
+    pub(crate) voice: Option<String>,
 }
 
 impl fmt::Debug for DashScopeRealtimeProvider {
@@ -55,7 +55,7 @@ impl DashScopeRealtimeProvider {
             api_key: config.api_key,
             endpoint: config.endpoint,
             model: config.model,
-            vad_mode: config.vad_mode,
+            vad_mode: config.vad_mode.unwrap_or(VadMode::SemanticVad),
             voice: config.voice,
         }
     }
@@ -77,9 +77,11 @@ impl DashScopeRealtimeProvider {
         if !api_key.is_empty() {
             redacted = redacted.replace(api_key, "[REDACTED]");
         }
-        let workspace_id = self.workspace_id.expose();
-        if !workspace_id.is_empty() {
-            redacted = redacted.replace(workspace_id, "[REDACTED]");
+        if let Some(workspace_id) = &self.workspace_id {
+            let workspace_id = workspace_id.expose();
+            if !workspace_id.is_empty() {
+                redacted = redacted.replace(workspace_id, "[REDACTED]");
+            }
         }
         redacted
     }
@@ -99,12 +101,16 @@ impl DashScopeRealtimeProvider {
         }
 
         if url.contains("{workspace_id}") {
-            let workspace_id = self.workspace_id.expose();
-            if workspace_id.trim().is_empty() {
-                return Err(ProviderError::Authentication(
-                    "DashScope workspace_id is required by the endpoint placeholder".to_owned(),
-                ));
-            }
+            let workspace_id = self
+                .workspace_id
+                .as_ref()
+                .map(|value| value.expose().trim())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ProviderError::Authentication(
+                        "DashScope workspace_id is required by the endpoint placeholder".to_owned(),
+                    )
+                })?;
             url = url.replace("{workspace_id}", workspace_id);
         }
 
@@ -518,12 +524,12 @@ mod tests {
             "dashscope".to_owned(),
             RealtimeProviderConfig {
                 kind: "qwen_omni_realtime".to_owned(),
-                workspace_id: SecretString::new(workspace_id),
+                workspace_id: Some(SecretString::new(workspace_id)),
                 api_key: SecretString::new(api_key),
                 endpoint: endpoint.to_owned(),
                 model: model.to_owned(),
-                vad_mode: VadMode::SemanticVad,
-                voice: "Cherry".to_owned(),
+                vad_mode: Some(VadMode::SemanticVad),
+                voice: Some("Cherry".to_owned()),
             },
         )
     }
