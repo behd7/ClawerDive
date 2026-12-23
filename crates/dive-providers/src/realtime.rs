@@ -1,12 +1,410 @@
-/// Minimal contract for a full-duplex realtime multimodal provider.
-///
-/// Phase 1 extends this trait with connection, session configuration, frame and
-/// audio streaming, function-call handling and interruption methods.
-pub trait RealtimeProvider {
-    /// Provider instance name from configuration (for example the key under
-    /// `realtime.providers`).
+//! Vendor-neutral asynchronous realtime provider contract.
+//!
+//! The contract supports full-duplex interaction: session updates, image and
+//! PCM uploads, text/function-call items, response cancellation and a
+//! tolerant stream of downstream events. Concrete vendor adapters (such as
+//! DashScope) implement [`RealtimeProvider`].
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::error::ProviderError;
+
+pub use dive_core::config::VadMode;
+
+/// Boxed, sendable future used to keep [`RealtimeProvider`] object-safe
+/// without proc macros.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Modalities requested for a realtime session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RealtimeModality {
+    Text,
+    Audio,
+}
+
+impl RealtimeModality {
+    /// Wire-format modality name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Audio => "audio",
+        }
+    }
+}
+
+/// Vendor-neutral function tool definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema describing the tool parameters.
+    pub parameters: Value,
+}
+
+/// Vendor-neutral realtime session configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RealtimeSessionConfig {
+    pub modalities: Vec<RealtimeModality>,
+    pub instructions: Option<String>,
+    pub voice: Option<String>,
+    pub input_audio_format: Option<String>,
+    pub vad_mode: VadMode,
+    pub tools: Vec<ToolDefinition>,
+}
+
+/// A complete function-call request emitted by the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionCallRequest {
+    pub call_id: String,
+    pub name: String,
+    pub arguments_json: String,
+    pub item_id: Option<String>,
+    pub response_id: Option<String>,
+}
+
+/// Result of executing a function call, sent back to the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionCallOutput {
+    pub call_id: String,
+    pub output: String,
+}
+
+/// Vendor-neutral downstream realtime events.
+#[derive(Clone, PartialEq)]
+pub enum RealtimeEvent {
+    SessionCreated {
+        session_id: Option<String>,
+    },
+    SessionUpdated {
+        session_id: Option<String>,
+    },
+    SpeechStarted,
+    SpeechStopped,
+    TextDelta {
+        delta: String,
+        response_id: Option<String>,
+    },
+    TextDone {
+        text: String,
+        response_id: Option<String>,
+    },
+    AudioDelta {
+        pcm_bytes: Vec<u8>,
+        response_id: Option<String>,
+    },
+    AudioTranscriptDelta {
+        delta: String,
+        response_id: Option<String>,
+    },
+    FunctionCallArgumentsDelta {
+        call_id: Option<String>,
+        name: Option<String>,
+        delta: String,
+    },
+    FunctionCallDone(FunctionCallRequest),
+    ResponseDone {
+        response_id: Option<String>,
+        status: Option<String>,
+    },
+    Error {
+        code: Option<String>,
+        message: String,
+    },
+    Unknown {
+        event_type: String,
+        raw: Value,
+    },
+}
+
+impl fmt::Debug for RealtimeEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SessionCreated { session_id } => f
+                .debug_struct("SessionCreated")
+                .field("session_id", session_id)
+                .finish(),
+            Self::SessionUpdated { session_id } => f
+                .debug_struct("SessionUpdated")
+                .field("session_id", session_id)
+                .finish(),
+            Self::SpeechStarted => f.write_str("SpeechStarted"),
+            Self::SpeechStopped => f.write_str("SpeechStopped"),
+            Self::TextDelta { delta, response_id } => f
+                .debug_struct("TextDelta")
+                .field("delta_len", &delta.chars().count())
+                .field("response_id", response_id)
+                .finish(),
+            Self::TextDone { text, response_id } => f
+                .debug_struct("TextDone")
+                .field("text_len", &text.chars().count())
+                .field("response_id", response_id)
+                .finish(),
+            Self::AudioDelta {
+                pcm_bytes,
+                response_id,
+            } => f
+                .debug_struct("AudioDelta")
+                .field("pcm_bytes_len", &pcm_bytes.len())
+                .field("response_id", response_id)
+                .finish(),
+            Self::AudioTranscriptDelta { delta, response_id } => f
+                .debug_struct("AudioTranscriptDelta")
+                .field("delta_len", &delta.chars().count())
+                .field("response_id", response_id)
+                .finish(),
+            Self::FunctionCallArgumentsDelta {
+                call_id,
+                name,
+                delta,
+            } => f
+                .debug_struct("FunctionCallArgumentsDelta")
+                .field("call_id", call_id)
+                .field("name", name)
+                .field("delta_len", &delta.chars().count())
+                .finish(),
+            Self::FunctionCallDone(request) => {
+                f.debug_tuple("FunctionCallDone").field(request).finish()
+            }
+            Self::ResponseDone {
+                response_id,
+                status,
+            } => f
+                .debug_struct("ResponseDone")
+                .field("response_id", response_id)
+                .field("status", status)
+                .finish(),
+            Self::Error { code, message } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .field("message", message)
+                .finish(),
+            Self::Unknown { event_type, raw } => f
+                .debug_struct("Unknown")
+                .field("event_type", event_type)
+                .field("raw", raw)
+                .finish(),
+        }
+    }
+}
+
+/// Upstream commands sent over a realtime connection.
+pub enum RealtimeCommand {
+    UpdateSession(RealtimeSessionConfig),
+    SendImageJpeg(Vec<u8>),
+    SendAudioPcm(Vec<u8>),
+    SendText {
+        text: String,
+        trigger_response: bool,
+    },
+    SendFunctionCallOutput {
+        output: FunctionCallOutput,
+        trigger_response: bool,
+    },
+    CancelResponse,
+    Close,
+}
+
+impl fmt::Debug for RealtimeCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UpdateSession(config) => f.debug_tuple("UpdateSession").field(config).finish(),
+            Self::SendImageJpeg(bytes) => f
+                .debug_tuple("SendImageJpeg")
+                .field(&format_args!("{} bytes", bytes.len()))
+                .finish(),
+            Self::SendAudioPcm(bytes) => f
+                .debug_tuple("SendAudioPcm")
+                .field(&format_args!("{} bytes", bytes.len()))
+                .finish(),
+            Self::SendText {
+                text,
+                trigger_response,
+            } => f
+                .debug_struct("SendText")
+                .field("text_len", &text.chars().count())
+                .field("trigger_response", trigger_response)
+                .finish(),
+            Self::SendFunctionCallOutput {
+                output,
+                trigger_response,
+            } => f
+                .debug_struct("SendFunctionCallOutput")
+                .field("call_id", &output.call_id)
+                .field("output_len", &output.output.chars().count())
+                .field("trigger_response", trigger_response)
+                .finish(),
+            Self::CancelResponse => f.write_str("CancelResponse"),
+            Self::Close => f.write_str("Close"),
+        }
+    }
+}
+
+/// Cloneable command sender half of a realtime connection.
+#[derive(Clone)]
+pub struct RealtimeSender {
+    tx: mpsc::Sender<RealtimeCommand>,
+}
+
+impl RealtimeSender {
+    async fn send_command(&self, command: RealtimeCommand) -> Result<(), ProviderError> {
+        self.tx.send(command).await.map_err(|_| {
+            ProviderError::Connection("realtime provider connection is closed".to_owned())
+        })
+    }
+
+    /// Replace the session configuration with the provider.
+    pub async fn update_session(&self, config: RealtimeSessionConfig) -> Result<(), ProviderError> {
+        self.send_command(RealtimeCommand::UpdateSession(config))
+            .await
+    }
+
+    /// Upload one JPEG image frame.
+    pub async fn send_image_jpeg(&self, jpeg_bytes: Vec<u8>) -> Result<(), ProviderError> {
+        self.send_command(RealtimeCommand::SendImageJpeg(jpeg_bytes))
+            .await
+    }
+
+    /// Upload one PCM audio chunk (16 kHz mono 16-bit little-endian).
+    pub async fn send_audio_pcm(&self, pcm_bytes: Vec<u8>) -> Result<(), ProviderError> {
+        self.send_command(RealtimeCommand::SendAudioPcm(pcm_bytes))
+            .await
+    }
+
+    /// Send a user text message and optionally request a model response.
+    pub async fn send_text(
+        &self,
+        text: impl Into<String>,
+        trigger_response: bool,
+    ) -> Result<(), ProviderError> {
+        self.send_command(RealtimeCommand::SendText {
+            text: text.into(),
+            trigger_response,
+        })
+        .await
+    }
+
+    /// Send a function-call result and optionally request a model response.
+    pub async fn send_function_call_output(
+        &self,
+        output: FunctionCallOutput,
+        trigger_response: bool,
+    ) -> Result<(), ProviderError> {
+        self.send_command(RealtimeCommand::SendFunctionCallOutput {
+            output,
+            trigger_response,
+        })
+        .await
+    }
+
+    /// Cancel the currently running model response.
+    pub async fn cancel_response(&self) -> Result<(), ProviderError> {
+        self.send_command(RealtimeCommand::CancelResponse).await
+    }
+
+    /// Send a WebSocket close frame and stop the connection tasks.
+    pub async fn close(&self) -> Result<(), ProviderError> {
+        self.send_command(RealtimeCommand::Close).await
+    }
+}
+
+/// Downstream realtime event stream.
+pub struct RealtimeEventStream {
+    rx: mpsc::Receiver<RealtimeEvent>,
+}
+
+impl RealtimeEventStream {
+    /// Receive the next event; `None` once the connection task has ended.
+    pub async fn recv(&mut self) -> Option<RealtimeEvent> {
+        self.rx.recv().await
+    }
+}
+
+/// Connected realtime session supporting `split()` into independent halves.
+pub struct RealtimeConnection {
+    sender: RealtimeSender,
+    events: RealtimeEventStream,
+}
+
+impl RealtimeConnection {
+    /// Build a connection from in-memory channels (useful for mock tests in
+    /// Phase 1D and core orchestration tests).
+    pub fn from_channels(
+        command_tx: mpsc::Sender<RealtimeCommand>,
+        event_rx: mpsc::Receiver<RealtimeEvent>,
+    ) -> Self {
+        Self {
+            sender: RealtimeSender { tx: command_tx },
+            events: RealtimeEventStream { rx: event_rx },
+        }
+    }
+
+    /// Split into a cloneable sender and an event stream.
+    pub fn split(self) -> (RealtimeSender, RealtimeEventStream) {
+        (self.sender, self.events)
+    }
+}
+
+/// Minimal contract for a realtime multimodal provider.
+pub trait RealtimeProvider: Send + Sync {
+    /// Provider instance name from configuration.
     fn provider_name(&self) -> &str;
 
     /// Model identifier configured for this provider.
     fn model_name(&self) -> &str;
+
+    /// Establish a WebSocket session and send the initial `session.update`.
+    fn connect(
+        &self,
+        session: RealtimeSessionConfig,
+    ) -> BoxFuture<'_, Result<RealtimeConnection, ProviderError>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn from_channels_round_trips_commands_and_events() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<RealtimeCommand>(4);
+        let (event_tx, event_rx) = mpsc::channel::<RealtimeEvent>(4);
+        let connection = RealtimeConnection::from_channels(cmd_tx, event_rx);
+        let (sender, mut events) = connection.split();
+
+        sender
+            .send_image_jpeg(vec![1, 2, 3])
+            .await
+            .expect("command queued");
+        match cmd_rx.recv().await.expect("command available") {
+            RealtimeCommand::SendImageJpeg(bytes) => assert_eq!(bytes, vec![1, 2, 3]),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        event_tx
+            .send(RealtimeEvent::SpeechStarted)
+            .await
+            .expect("event queued");
+        assert_eq!(events.recv().await, Some(RealtimeEvent::SpeechStarted));
+        drop(event_tx);
+        assert_eq!(events.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn sending_on_closed_connection_returns_connection_error() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<RealtimeCommand>(1);
+        drop(cmd_rx);
+        let (_event_tx, event_rx) = mpsc::channel::<RealtimeEvent>(1);
+        let connection = RealtimeConnection::from_channels(cmd_tx, event_rx);
+        let (sender, _events) = connection.split();
+
+        let error = sender
+            .cancel_response()
+            .await
+            .expect_err("closed channel must fail");
+        assert!(matches!(error, ProviderError::Connection(_)));
+    }
 }
