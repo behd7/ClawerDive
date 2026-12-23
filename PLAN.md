@@ -315,7 +315,7 @@ privacy_window_patterns = ["(?i)1password", "(?i)bitwarden", "(?i)keepass"]
 
 ### Phase 1：B 版最小闭环 CLI —— 看屏 + 百炼实时多模态 + 操控（4~6 天）
 - [x] `dive-capture`：实现屏幕抓帧（WGC 优先，创建采集项失败/无权限时自动回退 DXGI Desktop Duplication，保持 `row_pitch` 处理）+ `fast_image_resize` SIMD 缩放 + `jpeg-encoder`（BGRA/RGBA + SIMD）JPEG 编码 + 有界最新帧流（含 Release 真机基准：单帧 copy+resize+encode 处理延迟 < 15ms）
-- [ ] `dive-windows`：实现 Per-Monitor V2 DPI 适配、`SendInput`（点击/双击/右键/滚动/快捷键/Unicode 输入）、`WH_MOUSE_LL`/`WH_KEYBOARD_LL` 急停 Hook、基础 UIA 树提取
+- [x] `dive-windows`：实现 Per-Monitor V2 DPI 适配、`SendInput`（点击/双击/右键/滚动/快捷键/Unicode 输入）、`WH_MOUSE_LL`/`WH_KEYBOARD_LL` 急停 Hook、基础 UIA 树提取（自动验收覆盖纯逻辑单测与只读 `--check-windows`；真实 `SendInput` / 物理急停留待 Phase 1D 联调实测）
 - [ ] `dive-providers`：实现 `DashScopeQwenRealtime` WebSocket 客户端（连接、`session.update`、推图片帧、文字/语音输入、接收并回传 Function Calling）
 - [ ] `dive-core`：打通状态机与端到端闭环（CLI 跑通：输入文字或麦克风说话 → 百炼看屏决策 → 调工具精准操控桌面 → 随时晃动鼠标/双击 `Esc` 急停）
 - **验收标准**：能用文字或语音完成 3 个跨应用实测任务（例如「打开记事本写一段内容并保存到桌面」、「打开浏览器搜索指定内容」），全程可随时晃动鼠标 20ms 内打断。

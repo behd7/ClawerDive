@@ -1,15 +1,29 @@
 //! Windows desktop automation isolation crate for ClawerDive.
 //!
-//! Pure coordinate mapping logic lives in [`coords`] and runs on every
-//! platform; Win32/UIA implementations are isolated behind `cfg(target_os =
-//! "windows")` in [`win32`].
+//! Pure coordinate mapping, input contracts, kill-switch logic and UIA
+//! filtering run on every platform; Win32/COM/UIA/Hook implementations are
+//! isolated behind `cfg(target_os = "windows")` in [`win32`].
 
 pub mod coords;
 pub mod error;
 pub mod input;
+pub mod kill_switch;
 pub mod uia;
 #[cfg(target_os = "windows")]
 pub mod win32;
 
-pub use coords::{MonitorRect, NormalizedBBox, NormalizedPoint, PhysicalPoint};
+pub use coords::{
+    clamp_point_to_monitor, physical_to_sendinput_absolute, MonitorRect, NormalizedBBox,
+    NormalizedPoint, PhysicalPoint, VirtualDesktopRect,
+};
 pub use error::WindowsError;
+pub use input::{
+    is_extended_key, parse_hotkey_tokens, virtual_key_code, ClipboardProvider, InputController,
+    MouseButton, ScrollDirection, VirtualKey,
+};
+pub use kill_switch::{AbortReason, KillSwitchConfig, KillSwitchTracker};
+pub use uia::{
+    is_interactive_control_type_name, is_valid_control_snapshot, uia_control_type_name,
+    UiaCollector, UiaControlSnapshot, UiaProvider, UiaTreeSnapshot, UIA_MAX_DEPTH,
+    UIA_MAX_ELEMENTS, UIA_TIMEOUT_MS,
+};

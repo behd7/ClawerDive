@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
 
-[lints]
-workspace = true
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true

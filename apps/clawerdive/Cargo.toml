@@ -12,6 +12,4 @@ dive-providers = { path = "../../crates/dive-providers" }
 dive-safety = { path = "../../crates/dive-safety" }
 dive-windows = { path = "../../crates/dive-windows" }
 tracing.workspace = true
-
-[lints]
-workspace = true
+tokio-util.workspace = true

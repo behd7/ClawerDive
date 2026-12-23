@@ -1,4 +1,5 @@
 mod bench;
+mod check_windows;
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -10,11 +11,13 @@ ClawerDive - realtime multimodal desktop assistant (Phase 1A capture pipeline)
 
 USAGE:
     clawerdive --check-config <path>
+    clawerdive --check-windows
     clawerdive --bench-capture [frames] [--max-width <u32>] [--quality <u8>]
     clawerdive --help
 
 OPTIONS:
     --check-config <path>    Load, validate and summarize a configuration file
+    --check-windows          Read-only Windows diagnostics (DPI, UIPI, UIA, kill switch)
     --bench-capture [frames] Windows capture + resize + JPEG benchmark (default frames: 30)
     --max-width <u32>        Maximum benchmark output width (default: 1280)
     --quality <u8>           Benchmark JPEG quality, 1..=100 (default: 70)
@@ -40,6 +43,12 @@ fn main() -> Result<()> {
                 bail!("--check-config requires exactly one configuration file path\n\n{HELP}");
             }
             check_config(&args[1])
+        }
+        "--check-windows" => {
+            if args.len() != 1 {
+                bail!("--check-windows does not accept arguments\n\n{HELP}");
+            }
+            check_windows::run()
         }
         "--bench-capture" => {
             let (frames, max_width, quality) = parse_bench_args(&args[1..])?;

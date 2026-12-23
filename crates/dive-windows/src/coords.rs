@@ -35,6 +35,92 @@ pub struct NormalizedBBox {
     pub y_max: f64,
 }
 
+/// Bounding rectangle of the whole virtual desktop in physical pixels.
+///
+/// `left` / `top` may be negative when secondary monitors are arranged to the
+/// left of or above the primary monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualDesktopRect {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Clamp a physical point into the inclusive pixel range of `monitor`.
+///
+/// The legal pixel range is `[origin, origin + size - 1]` on each axis, so a
+/// point that landed on the exclusive right/bottom edge is pulled back inside.
+pub fn clamp_point_to_monitor(
+    point: PhysicalPoint,
+    monitor: MonitorRect,
+) -> Result<PhysicalPoint, WindowsError> {
+    validate_monitor(monitor)?;
+    let min_x = i64::from(monitor.origin_x);
+    let min_y = i64::from(monitor.origin_y);
+    let max_x = min_x + i64::from(monitor.width) - 1;
+    let max_y = min_y + i64::from(monitor.height) - 1;
+    if max_x > i64::from(i32::MAX) || max_y > i64::from(i32::MAX) {
+        return Err(WindowsError::InvalidMonitorBounds(format!(
+            "monitor max pixel exceeds i32 range: origin=({}, {}), size={}x{}",
+            monitor.origin_x, monitor.origin_y, monitor.width, monitor.height
+        )));
+    }
+    let clamped_x = i64::from(point.x).clamp(min_x, max_x);
+    let clamped_y = i64::from(point.y).clamp(min_y, max_y);
+    Ok(PhysicalPoint {
+        x: i32::try_from(clamped_x).map_err(|_| {
+            WindowsError::InvalidMonitorBounds("clamped x exceeds i32 range".to_owned())
+        })?,
+        y: i32::try_from(clamped_y).map_err(|_| {
+            WindowsError::InvalidMonitorBounds("clamped y exceeds i32 range".to_owned())
+        })?,
+    })
+}
+
+/// Map a virtual-desktop physical pixel point to the `SendInput` absolute
+/// coordinate space `[0, 65535]` (with `MOUSEEVENTF_VIRTUALDESK`).
+///
+/// Points outside the desktop are clamped to the desktop bounds first, and
+/// single-pixel axes map to `0`. Returns `InvalidMonitorBounds` for zero-sized
+/// desktops.
+pub fn physical_to_sendinput_absolute(
+    point: PhysicalPoint,
+    desktop: VirtualDesktopRect,
+) -> Result<(i32, i32), WindowsError> {
+    if desktop.width == 0 || desktop.height == 0 {
+        return Err(WindowsError::InvalidMonitorBounds(format!(
+            "virtual desktop must have non-zero size, got {}x{}",
+            desktop.width, desktop.height
+        )));
+    }
+    let left = i64::from(desktop.left);
+    let top = i64::from(desktop.top);
+    let right = left + i64::from(desktop.width) - 1;
+    let bottom = top + i64::from(desktop.height) - 1;
+    if right > i64::from(i32::MAX) || bottom > i64::from(i32::MAX) {
+        return Err(WindowsError::InvalidMonitorBounds(format!(
+            "virtual desktop extends beyond i32 range: left={left}, top={top}, width={}, height={}",
+            desktop.width, desktop.height
+        )));
+    }
+
+    let clamped_x = i64::from(point.x).clamp(left, right);
+    let clamped_y = i64::from(point.y).clamp(top, bottom);
+    let axis = |offset: i64, extent: u32| -> i32 {
+        if extent <= 1 {
+            0
+        } else {
+            let scaled = (offset as f64 * 65535.0 / f64::from(extent - 1)).round();
+            scaled.clamp(0.0, 65535.0) as i32
+        }
+    };
+    Ok((
+        axis(clamped_x - left, desktop.width),
+        axis(clamped_y - top, desktop.height),
+    ))
+}
+
 /// Map a normalized point in `[0, coord_scale]` to a virtual-desktop physical
 /// pixel coordinate for the given monitor.
 ///
@@ -383,5 +469,131 @@ mod tests {
             error,
             WindowsError::InvalidNormalizedCoordinate(_)
         ));
+    }
+
+    #[test]
+    fn maps_sendinput_absolute_for_primary_desktop() {
+        let desktop = VirtualDesktopRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let cases = [
+            (PhysicalPoint { x: 0, y: 0 }, (0, 0)),
+            (PhysicalPoint { x: 1919, y: 0 }, (65535, 0)),
+            (PhysicalPoint { x: 0, y: 1079 }, (0, 65535)),
+            (PhysicalPoint { x: 1919, y: 1079 }, (65535, 65535)),
+            (PhysicalPoint { x: 960, y: 540 }, (32785, 32798)),
+        ];
+        for (point, expected) in cases {
+            let mapped = physical_to_sendinput_absolute(point, desktop)
+                .expect("primary desktop point should map");
+            assert_eq!(mapped, expected, "point {point:?}");
+        }
+    }
+
+    #[test]
+    fn maps_sendinput_absolute_for_negative_desktop_origin() {
+        let desktop = VirtualDesktopRect {
+            left: -100,
+            top: -50,
+            width: 201,
+            height: 101,
+        };
+        assert_eq!(
+            physical_to_sendinput_absolute(PhysicalPoint { x: -100, y: -50 }, desktop)
+                .expect("top-left should map"),
+            (0, 0)
+        );
+        assert_eq!(
+            physical_to_sendinput_absolute(PhysicalPoint { x: 100, y: 50 }, desktop)
+                .expect("bottom-right should map"),
+            (65535, 65535)
+        );
+        // Center maps to the midpoint with half-away-from-zero rounding.
+        assert_eq!(
+            physical_to_sendinput_absolute(PhysicalPoint { x: 0, y: 0 }, desktop)
+                .expect("center should map"),
+            (32768, 32768)
+        );
+        // Out-of-desktop points are clamped to the edges.
+        assert_eq!(
+            physical_to_sendinput_absolute(PhysicalPoint { x: -999, y: 999 }, desktop)
+                .expect("out-of-range point should clamp"),
+            (0, 65535)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_sized_virtual_desktop_for_sendinput() {
+        for desktop in [
+            VirtualDesktopRect {
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 1080,
+            },
+            VirtualDesktopRect {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 0,
+            },
+        ] {
+            let error = physical_to_sendinput_absolute(PhysicalPoint { x: 0, y: 0 }, desktop)
+                .expect_err("zero-sized desktop must be rejected");
+            assert!(matches!(error, WindowsError::InvalidMonitorBounds(_)));
+        }
+    }
+
+    #[test]
+    fn clamps_points_to_monitor_inclusive_pixel_bounds() {
+        let primary = MonitorRect {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(
+            clamp_point_to_monitor(PhysicalPoint { x: 1920, y: 1080 }, primary)
+                .expect("point should clamp"),
+            PhysicalPoint { x: 1919, y: 1079 }
+        );
+        assert_eq!(
+            clamp_point_to_monitor(PhysicalPoint { x: -10, y: -1 }, primary)
+                .expect("point should clamp"),
+            PhysicalPoint { x: 0, y: 0 }
+        );
+
+        let negative = MonitorRect {
+            origin_x: -1920,
+            origin_y: -200,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(
+            clamp_point_to_monitor(PhysicalPoint { x: -2500, y: 2000 }, negative)
+                .expect("point should clamp"),
+            PhysicalPoint { x: -1920, y: 879 }
+        );
+        assert_eq!(
+            clamp_point_to_monitor(PhysicalPoint { x: -100, y: 900 }, negative)
+                .expect("point should clamp"),
+            PhysicalPoint { x: -100, y: 879 }
+        );
+    }
+
+    #[test]
+    fn rejects_zero_sized_monitor_for_clamp() {
+        let zero = MonitorRect {
+            origin_x: 0,
+            origin_y: 0,
+            width: 0,
+            height: 1080,
+        };
+        let error = clamp_point_to_monitor(PhysicalPoint { x: 0, y: 0 }, zero)
+            .expect_err("zero-sized monitor must be rejected");
+        assert!(matches!(error, WindowsError::InvalidMonitorBounds(_)));
     }
 }

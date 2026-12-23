@@ -5,6 +5,3 @@ edition.workspace = true
 
 [dependencies]
 thiserror.workspace = true
-
-[lints]
-workspace = true
