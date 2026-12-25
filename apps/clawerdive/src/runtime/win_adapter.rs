@@ -6,27 +6,34 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use dive_capture::diff::FrameThumbnail;
 use dive_capture::pipeline::{EncodeOptions, FrameProcessor};
-use dive_capture::stream::LatestFrameChannel;
+use dive_capture::smart_fps::{SmartFpsConfig, SmartFpsScheduler};
+use dive_capture::stream::{HighResFrameCache, LatestFrameChannel};
 use dive_capture::windows_backend::{
     CaptureEvent, CaptureEventHandler, CaptureSession, CaptureStreamOptions, WindowsFrameSource,
 };
+use dive_capture::{CaptureError, EncodedFrame};
 use dive_capture::{FrameSource, LatestFrameReceiver, LatestFrameSender};
 use dive_core::config::AppConfig;
 use dive_core::metrics::MetricsRegistry;
+use dive_core::telemetry::now_epoch_ms;
 use dive_windows::kill_switch::KillSwitchConfig;
 use dive_windows::win32::clipboard::Win32Clipboard;
 use dive_windows::win32::dpi::{try_enable_per_monitor_v2_dpi, virtual_desktop_rect};
 use dive_windows::win32::hook::Win32KillSwitch;
 use dive_windows::win32::input::Win32InputController;
 use dive_windows::win32::uia::Win32UiaProvider;
+use dive_windows::win32::window::Win32WindowManager;
 use dive_windows::{MonitorRect, WindowsError};
 use tokio_util::sync::CancellationToken;
 use windows::core::PCWSTR;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use super::engine::{KillSwitch, KillSwitchAbortInfo, KillSwitchFactory};
+use super::engine::{
+    CaptureSignals, HighResFrameSource, KillSwitch, KillSwitchAbortInfo, KillSwitchFactory,
+};
 use super::executor::{DesktopToolExecutor, ShellOutput, SystemToolRunner};
 
 const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -277,24 +284,54 @@ struct CaptureEncodeHandler {
     processor: FrameProcessor,
     options: EncodeOptions,
     sender: LatestFrameSender,
-    min_encode_interval: Duration,
-    last_encoded_at: Option<Instant>,
+    scheduler: SmartFpsScheduler,
+    last_action_epoch_ms: u64,
+    signals: CaptureSignals,
+    high_res_cache: HighResFrameCache,
     force_encode: Arc<AtomicBool>,
     metrics: Arc<MetricsRegistry>,
+}
+
+impl CaptureEncodeHandler {
+    fn sync_signals(&mut self) {
+        let action_epoch = self.signals.action_epoch_ms.load(Ordering::Acquire);
+        if action_epoch != 0 && action_epoch != self.last_action_epoch_ms {
+            self.scheduler.notify_action(action_epoch);
+            self.last_action_epoch_ms = action_epoch;
+        }
+        self.scheduler
+            .set_active(self.signals.session_active.load(Ordering::Acquire));
+    }
 }
 
 impl CaptureEventHandler for CaptureEncodeHandler {
     fn on_capture_event(&mut self, event: CaptureEvent<'_>) {
         self.metrics.record_capture_raw();
-        let force = self.force_encode.swap(false, Ordering::AcqRel);
-        if !force {
-            if let Some(last) = self.last_encoded_at {
-                if last.elapsed() < self.min_encode_interval {
-                    return;
-                }
-            }
+        if self.signals.privacy_paused.load(Ordering::Acquire) {
+            return;
         }
-        self.last_encoded_at = Some(Instant::now());
+        self.sync_signals();
+        let now_ms = now_epoch_ms();
+        let thumbnail = match FrameThumbnail::from_raw_frame(event.frame) {
+            Ok(thumbnail) => thumbnail,
+            Err(error) => {
+                self.metrics.record_capture_dropped();
+                tracing::warn!(%error, "thumbnail sampling failed");
+                return;
+            }
+        };
+        let forced = self.force_encode.swap(false, Ordering::AcqRel);
+        let decision = self.scheduler.evaluate(now_ms, thumbnail, forced);
+        let force_high_res = self.signals.force_high_res.swap(false, Ordering::AcqRel);
+        if !decision.should_encode && !force_high_res {
+            return;
+        }
+        // Copy the full raw frame only for an actual encode or an explicit
+        // high-res grounding request, never for every 165Hz callback.
+        let _ = self.high_res_cache.try_update(event.frame.clone());
+        if !decision.should_encode {
+            return;
+        }
         let copy_us = u64::try_from(event.copy_time.as_micros()).unwrap_or(u64::MAX);
         match self.processor.process_to_jpeg(event.frame, self.options) {
             Ok(encoded) => {
@@ -306,7 +343,7 @@ impl CaptureEventHandler for CaptureEncodeHandler {
                     encoded.encode_us,
                     total_us,
                     u64::try_from(encoded.frame.data.len()).unwrap_or(u64::MAX),
-                    force,
+                    forced,
                 );
                 self.sender.publish(encoded.frame);
                 self.metrics
@@ -320,6 +357,24 @@ impl CaptureEventHandler for CaptureEncodeHandler {
     }
 }
 
+struct HighResCaptureSource {
+    cache: HighResFrameCache,
+    processor: Mutex<FrameProcessor>,
+}
+
+impl HighResFrameSource for HighResCaptureSource {
+    fn encode_latest(&self, options: EncodeOptions) -> Result<Option<EncodedFrame>, CaptureError> {
+        let mut processor = self.processor.lock().map_err(|_| {
+            CaptureError::InvalidArgument("grounding frame processor lock poisoned".to_owned())
+        })?;
+        self.cache.encode_latest(&mut processor, options)
+    }
+
+    fn clear(&self) {
+        self.cache.clear();
+    }
+}
+
 /// Assembled Windows runtime pieces for the CLI session engine.
 pub struct WindowsRuntimeParts {
     pub executor: Arc<DesktopToolExecutor>,
@@ -327,26 +382,44 @@ pub struct WindowsRuntimeParts {
     pub frames: Option<LatestFrameReceiver>,
     pub capture_guard: Option<WindowsCaptureGuard>,
     pub force_encode: Option<Arc<AtomicBool>>,
+    pub capture_signals: Option<CaptureSignals>,
+    pub high_res_frame: Option<Arc<dyn HighResFrameSource>>,
 }
+
+type CapturePipelineParts = (
+    LatestFrameReceiver,
+    WindowsCaptureGuard,
+    Arc<AtomicBool>,
+    CaptureSignals,
+    Arc<dyn HighResFrameSource>,
+);
 
 fn start_capture_pipeline(
     config: &AppConfig,
     metrics: &Arc<MetricsRegistry>,
-) -> Result<(LatestFrameReceiver, WindowsCaptureGuard, Arc<AtomicBool>), String> {
+) -> Result<CapturePipelineParts, String> {
     let (sender, receiver) = LatestFrameChannel::new();
     let options = EncodeOptions {
         max_width: config.capture.stream_max_width,
         jpeg_quality: config.capture.jpeg_quality,
     };
-    let min_encode_interval =
-        Duration::from_secs_f64((1.0 / config.capture.active_fps.max(1.0)).clamp(0.1, 1.0));
+    let smart_config = SmartFpsConfig {
+        idle_fps: config.capture.idle_fps,
+        active_fps: config.capture.active_fps,
+        verify_delays_ms: config.capture.verify_delays_ms.clone(),
+        ..SmartFpsConfig::default()
+    };
     let force_encode = Arc::new(AtomicBool::new(false));
+    let signals = CaptureSignals::default();
+    let high_res_cache = HighResFrameCache::default();
     let handler = CaptureEncodeHandler {
         processor: FrameProcessor::new(),
         options,
         sender,
-        min_encode_interval,
-        last_encoded_at: None,
+        scheduler: SmartFpsScheduler::new(smart_config),
+        last_action_epoch_ms: 0,
+        signals: signals.clone(),
+        high_res_cache: high_res_cache.clone(),
         force_encode: Arc::clone(&force_encode),
         metrics: Arc::clone(metrics),
     };
@@ -363,12 +436,18 @@ fn start_capture_pipeline(
         selection.active.as_str(),
         selection.fallback_reason.as_deref(),
     );
+    let high_res_source: Arc<dyn HighResFrameSource> = Arc::new(HighResCaptureSource {
+        cache: high_res_cache,
+        processor: Mutex::new(FrameProcessor::new()),
+    });
     Ok((
         receiver,
         WindowsCaptureGuard {
             session: Some(session),
         },
         force_encode,
+        signals,
+        high_res_source,
     ))
 }
 
@@ -401,14 +480,17 @@ pub fn build_runtime_parts(
             }
         }
     };
-    let executor = Arc::new(DesktopToolExecutor::new(
-        Box::new(Win32InputController::new()),
-        Arc::new(Win32UiaProvider),
-        Arc::new(Win32Clipboard),
-        Arc::new(Win32SystemRunner),
-        monitor,
-        dry_run,
-    ));
+    let executor = Arc::new(
+        DesktopToolExecutor::new(
+            Box::new(Win32InputController::new()),
+            Arc::new(Win32UiaProvider),
+            Arc::new(Win32Clipboard),
+            Arc::new(Win32SystemRunner),
+            monitor,
+            dry_run,
+        )
+        .with_window_manager(Arc::new(Win32WindowManager)),
+    );
     let kill_config = KillSwitchConfig {
         mouse_override_px: config.safety.mouse_override_px,
         double_esc_abort: config.safety.double_esc_abort,
@@ -416,11 +498,17 @@ pub fn build_runtime_parts(
     };
     let kill_switch_factory: Arc<dyn KillSwitchFactory> =
         Arc::new(Win32KillSwitchFactory::new(kill_config));
-    let (frames, capture_guard, force_encode) = if no_capture {
-        (None, None, None)
+    let (frames, capture_guard, force_encode, capture_signals, high_res_frame) = if no_capture {
+        (None, None, None, None, None)
     } else {
-        let (receiver, guard, force) = start_capture_pipeline(config, &metrics)?;
-        (Some(receiver), Some(guard), Some(force))
+        let (receiver, guard, force, signals, high_res) = start_capture_pipeline(config, &metrics)?;
+        (
+            Some(receiver),
+            Some(guard),
+            Some(force),
+            Some(signals),
+            Some(high_res),
+        )
     };
     Ok(WindowsRuntimeParts {
         executor,
@@ -428,6 +516,8 @@ pub fn build_runtime_parts(
         frames,
         capture_guard,
         force_encode,
+        capture_signals,
+        high_res_frame,
     })
 }
 

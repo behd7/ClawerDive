@@ -6,6 +6,22 @@ use dive_windows::{
 };
 use serde_json::{json, Map, Value};
 
+/// Window actions supported by `desktop_focus_window`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFocusAction {
+    List,
+    Focus,
+}
+
+impl WindowFocusAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Focus => "focus",
+        }
+    }
+}
+
 /// Clipboard actions supported by `system_clipboard`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardAction {
@@ -59,6 +75,11 @@ pub enum DesktopToolCall {
         command: String,
         cwd: Option<String>,
     },
+    DesktopFocusWindow {
+        action: WindowFocusAction,
+        query: Option<String>,
+        hwnd: Option<isize>,
+    },
 }
 
 impl DesktopToolCall {
@@ -73,6 +94,26 @@ impl DesktopToolCall {
             Self::SystemOpenApp { .. } => "system_open_app",
             Self::SystemClipboard { .. } => "system_clipboard",
             Self::SystemShell { .. } => "system_shell",
+            Self::DesktopFocusWindow { .. } => "desktop_focus_window",
+        }
+    }
+
+    /// Whether `desktop_type` will press Enter after typing.
+    pub fn press_enter(&self) -> bool {
+        matches!(
+            self,
+            Self::DesktopType {
+                press_enter: true,
+                ..
+            }
+        )
+    }
+
+    /// Normalized key combo for `desktop_hotkey` (for example `ctrl+enter`).
+    pub fn hotkey_combo(&self) -> Option<String> {
+        match self {
+            Self::DesktopHotkey { keys } => Some(key_names(keys)),
+            _ => None,
         }
     }
 
@@ -87,6 +128,7 @@ impl DesktopToolCall {
             Self::SystemOpenApp { name_or_path, .. } => Some(name_or_path.as_str()),
             Self::SystemClipboard { action, .. } => Some(action.as_str()),
             Self::SystemShell { command, .. } => Some(command.as_str()),
+            Self::DesktopFocusWindow { query, .. } => query.as_deref(),
         }
     }
 
@@ -139,6 +181,14 @@ impl DesktopToolCall {
             Self::SystemShell { command, cwd } => {
                 format!("system_shell command={command:?} cwd={cwd:?}")
             }
+            Self::DesktopFocusWindow {
+                action,
+                query,
+                hwnd,
+            } => format!(
+                "desktop_focus_window action={} query={query:?} hwnd={hwnd:?}",
+                action.as_str()
+            ),
         };
         truncate_text(&raw, 300)
     }
@@ -305,6 +355,23 @@ pub fn core_tool_definitions() -> Vec<ToolDefinition> {
                     "cwd": {"type": "string"}
                 },
                 "required": ["command"]
+            }),
+        },
+        ToolDefinition {
+            name: "desktop_focus_window".to_owned(),
+            description: "List native top-level windows or focus/restore a window by query or hwnd."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["focus", "list"],
+                        "default": "focus"
+                    },
+                    "query": {"type": "string", "description": "Window title or process name query."},
+                    "hwnd": {"type": "integer", "description": "Native window handle."}
+                }
             }),
         },
     ]
@@ -527,6 +594,32 @@ pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall,
                 .filter(|value| !value.is_empty());
             Ok(DesktopToolCall::SystemShell { command, cwd })
         }
+        "desktop_focus_window" => {
+            let action_raw = optional_string(&map, "action")?.unwrap_or_else(|| "focus".to_owned());
+            let action = match action_raw.trim().to_ascii_lowercase().as_str() {
+                "focus" => WindowFocusAction::Focus,
+                "list" => WindowFocusAction::List,
+                other => {
+                    return Err(format!("`action` must be focus or list, got `{other}`"));
+                }
+            };
+            let query = optional_string(&map, "query")?
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            let hwnd = optional_i64(&map, "hwnd")?
+                .map(|value| {
+                    isize::try_from(value).map_err(|_| "`hwnd` is out of range".to_owned())
+                })
+                .transpose()?;
+            if action == WindowFocusAction::Focus && query.is_none() && hwnd.is_none() {
+                return Err("desktop_focus_window focus requires `query` or `hwnd`".to_owned());
+            }
+            Ok(DesktopToolCall::DesktopFocusWindow {
+                action,
+                query,
+                hwnd,
+            })
+        }
         other => Err(format!("unsupported tool `{other}`")),
     }
 }
@@ -546,9 +639,9 @@ mod tests {
     }
 
     #[test]
-    fn registers_exactly_eight_core_tools() {
+    fn registers_exactly_nine_core_tools() {
         let definitions = core_tool_definitions();
-        assert_eq!(definitions.len(), 8);
+        assert_eq!(definitions.len(), 9);
         let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(
             names,
@@ -560,7 +653,8 @@ mod tests {
                 "desktop_inspect_ui",
                 "system_open_app",
                 "system_clipboard",
-                "system_shell"
+                "system_shell",
+                "desktop_focus_window"
             ]
         );
         assert!(definitions
@@ -711,5 +805,54 @@ mod tests {
         assert_eq!(call.tool_name(), "system_shell");
         assert_eq!(call.classification_target(), Some("echo hello"));
         assert!(call.summary().contains("system_shell"));
+    }
+
+    #[test]
+    fn parses_desktop_focus_window_and_exposes_context_helpers() {
+        let focus = parse_tool_call(&request(
+            "desktop_focus_window",
+            r#"{"action":"focus","query":"QQ"}"#,
+        ))
+        .expect("focus parses");
+        assert_eq!(focus.classification_target(), Some("QQ"));
+        match focus {
+            DesktopToolCall::DesktopFocusWindow {
+                action,
+                query,
+                hwnd,
+            } => {
+                assert_eq!(action, WindowFocusAction::Focus);
+                assert_eq!(query.as_deref(), Some("QQ"));
+                assert_eq!(hwnd, None);
+            }
+            other => panic!("unexpected call: {other:?}"),
+        }
+        let list = parse_tool_call(&request("desktop_focus_window", r#"{"action":"list"}"#))
+            .expect("list parses");
+        assert!(matches!(
+            list,
+            DesktopToolCall::DesktopFocusWindow {
+                action: WindowFocusAction::List,
+                ..
+            }
+        ));
+        assert!(parse_tool_call(&request("desktop_focus_window", r#"{}"#)).is_err());
+        assert!(parse_tool_call(&request(
+            "desktop_focus_window",
+            r#"{"action":"focus","hwnd":123}"#,
+        ))
+        .is_ok());
+
+        let press_enter = parse_tool_call(&request(
+            "desktop_type",
+            r#"{"text":"hi","press_enter":true}"#,
+        ))
+        .expect("type parses");
+        assert!(press_enter.press_enter());
+        assert_eq!(press_enter.hotkey_combo(), None);
+        let hotkey = parse_tool_call(&request("desktop_hotkey", r#"{"keys":["ctrl","enter"]}"#))
+            .expect("hotkey parses");
+        assert!(!hotkey.press_enter());
+        assert_eq!(hotkey.hotkey_combo().as_deref(), Some("ctrl+enter"));
     }
 }

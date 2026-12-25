@@ -7,29 +7,38 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dive_capture::{FrameFormat, LatestFrameReceiver};
+use dive_capture::{CaptureError, EncodeOptions, EncodedFrame, FrameFormat, LatestFrameReceiver};
 use dive_core::config::ExecutionMode;
 use dive_core::events::{ActionIdGenerator, EventBus, RuntimeEvent};
 use dive_core::metrics::{LocalizationSource, MetricsRegistry, MetricsSnapshot};
 use dive_core::secret::{format_sensitive_text, LogRedactor};
 use dive_core::state::{SessionState, SessionStateMachine};
 use dive_core::telemetry::{now_epoch_ms, SessionId, TelemetryWriter, TurnId, TurnIdGenerator};
+use dive_providers::grounding::{GroundingProvider, GroundingRequest};
 use dive_providers::realtime::{
     FunctionCallOutput, FunctionCallRequest, RealtimeEvent, RealtimeEventStream, RealtimeProvider,
     RealtimeSender, RealtimeSessionConfig,
 };
-use dive_safety::{classify_tool_action, evaluate, GateDecision, RiskLevel};
+use dive_safety::{
+    classify_tool_action_with_context, evaluate, ActionContext, GateDecision, PrivacyFilter,
+    RiskLevel,
+};
+use dive_windows::coords::normalized_to_physical;
+use dive_windows::{clamp_point_to_monitor, NormalizedPoint as WindowsNormalizedPoint};
 use serde_json::json;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use super::executor::{ConfirmationHandler, DesktopToolExecutor, ToolExecutionOutcome};
-use super::tools::{parse_tool_call, DesktopToolCall};
+use super::executor::{
+    ConfirmationHandler, DesktopToolExecutor, LocalizationAttempt, ResolvedTarget,
+    ToolExecutionOutcome, UiaLocalizationTrace,
+};
+use super::tools::{parse_tool_call, DesktopToolCall, WindowFocusAction};
 
 /// Structured physical abort metadata from a kill switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +69,23 @@ pub trait KillSwitchFactory: Send + Sync {
     fn create(&self) -> Result<Box<dyn KillSwitch>, String>;
 }
 
+type LatestStreamFallback = Arc<Mutex<Option<(Vec<u8>, u32, u32)>>>;
+
+/// Shared lock-free flags between the engine and capture callback.
+#[derive(Debug, Clone, Default)]
+pub struct CaptureSignals {
+    pub action_epoch_ms: Arc<AtomicU64>,
+    pub session_active: Arc<AtomicBool>,
+    pub force_high_res: Arc<AtomicBool>,
+    pub privacy_paused: Arc<AtomicBool>,
+}
+
+/// On-demand high-resolution JPEG source used by L2 visual grounding.
+pub trait HighResFrameSource: Send + Sync {
+    fn encode_latest(&self, options: EncodeOptions) -> Result<Option<EncodedFrame>, CaptureError>;
+    fn clear(&self) {}
+}
+
 /// Dependencies injected into [`SessionEngine::start`].
 pub struct EngineDependencies {
     pub executor: Arc<DesktopToolExecutor>,
@@ -75,6 +101,18 @@ pub struct EngineDependencies {
     pub telemetry: Option<Arc<TelemetryWriter>>,
     /// Centralized redactor used for text log previews.
     pub redactor: Option<Arc<LogRedactor>>,
+    /// Optional L2 visual grounding provider.
+    pub grounding: Option<Arc<dyn GroundingProvider>>,
+    /// Optional high-resolution raw-frame source for L2 grounding.
+    pub high_res_frame: Option<Arc<dyn HighResFrameSource>>,
+    /// Maximum image width for on-demand grounding JPEG encoding.
+    pub grounding_max_width: u32,
+    /// JPEG quality for on-demand grounding image encoding.
+    pub jpeg_quality: u8,
+    /// Privacy window blacklist; when matched frames/L2 uploads are blocked.
+    pub privacy_filter: Option<Arc<PrivacyFilter>>,
+    /// Shared Smart FPS / action-epoch capture signals.
+    pub capture_signals: Option<CaptureSignals>,
 }
 
 /// Tunable engine options.
@@ -135,9 +173,43 @@ enum ToolOutcome {
 }
 
 struct FrameRefreshRequest {
-    wait_for_fresh: bool,
     timeout: Duration,
-    reply: tokio::sync::oneshot::Sender<()>,
+    reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshOutcome {
+    Fresh,
+    TimedOut,
+    Aborted,
+}
+
+enum LocalizationPlan {
+    Proceed(Option<ResolvedTarget>),
+    Failed {
+        code: String,
+        message: String,
+        uia_trace: Option<UiaLocalizationTrace>,
+    },
+    Aborted,
+}
+
+#[derive(Debug, Clone)]
+struct LocalizationFailure {
+    code: String,
+    message: String,
+    uia_trace: Option<UiaLocalizationTrace>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CallLocalization {
+    resolved: Option<ResolvedTarget>,
+    failure: Option<LocalizationFailure>,
+}
+
+enum CallLocalizationOutcome {
+    Proceed(CallLocalization),
+    Aborted,
 }
 
 /// End-to-end realtime orchestration engine.
@@ -160,6 +232,13 @@ pub struct SessionEngine {
     frame_task: Option<JoinHandle<()>>,
     force_encode: Option<Arc<AtomicBool>>,
     verify_delay_ms: u64,
+    grounding: Option<Arc<dyn GroundingProvider>>,
+    high_res_frame: Option<Arc<dyn HighResFrameSource>>,
+    grounding_max_width: u32,
+    jpeg_quality: u8,
+    privacy_filter: Option<Arc<PrivacyFilter>>,
+    capture_signals: Option<CaptureSignals>,
+    latest_stream_fallback: Option<LatestStreamFallback>,
     ignored_response_ids: HashSet<String>,
     metrics: Arc<MetricsRegistry>,
     telemetry: Option<Arc<TelemetryWriter>>,
@@ -240,6 +319,13 @@ impl SessionEngine {
             frame_task: None,
             force_encode: deps.force_encode,
             verify_delay_ms: options.verify_delay_ms,
+            grounding: deps.grounding,
+            high_res_frame: deps.high_res_frame,
+            grounding_max_width: deps.grounding_max_width,
+            jpeg_quality: deps.jpeg_quality,
+            privacy_filter: deps.privacy_filter,
+            capture_signals: deps.capture_signals,
+            latest_stream_fallback: None,
             ignored_response_ids: HashSet::new(),
             metrics,
             telemetry,
@@ -271,19 +357,20 @@ impl SessionEngine {
         Ok(engine)
     }
 
-    fn spawn_frame_task(&mut self, frames: LatestFrameReceiver, idle_fps: f64) {
+    fn spawn_frame_task(&mut self, frames: LatestFrameReceiver, _idle_fps: f64) {
         let (refresh_tx, refresh_rx) = tokio::sync::mpsc::channel::<FrameRefreshRequest>(4);
         let paused = Arc::new(AtomicBool::new(false));
         let sender = self.sender.clone();
         let shutdown = self.shutdown_token.clone();
         let paused_task = Arc::clone(&paused);
         let metrics = Arc::clone(&self.metrics);
-        let fps = if idle_fps.is_finite() && idle_fps > 0.0 {
-            idle_fps
-        } else {
-            0.5
-        };
-        let period = Duration::from_secs_f64((1.0 / fps).max(0.016));
+        let executor = Arc::clone(&self.executor);
+        let privacy_filter = self.privacy_filter.clone();
+        let event_bus = self.event_bus.clone();
+        let capture_signals = self.capture_signals.clone();
+        let high_res_frame = self.high_res_frame.clone();
+        let latest_fallback = Arc::new(Mutex::new(None));
+        self.latest_stream_fallback = Some(Arc::clone(&latest_fallback));
         let handle = tokio::spawn(async move {
             run_frame_push_task(
                 frames,
@@ -291,8 +378,13 @@ impl SessionEngine {
                 shutdown,
                 refresh_rx,
                 paused_task,
-                period,
                 metrics,
+                executor,
+                privacy_filter,
+                event_bus,
+                latest_fallback,
+                capture_signals,
+                high_res_frame,
             )
             .await;
         });
@@ -301,39 +393,16 @@ impl SessionEngine {
         self.frame_task = Some(handle);
     }
 
-    async fn wait_verify_delay(
-        &mut self,
-        kill_token: &CancellationToken,
-    ) -> Result<bool, EngineError> {
-        if self.verify_delay_ms == 0 {
-            return Ok(true);
-        }
-        let kill = kill_token.clone();
-        let user_abort = self.abort_signal.clone();
-        tokio::select! {
-            biased;
-            _ = kill.cancelled() => {
-                self.handle_abort("kill_switch_during_verification").await?;
-                Ok(false)
-            }
-            _ = user_abort.cancelled() => {
-                self.handle_abort("user_abort_during_verification").await?;
-                Ok(false)
-            }
-            _ = tokio::time::sleep(Duration::from_millis(self.verify_delay_ms)) => Ok(true),
-        }
-    }
-
     async fn request_frame_refresh(
         &mut self,
-        wait_for_fresh: bool,
+        force_capture: bool,
         timeout_ms: u64,
         kill_token: &CancellationToken,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<RefreshOutcome, EngineError> {
         let Some(refresh_tx) = self.frame_refresh.clone() else {
-            return Ok(true);
+            return Ok(RefreshOutcome::TimedOut);
         };
-        if wait_for_fresh {
+        if force_capture {
             if let Some(force) = &self.force_encode {
                 force.store(true, Ordering::Release);
             }
@@ -341,14 +410,13 @@ impl SessionEngine {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if refresh_tx
             .send(FrameRefreshRequest {
-                wait_for_fresh,
                 timeout: Duration::from_millis(timeout_ms),
                 reply: reply_tx,
             })
             .await
             .is_err()
         {
-            return Ok(true);
+            return Ok(RefreshOutcome::TimedOut);
         }
         let kill = kill_token.clone();
         let user_abort = self.abort_signal.clone();
@@ -356,13 +424,16 @@ impl SessionEngine {
             biased;
             _ = kill.cancelled() => {
                 self.handle_abort("kill_switch_during_frame_refresh").await?;
-                Ok(false)
+                Ok(RefreshOutcome::Aborted)
             }
             _ = user_abort.cancelled() => {
                 self.handle_abort("user_abort_during_frame_refresh").await?;
-                Ok(false)
+                Ok(RefreshOutcome::Aborted)
             }
-            _ = reply_rx => Ok(true),
+            result = reply_rx => match result {
+                Ok(true) => Ok(RefreshOutcome::Fresh),
+                Ok(false) | Err(_) => Ok(RefreshOutcome::TimedOut),
+            },
         }
     }
 
@@ -413,6 +484,18 @@ impl SessionEngine {
             u64::try_from(self.state_entered_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.metrics.record_state_duration(from, elapsed_ms);
         self.state_entered_at = Instant::now();
+        if let Some(signals) = &self.capture_signals {
+            let active = matches!(
+                next,
+                SessionState::Thinking
+                    | SessionState::ToolRouting
+                    | SessionState::Grounding
+                    | SessionState::Confirming
+                    | SessionState::Acting
+                    | SessionState::Verifying
+            );
+            signals.session_active.store(active, Ordering::Release);
+        }
         self.event_bus
             .publish(RuntimeEvent::StateChanged { from, to: next });
         Ok(())
@@ -553,14 +636,15 @@ impl SessionEngine {
         self.turn_last_total_tokens = None;
         self.turn_total_tokens = 0;
         self.response_tool_counts.clear();
-        if self.frame_refresh.is_some()
-            && !self.request_frame_refresh(true, 150, &kill_token).await?
-        {
-            self.end_round();
-            let elapsed_ms = self.current_turn_started.map(elapsed_ms).unwrap_or(0);
-            self.finalize_turn(turn_id, elapsed_ms, Some("aborted_before_send"));
-            self.abort_signal = CancellationToken::new();
-            return Ok(());
+        if self.frame_refresh.is_some() {
+            let refresh = self.request_frame_refresh(true, 150, &kill_token).await?;
+            if refresh == RefreshOutcome::Aborted {
+                self.end_round();
+                let elapsed_ms = self.current_turn_started.map(elapsed_ms).unwrap_or(0);
+                self.finalize_turn(turn_id, elapsed_ms, Some("aborted_before_send"));
+                self.abort_signal = CancellationToken::new();
+                return Ok(());
+            }
         }
         self.transition_to(SessionState::Thinking)?;
         if let Err(error) = self.sender.send_text(text.to_owned(), true).await {
@@ -899,6 +983,23 @@ impl SessionEngine {
         let parsed = match parse_tool_call(request) {
             Ok(call) => call,
             Err(message) => {
+                self.metrics
+                    .record_tool_exec(&request.name, false, 0, false, false);
+                if let Some(writer) = &self.telemetry {
+                    if let Some(turn_id) = self.current_turn_id {
+                        writer.write_tool_exec(
+                            &self.session_id,
+                            turn_id,
+                            Some(action_id.get()),
+                            &request.name,
+                            &request.call_id,
+                            false,
+                            0,
+                            Some("invalid_arguments"),
+                            None,
+                        );
+                    }
+                }
                 let output = json!({
                     "ok": false,
                     "code": "invalid_arguments",
@@ -921,9 +1022,24 @@ impl SessionEngine {
             }
         };
 
-        let risk = classify_tool_action(parsed.tool_name(), parsed.classification_target());
+        let foreground = self.executor.foreground_window_context().await;
+        let action_context = ActionContext {
+            window_title: foreground.as_ref().map(|(title, _)| title.as_str()),
+            process_name: foreground.as_ref().map(|(_, process)| process.as_str()),
+            press_enter: parsed.press_enter(),
+        };
+        let risk_subject = parsed
+            .hotkey_combo()
+            .or_else(|| parsed.classification_target().map(str::to_owned));
+        let risk = classify_tool_action_with_context(
+            parsed.tool_name(),
+            risk_subject.as_deref(),
+            &action_context,
+        );
         let decision = evaluate(self.mode, risk, self.confirm_high_risk);
         let risk_level = Self::risk_label(risk);
+        let should_localize = decision != GateDecision::GuideOnly
+            && !(self.executor.is_dry_run() && super::executor::is_write_like(&parsed));
         self.metrics.record_safety_risk(risk_level);
         if let Some(writer) = &self.telemetry {
             if let Some(turn_id) = self.current_turn_id {
@@ -943,9 +1059,27 @@ impl SessionEngine {
         }
         match decision {
             GateDecision::Allow => {
+                let localization = if should_localize {
+                    match self
+                        .localize_call(&parsed, &*kill_token, foreground.as_ref())
+                        .await?
+                    {
+                        CallLocalizationOutcome::Proceed(localization) => localization,
+                        CallLocalizationOutcome::Aborted => return Ok(ToolOutcome::Aborted),
+                    }
+                } else {
+                    CallLocalization::default()
+                };
                 self.transition_to(SessionState::Acting)?;
                 match self
-                    .execute_and_report(action_id, request, &parsed, &*kill_token)
+                    .execute_and_report(
+                        action_id,
+                        request,
+                        &parsed,
+                        &*kill_token,
+                        localization.resolved,
+                        localization.failure,
+                    )
                     .await?
                 {
                     Some(_outcome) => Ok(ToolOutcome::Continue),
@@ -1034,9 +1168,28 @@ impl SessionEngine {
                     }
                 }
                 *kill_token = self.arm_round()?;
+                let localization = if should_localize {
+                    let fresh_foreground = self.executor.foreground_window_context().await;
+                    match self
+                        .localize_call(&parsed, &*kill_token, fresh_foreground.as_ref())
+                        .await?
+                    {
+                        CallLocalizationOutcome::Proceed(localization) => localization,
+                        CallLocalizationOutcome::Aborted => return Ok(ToolOutcome::Aborted),
+                    }
+                } else {
+                    CallLocalization::default()
+                };
                 self.transition_to(SessionState::Acting)?;
                 match self
-                    .execute_and_report(action_id, request, &parsed, &*kill_token)
+                    .execute_and_report(
+                        action_id,
+                        request,
+                        &parsed,
+                        &*kill_token,
+                        localization.resolved,
+                        localization.failure,
+                    )
                     .await?
                 {
                     Some(_outcome) => Ok(ToolOutcome::Continue),
@@ -1067,12 +1220,298 @@ impl SessionEngine {
         }
     }
 
+    async fn localize_call(
+        &mut self,
+        call: &DesktopToolCall,
+        kill_token: &CancellationToken,
+        foreground: Option<&(String, String)>,
+    ) -> Result<CallLocalizationOutcome, EngineError> {
+        let Some((target, approx_xy)) = localization_target(call) else {
+            return Ok(CallLocalizationOutcome::Proceed(CallLocalization::default()));
+        };
+        let target = target.to_owned();
+        match self.executor.localize_with_uia(&target, approx_xy).await {
+            LocalizationAttempt::Resolved(resolved) => {
+                Ok(CallLocalizationOutcome::Proceed(CallLocalization {
+                    resolved: Some(resolved),
+                    failure: None,
+                }))
+            }
+            LocalizationAttempt::NeedsGrounding(trace) => {
+                match self
+                    .resolve_after_uia_needs_grounding(
+                        &target, approx_xy, &trace, kill_token, foreground,
+                    )
+                    .await?
+                {
+                    LocalizationPlan::Proceed(found) => {
+                        Ok(CallLocalizationOutcome::Proceed(CallLocalization {
+                            resolved: found,
+                            failure: None,
+                        }))
+                    }
+                    LocalizationPlan::Failed {
+                        code,
+                        message,
+                        uia_trace,
+                    } => Ok(CallLocalizationOutcome::Proceed(CallLocalization {
+                        resolved: None,
+                        failure: Some(LocalizationFailure {
+                            code,
+                            message,
+                            uia_trace,
+                        }),
+                    })),
+                    LocalizationPlan::Aborted => Ok(CallLocalizationOutcome::Aborted),
+                }
+            }
+            LocalizationAttempt::Failed {
+                code,
+                message,
+                uia_trace,
+            } => Ok(CallLocalizationOutcome::Proceed(CallLocalization {
+                resolved: None,
+                failure: Some(LocalizationFailure {
+                    code,
+                    message,
+                    uia_trace,
+                }),
+            })),
+        }
+    }
+
+    fn approx_resolved(
+        &self,
+        approx_xy: WindowsNormalizedPoint,
+        trace: &UiaLocalizationTrace,
+    ) -> Option<ResolvedTarget> {
+        self.executor
+            .resolve_approx_point(approx_xy)
+            .ok()
+            .map(|point| ResolvedTarget {
+                point,
+                source: LocalizationSource::ApproxXyFallback,
+                uia_trace: Some(trace.clone()),
+            })
+    }
+
+    fn fallback_after_grounding(
+        &self,
+        target: &str,
+        approx_xy: Option<WindowsNormalizedPoint>,
+        trace: &UiaLocalizationTrace,
+    ) -> LocalizationPlan {
+        if let Some(approx) = approx_xy {
+            if let Some(resolved) = self.approx_resolved(approx, trace) {
+                return LocalizationPlan::Proceed(Some(resolved));
+            }
+        }
+        LocalizationPlan::Failed {
+            code: "target_not_found".to_owned(),
+            message: format!("target `{target}` was not found by UIA or visual grounding"),
+            uia_trace: Some(trace.clone()),
+        }
+    }
+
+    async fn encode_grounding_image(&self) -> Option<(Vec<u8>, u32, u32)> {
+        if let Some(source) = self.high_res_frame.clone() {
+            let options = EncodeOptions {
+                max_width: self.grounding_max_width.max(1),
+                jpeg_quality: self.jpeg_quality.clamp(1, 100),
+            };
+            let joined = tokio::task::spawn_blocking(move || source.encode_latest(options)).await;
+            match joined {
+                Ok(Ok(Some(encoded))) => {
+                    return Some((
+                        encoded.frame.data,
+                        encoded.target_width,
+                        encoded.target_height,
+                    ));
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "high-res grounding encode failed; falling back to stream frame");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "high-res grounding encode task failed; falling back to stream frame");
+                }
+            }
+        }
+        if let Some(cache) = &self.latest_stream_fallback {
+            if let Ok(guard) = cache.lock() {
+                if let Some((data, width, height)) = guard.as_ref() {
+                    return Some((data.clone(), *width, *height));
+                }
+            }
+        }
+        None
+    }
+
+    async fn resolve_after_uia_needs_grounding(
+        &mut self,
+        target: &str,
+        approx_xy: Option<WindowsNormalizedPoint>,
+        trace: &UiaLocalizationTrace,
+        kill_token: &CancellationToken,
+        foreground: Option<&(String, String)>,
+    ) -> Result<LocalizationPlan, EngineError> {
+        if let (Some(filter), Some((title, process))) = (&self.privacy_filter, foreground) {
+            if let Some(matched) = filter.check(title, process) {
+                tracing::warn!(
+                    target = %target,
+                    pattern = %matched.pattern,
+                    "skipping L2 grounding: foreground window matches privacy filter"
+                );
+                return Ok(self.fallback_after_grounding(target, approx_xy, trace));
+            }
+        }
+        let Some(grounding) = self.grounding.clone() else {
+            tracing::debug!(target = %target, "no grounding provider configured; using fallback");
+            return Ok(self.fallback_after_grounding(target, approx_xy, trace));
+        };
+        self.transition_to(SessionState::Grounding)?;
+        if let Some(signals) = &self.capture_signals {
+            signals.force_high_res.store(true, Ordering::Release);
+        }
+        let Some((image_jpeg, image_width, image_height)) = self.encode_grounding_image().await
+        else {
+            tracing::warn!(target = %target, "L2 grounding skipped: no screenshot available");
+            return Ok(self.fallback_after_grounding(target, approx_xy, trace));
+        };
+        let window_context = foreground.map(|(title, process)| format!("{title} ({process})"));
+        let request = GroundingRequest {
+            image_jpeg,
+            image_width,
+            image_height,
+            target_description: target.to_owned(),
+            window_context,
+        };
+        self.metrics.record_llm_request();
+        let started = Instant::now();
+        let result = {
+            let grounding_future = grounding.ground(&request);
+            tokio::pin!(grounding_future);
+            let kill = kill_token.clone();
+            let user_abort = self.abort_signal.clone();
+            tokio::select! {
+                biased;
+                _ = kill.cancelled() => {
+                    self.handle_abort("kill_switch_during_grounding").await?;
+                    return Ok(LocalizationPlan::Aborted);
+                }
+                _ = user_abort.cancelled() => {
+                    self.handle_abort("user_abort_during_grounding").await?;
+                    return Ok(LocalizationPlan::Aborted);
+                }
+                result = &mut grounding_future => result,
+            }
+        };
+        let elapsed = elapsed_ms(started);
+        match result {
+            Ok(grounded) => {
+                let (prompt_tokens, completion_tokens, total_tokens, cached_tokens) =
+                    match &grounded.usage {
+                        Some(usage) => (
+                            usage.prompt_tokens,
+                            usage.completion_tokens,
+                            usage.total_tokens,
+                            usage.cached_tokens,
+                        ),
+                        None => (None, None, None, None),
+                    };
+                self.metrics.record_llm_complete(
+                    elapsed,
+                    None,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    cached_tokens,
+                    0,
+                    0,
+                );
+                if let Some(total) = total_tokens {
+                    self.turn_total_tokens = self.turn_total_tokens.saturating_add(total);
+                    self.turn_last_total_tokens = Some(total);
+                }
+                if let Some(writer) = &self.telemetry {
+                    if let Some(turn_id) = self.current_turn_id {
+                        writer.write_llm_call(
+                            &self.session_id,
+                            turn_id,
+                            None,
+                            grounding.model_name(),
+                            elapsed,
+                            None,
+                            prompt_tokens,
+                            completion_tokens,
+                            total_tokens,
+                            cached_tokens,
+                            None,
+                        );
+                    }
+                }
+                let normalized = WindowsNormalizedPoint {
+                    x: grounded.point.x,
+                    y: grounded.point.y,
+                };
+                let monitor = self.executor.monitor();
+                if let Ok(physical) =
+                    normalized_to_physical(normalized, monitor, grounded.coord_scale)
+                {
+                    if let Ok(point) = clamp_point_to_monitor(physical, monitor) {
+                        return Ok(LocalizationPlan::Proceed(Some(ResolvedTarget {
+                            point,
+                            source: LocalizationSource::GroundingL2,
+                            uia_trace: Some(trace.clone()),
+                        })));
+                    }
+                }
+                tracing::warn!(
+                    target = %target,
+                    "L2 grounding returned invalid coordinates; falling back"
+                );
+                Ok(self.fallback_after_grounding(target, approx_xy, trace))
+            }
+            Err(error) => {
+                self.metrics.record_llm_error("grounding_error");
+                self.metrics
+                    .record_llm_complete(elapsed, None, None, None, None, None, 0, 0);
+                if let Some(writer) = &self.telemetry {
+                    if let Some(turn_id) = self.current_turn_id {
+                        writer.write_llm_call(
+                            &self.session_id,
+                            turn_id,
+                            None,
+                            grounding.model_name(),
+                            elapsed,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some("grounding_error"),
+                        );
+                    }
+                }
+                tracing::warn!(
+                    target = %target,
+                    error = %error,
+                    "L2 grounding failed; falling back to approx_xy"
+                );
+                Ok(self.fallback_after_grounding(target, approx_xy, trace))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn execute_and_report(
         &mut self,
         action_id: dive_core::ActionId,
         request: &FunctionCallRequest,
         call: &DesktopToolCall,
         kill_token: &CancellationToken,
+        resolved_target: Option<ResolvedTarget>,
+        localization_failure: Option<LocalizationFailure>,
     ) -> Result<Option<ToolExecutionOutcome>, EngineError> {
         self.event_bus.publish(RuntimeEvent::ToolStarted {
             action_id,
@@ -1085,11 +1524,31 @@ impl SessionEngine {
             let kill = kill_token.clone();
             let user_abort = self.abort_signal.clone();
             let call_clone = call.clone();
+            let resolved_clone = resolved_target.clone();
+            let failure_clone = localization_failure.clone();
+            let execution = async {
+                if let Some(failure) = failure_clone.as_ref() {
+                    executor
+                        .execute_localization_failure(
+                            action_id,
+                            &call_clone,
+                            &failure.code,
+                            &failure.message,
+                            failure.uia_trace.clone(),
+                        )
+                        .await
+                } else {
+                    executor
+                        .execute_resolved(action_id, &call_clone, resolved_clone)
+                        .await
+                }
+            };
+            tokio::pin!(execution);
             tokio::select! {
                 biased;
                 _ = kill.cancelled() => None,
                 _ = user_abort.cancelled() => None,
-                outcome = executor.execute(action_id, &call_clone) => Some(outcome),
+                outcome = &mut execution => Some(outcome),
             }
         };
         let Some(outcome) = outcome else {
@@ -1148,11 +1607,27 @@ impl SessionEngine {
         if modifies_screen {
             self.transition_to(SessionState::Verifying)?;
             if self.frame_refresh.is_some() {
-                if !self.wait_verify_delay(kill_token).await? {
+                if let Some(signals) = &self.capture_signals {
+                    signals
+                        .action_epoch_ms
+                        .store(now_epoch_ms(), Ordering::Release);
+                }
+                let first_timeout = if self.verify_delay_ms > 0 {
+                    self.verify_delay_ms.saturating_add(120)
+                } else {
+                    0
+                };
+                let first = self
+                    .request_frame_refresh(false, first_timeout, kill_token)
+                    .await?;
+                if first == RefreshOutcome::Aborted {
                     return Ok(None);
                 }
-                if !self.request_frame_refresh(true, 200, kill_token).await? {
-                    return Ok(None);
+                if first == RefreshOutcome::TimedOut {
+                    let fallback = self.request_frame_refresh(true, 200, kill_token).await?;
+                    if fallback == RefreshOutcome::Aborted {
+                        return Ok(None);
+                    }
                 }
             }
             self.sender
@@ -1272,6 +1747,87 @@ impl Drop for SessionEngine {
     }
 }
 
+async fn foreground_privacy_match(
+    executor: &Arc<DesktopToolExecutor>,
+    privacy_filter: Option<&Arc<PrivacyFilter>>,
+) -> Option<String> {
+    let filter = privacy_filter?;
+    if filter.is_empty() {
+        return None;
+    }
+    let foreground = executor.foreground_window_context().await?;
+    filter
+        .check(&foreground.0, &foreground.1)
+        .map(|matched| matched.pattern)
+}
+
+fn mark_privacy_paused(
+    privacy_paused: &mut bool,
+    pattern: &str,
+    cached: &mut Option<Vec<u8>>,
+    latest_fallback: &LatestStreamFallback,
+    high_res_frame: Option<&Arc<dyn HighResFrameSource>>,
+    capture_signals: Option<&CaptureSignals>,
+    event_bus: &EventBus,
+) {
+    if !*privacy_paused {
+        *privacy_paused = true;
+        tracing::warn!(pattern = %pattern, "privacy window detected; pausing screen frame upload");
+        event_bus.publish(RuntimeEvent::PrivacyPauseChanged {
+            paused: true,
+            reason: "privacy window matched".to_owned(),
+        });
+    }
+    if let Some(signals) = capture_signals {
+        signals.privacy_paused.store(true, Ordering::Release);
+    }
+    *cached = None;
+    if let Ok(mut slot) = latest_fallback.lock() {
+        *slot = None;
+    }
+    if let Some(source) = high_res_frame {
+        source.clear();
+    }
+}
+
+fn mark_privacy_cleared(
+    privacy_paused: &mut bool,
+    capture_signals: Option<&CaptureSignals>,
+    event_bus: &EventBus,
+) {
+    if let Some(signals) = capture_signals {
+        signals.privacy_paused.store(false, Ordering::Release);
+    }
+    if *privacy_paused {
+        *privacy_paused = false;
+        tracing::warn!("privacy window cleared; resuming screen frame upload");
+        event_bus.publish(RuntimeEvent::PrivacyPauseChanged {
+            paused: false,
+            reason: "privacy window cleared".to_owned(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_clean_frame(
+    sender: &RealtimeSender,
+    data: &[u8],
+    cached: &mut Option<Vec<u8>>,
+    latest_fallback: &LatestStreamFallback,
+    metrics: &Arc<MetricsRegistry>,
+    width: u32,
+    height: u32,
+) {
+    *cached = Some(data.to_vec());
+    if let Ok(mut slot) = latest_fallback.try_lock() {
+        *slot = Some((data.to_vec(), width, height));
+    }
+    if sender.send_image_jpeg(data.to_vec()).await.is_ok() {
+        metrics.record_image_sent();
+        metrics.record_capture_pushed();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_frame_push_task(
     mut frames: LatestFrameReceiver,
@@ -1279,74 +1835,136 @@ async fn run_frame_push_task(
     shutdown: CancellationToken,
     mut refresh_rx: tokio::sync::mpsc::Receiver<FrameRefreshRequest>,
     paused: Arc<AtomicBool>,
-    period: Duration,
     metrics: Arc<MetricsRegistry>,
+    executor: Arc<DesktopToolExecutor>,
+    privacy_filter: Option<Arc<PrivacyFilter>>,
+    event_bus: EventBus,
+    latest_fallback: LatestStreamFallback,
+    capture_signals: Option<CaptureSignals>,
+    high_res_frame: Option<Arc<dyn HighResFrameSource>>,
 ) {
     let mut cached: Option<Vec<u8>> = None;
-    let mut ticker = tokio::time::interval(period);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    ticker.tick().await;
+    let mut privacy_paused = false;
+    let mut poll_ticker = tokio::time::interval(Duration::from_millis(500));
+    poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    poll_ticker.tick().await;
 
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
+            _ = poll_ticker.tick(), if privacy_paused => {
+                if foreground_privacy_match(&executor, privacy_filter.as_ref()).await.is_none() {
+                    if let Some(signals) = &capture_signals {
+                        signals.privacy_paused.store(false, Ordering::Release);
+                    }
+                }
+            }
             latest = frames.recv_latest() => {
                 match latest {
                     Some(frame) => {
                         if frame.format == FrameFormat::Jpeg {
-                            cached = Some(frame.data.clone());
+                            if let Some(pattern) = foreground_privacy_match(&executor, privacy_filter.as_ref()).await {
+                                mark_privacy_paused(
+                                    &mut privacy_paused,
+                                    &pattern,
+                                    &mut cached,
+                                    &latest_fallback,
+                                    high_res_frame.as_ref(),
+                                    capture_signals.as_ref(),
+                                    &event_bus,
+                                );
+                                continue;
+                            }
+                            mark_privacy_cleared(&mut privacy_paused, capture_signals.as_ref(), &event_bus);
+                            if !paused.load(Ordering::Acquire) {
+                                deliver_clean_frame(
+                                    &sender,
+                                    &frame.data,
+                                    &mut cached,
+                                    &latest_fallback,
+                                    &metrics,
+                                    frame.bounds.width,
+                                    frame.bounds.height,
+                                )
+                                .await;
+                            } else {
+                                cached = Some(frame.data.clone());
+                                if let Ok(mut slot) = latest_fallback.try_lock() {
+                                    *slot = Some((
+                                        frame.data.clone(),
+                                        frame.bounds.width,
+                                        frame.bounds.height,
+                                    ));
+                                }
+                            }
                         }
                     }
                     None => break,
                 }
             }
             request = refresh_rx.recv() => {
-                let Some(FrameRefreshRequest { wait_for_fresh, timeout, reply }) = request else {
+                let Some(FrameRefreshRequest { timeout, reply }) = request else {
                     break;
                 };
-                if wait_for_fresh {
-                    let deadline = tokio::time::sleep(timeout);
-                    tokio::pin!(deadline);
-                    loop {
-                        tokio::select! {
-                            _ = shutdown.cancelled() => {
-                                let _ = reply.send(());
-                                return;
-                            }
-                            _ = &mut deadline => break,
-                            latest = frames.recv_latest() => {
-                                match latest {
-                                    Some(frame) => {
-                                        if frame.format == FrameFormat::Jpeg {
-                                            cached = Some(frame.data.clone());
+                let deadline = tokio::time::sleep(timeout);
+                tokio::pin!(deadline);
+                let mut fresh = false;
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {
+                            let _ = reply.send(false);
+                            return;
+                        }
+                        _ = &mut deadline => break,
+                        latest = frames.recv_latest() => {
+                            match latest {
+                                Some(frame) => {
+                                    if frame.format == FrameFormat::Jpeg {
+                                        if let Some(pattern) = foreground_privacy_match(&executor, privacy_filter.as_ref()).await {
+                                            mark_privacy_paused(
+                                                &mut privacy_paused,
+                                                &pattern,
+                                                &mut cached,
+                                                &latest_fallback,
+                                                high_res_frame.as_ref(),
+                                                capture_signals.as_ref(),
+                                                &event_bus,
+                                            );
+                                            fresh = false;
                                             break;
                                         }
+                                        mark_privacy_cleared(&mut privacy_paused, capture_signals.as_ref(), &event_bus);
+                                        if !paused.load(Ordering::Acquire) {
+                                            deliver_clean_frame(
+                                                &sender,
+                                                &frame.data,
+                                                &mut cached,
+                                                &latest_fallback,
+                                                &metrics,
+                                                frame.bounds.width,
+                                                frame.bounds.height,
+                                            )
+                                            .await;
+                                        } else {
+                                            cached = Some(frame.data.clone());
+                                            if let Ok(mut slot) = latest_fallback.try_lock() {
+                                                *slot = Some((
+                                                    frame.data.clone(),
+                                                    frame.bounds.width,
+                                                    frame.bounds.height,
+                                                ));
+                                            }
+                                        }
+                                        fresh = true;
+                                        break;
                                     }
-                                    None => break,
                                 }
+                                None => break,
                             }
                         }
                     }
                 }
-                if !paused.load(Ordering::Acquire) {
-                    if let Some(data) = cached.as_ref() {
-                        if sender.send_image_jpeg(data.clone()).await.is_ok() {
-                            metrics.record_image_sent();
-                            metrics.record_capture_pushed();
-                        }
-                    }
-                }
-                let _ = reply.send(());
-            }
-            _ = ticker.tick() => {
-                if !paused.load(Ordering::Acquire) {
-                    if let Some(data) = cached.as_ref() {
-                        if sender.send_image_jpeg(data.clone()).await.is_ok() {
-                            metrics.record_image_sent();
-                            metrics.record_capture_pushed();
-                        }
-                    }
-                }
+                let _ = reply.send(fresh);
             }
         }
     }
@@ -1361,7 +1979,30 @@ fn modifies_screen(call: &DesktopToolCall) -> bool {
             | DesktopToolCall::DesktopScroll { .. }
             | DesktopToolCall::SystemOpenApp { .. }
             | DesktopToolCall::SystemShell { .. }
+            | DesktopToolCall::DesktopFocusWindow {
+                action: WindowFocusAction::Focus,
+                ..
+            }
     )
+}
+
+fn localization_target(call: &DesktopToolCall) -> Option<(&str, Option<WindowsNormalizedPoint>)> {
+    match call {
+        DesktopToolCall::DesktopClick {
+            target: Some(target),
+            approx_xy,
+            ..
+        } => Some((target.as_str(), *approx_xy)),
+        DesktopToolCall::DesktopType {
+            target: Some(target),
+            ..
+        } => Some((target.as_str(), None)),
+        DesktopToolCall::DesktopScroll {
+            target: Some(target),
+            ..
+        } => Some((target.as_str(), None)),
+        _ => None,
+    }
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

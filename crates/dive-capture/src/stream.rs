@@ -128,6 +128,14 @@ impl HighResFrameCache {
         }
     }
 
+    /// Clear the cached raw frame (for example when a privacy window is
+    /// detected so stale pixels can never leak into later L2 grounding).
+    pub fn clear(&self) {
+        if let Ok(mut slot) = self.inner.lock() {
+            *slot = None;
+        }
+    }
+
     /// Clone the latest cached raw frame, if any.
     pub fn latest(&self) -> Option<Arc<RawFrame>> {
         self.inner.lock().ok().and_then(|slot| slot.clone())

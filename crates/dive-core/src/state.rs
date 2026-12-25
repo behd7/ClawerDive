@@ -49,7 +49,7 @@ impl SessionState {
             (Self::Thinking, Self::ToolRouting | Self::Listening) => true,
             (Self::ToolRouting, Self::Grounding | Self::Confirming | Self::Acting) => true,
             (Self::Grounding, Self::Confirming | Self::Acting) => true,
-            (Self::Confirming, Self::Acting | Self::Listening) => true,
+            (Self::Confirming, Self::Acting | Self::Grounding | Self::Listening) => true,
             (Self::Acting, Self::Verifying) => true,
             (Self::Verifying, Self::Thinking | Self::Listening) => true,
             (Self::Aborted, Self::Listening) => true,
@@ -205,5 +205,17 @@ mod tests {
             );
             assert_eq!(machine.state(), from);
         }
+    }
+
+    #[test]
+    fn confirming_can_transition_to_grounding_then_acting() {
+        let mut machine = SessionStateMachine::with_state(SessionState::Confirming);
+        machine
+            .transition_to(SessionState::Grounding)
+            .expect("Confirming -> Grounding allowed");
+        machine
+            .transition_to(SessionState::Acting)
+            .expect("Grounding -> Acting allowed");
+        assert_eq!(machine.state(), SessionState::Acting);
     }
 }

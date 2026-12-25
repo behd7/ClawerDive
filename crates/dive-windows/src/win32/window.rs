@@ -281,6 +281,14 @@ impl WindowManager for Win32WindowManager {
         self.focus_validated_window(to_hwnd(hwnd))
     }
 
+    fn foreground_window(&self) -> Result<Option<WindowInfo>, WindowsError> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(query_window_info(hwnd)))
+    }
+
     fn focus_by_query(&self, query: &str) -> Result<WindowInfo, WindowsError> {
         let query = query.trim();
         if query.is_empty() {

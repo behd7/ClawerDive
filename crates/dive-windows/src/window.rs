@@ -28,6 +28,16 @@ pub trait WindowManager: Send + Sync {
     fn list_windows(&self) -> Result<Vec<WindowInfo>, WindowsError>;
     fn focus_window(&self, hwnd: isize) -> Result<WindowInfo, WindowsError>;
     fn focus_by_query(&self, query: &str) -> Result<WindowInfo, WindowsError>;
+
+    /// Cheap foreground-window lookup. The default adapter scans
+    /// `list_windows()` so existing mock implementations keep working; native
+    /// implementations should override it with a single-handle query.
+    fn foreground_window(&self) -> Result<Option<WindowInfo>, WindowsError> {
+        Ok(self
+            .list_windows()?
+            .into_iter()
+            .find(|window| window.is_foreground))
+    }
 }
 
 fn normalize_query(raw: &str) -> String {

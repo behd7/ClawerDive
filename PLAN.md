@@ -325,11 +325,12 @@ privacy_window_patterns = ["(?i)1password", "(?i)bitwarden", "(?i)keepass"]
 - **验收标准**：能用文字或语音完成 3 个跨应用实测任务（例如「打开记事本写一段内容并保存到桌面」、「打开浏览器搜索指定内容」），全程可随时晃动鼠标 20ms 内打断。
 
 ### Phase 2：精准操控质变 —— L1/L2 混合定位 + 安全门控（4~5 天）
-- [ ] `dive-windows`：升级 UIA `IUIAutomationCacheRequest` 批量缓存 + 语义/模糊/空间混合打分器
-- [ ] `dive-providers`：实现 `OpenAiCompatGrounding` 接入阿里云百炼 `gui-plus`（及 `qwen3-vl-plus` 备选），完成 `[0, 1000]` 归一化坐标到多屏物理像素的精确换算
-- [ ] `dive-capture`：实现帧差检测 + Smart FPS（动作后 `+250ms/+700ms/+1400ms` 自动补推验证帧）
-- [ ] `dive-safety`：实现 L0/L1/L2 风险分级与高危操作暂停确认机制
+- [x] `dive-windows`：升级 UIA `IUIAutomationCacheRequest` 批量缓存 + 语义/模糊/空间混合打分器（已实现原生窗口枚举/激活 `WindowManager` 与 `match_uia_control` 多维打分）
+- [x] `dive-providers`：实现 `OpenAiCompatGrounding` 接入阿里云百炼 `gui-plus`（及 `qwen3-vl-plus` 备选），完成 `[0, 1000]` 归一化坐标到多屏物理像素的精确换算（`OpenAiCompatGroundingProvider` 已落地并接入引擎 L2 流程）
+- [x] `dive-capture`：实现帧差检测 + Smart FPS（动作后 `+250ms/+700ms/+1400ms` 自动补推验证帧）（`FrameThumbnail` / `SmartFpsScheduler` / `HighResFrameCache` 已完成并接入 Windows 抓屏回调与引擎验证帧等待）
+- [x] `dive-safety`：实现 L0/L1/L2 风险分级与高危操作暂停确认机制（新增上下文感知 `classify_tool_action_with_context` 与隐私窗口 `PrivacyFilter`，已接入引擎门控与推帧暂停）
 - **验收标准**：在原生 Win32/Edge/VS Code（L1 UIA 命中）及自绘界面/微信/网页 Canvas（L2 `gui-plus` 兜底）上，10 项常见点击与表单任务首步命中率显著提升；删除/发送/危险命令必触发确认。
+- **Phase 2C 验收说明**：已完成全部离线单元测试与 Mock 集成测试（原生窗口管理、L1→L2 混合定位、Grounding Token 计量、上下文确认、隐私窗口暂停推帧/L2 跳过、帧差提前完成验证、Smart FPS 调度与 `invalid_arguments` 连续 action_id 观测）及 Release 构建验证，待主人实机复测验收。
 
 ### Phase 3：高自由度形态 —— MCP 扩展 + 多模型 + 纯 Rust 桌面 UI（5~7 天）
 - [ ] `dive-mcp`：集成 `rmcp` 加载 `mcp_servers.json`（Stdio + Streamable HTTP），实现 Tool Router（置顶工具常驻 + `discover_mcp_tools` 按需激活）

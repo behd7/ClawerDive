@@ -89,6 +89,10 @@ pub enum RuntimeEvent {
     ProviderError {
         message: String,
     },
+    PrivacyPauseChanged {
+        paused: bool,
+        reason: String,
+    },
     SessionStopped,
 }
 
@@ -159,6 +163,11 @@ impl fmt::Debug for RuntimeEvent {
             Self::ProviderError { message } => f
                 .debug_struct("ProviderError")
                 .field("message_preview", &preview(message, 160))
+                .finish(),
+            Self::PrivacyPauseChanged { paused, reason } => f
+                .debug_struct("PrivacyPauseChanged")
+                .field("paused", paused)
+                .field("reason_preview", &preview(reason, 120))
                 .finish(),
             Self::SessionStopped => f.write_str("SessionStopped"),
         }

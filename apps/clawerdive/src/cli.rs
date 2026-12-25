@@ -11,10 +11,14 @@ use dive_core::logging::init_logging_with_counter;
 use dive_core::metrics::MetricsRegistry;
 use dive_core::secret::LogRedactor;
 use dive_core::telemetry::TelemetryWriter;
+use dive_providers::grounding::GroundingProvider;
 use dive_providers::realtime::{
     RealtimeModality, RealtimeProvider, RealtimeSessionConfig, WireTraceSink,
 };
-use dive_providers::{BoxFuture, DashScopeRealtimeProvider, OpenAiCompatVlmProvider};
+use dive_providers::{
+    BoxFuture, DashScopeRealtimeProvider, OpenAiCompatGroundingProvider, OpenAiCompatVlmProvider,
+};
+use dive_safety::PrivacyFilter;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -35,13 +39,14 @@ pub struct RunCliOptions {
 }
 
 const DEFAULT_SYSTEM_PROMPT: &str = "\
-你是 ClawerDive，一个运行在 Windows 桌面上的实时多模态助手。你可以看到当前屏幕画面，并可使用 8 个桌面工具：desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、system_open_app、system_clipboard、system_shell。\
+你是 ClawerDive，一个运行在 Windows 桌面上的实时多模态助手。你可以看到当前屏幕画面，并可使用 9 个桌面工具：desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、desktop_focus_window、system_open_app、system_clipboard、system_shell。\
 工作原则：\
-1. 优先使用桌面操作原语（desktop_click、desktop_type、desktop_hotkey、desktop_scroll、system_open_app），只读工具用 desktop_inspect_ui、system_clipboard 读取。\
-2. 原生控件可先做 1 次 desktop_inspect_ui；若遇 QQ、微信、Electron、网页等自绘界面找不到目标控件，直接基于屏幕画面使用 approx_xy 点击，禁止反复用 system_shell 编写 PowerShell UIAutomation 脚本探测控件。\
-3. 每次写操作后引擎会自动等待界面重绘并附上最新截图，直接以最新截图为准判断结果。\
-4. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发用户确认；不要尝试绕过。\
-5. 若工具返回 elevation_required（目标窗口权限高于当前程序）或 user_rejected（用户拒绝高风险操作），立即如实告知用户并停止重复尝试。回复简明清晰，操作完成后说明结果。";
+1. 优先使用桌面操作原语（desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、system_open_app），只读工具用 system_clipboard 读取。\
+2. 切换、前置或唤起后台/隐藏应用窗口必须优先使用 desktop_focus_window，禁止用 system_shell 编写 PowerShell ShowWindow/SetForegroundWindow 切窗。\
+3. 原生控件可先做 1 次 desktop_inspect_ui；若遇 QQ、微信、Electron、网页等自绘界面找不到目标控件，直接基于屏幕画面使用 approx_xy 点击，禁止反复用 system_shell 编写 PowerShell UIAutomation 脚本探测控件。\
+4. 每次写操作后引擎会自动等待界面重绘并附上最新截图，直接以最新截图为准判断结果。\
+5. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发用户确认；不要尝试绕过。\
+6. 若工具返回 elevation_required（目标窗口权限高于当前程序）或 user_rejected（用户拒绝高风险操作），立即如实告知用户并停止重复尝试。回复简明清晰，操作完成后说明结果。";
 
 /// Entry point for `--run-cli`.
 pub fn run(options: RunCliOptions) -> Result<()> {
@@ -219,6 +224,36 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         other => bail!("unsupported realtime provider kind `{other}`"),
     };
 
+    let grounding_name = config.grounding.active_provider.clone();
+    let grounding_config = config.grounding.providers.get(&grounding_name).cloned();
+    let grounding_model = grounding_config
+        .as_ref()
+        .map(|grounding_config| grounding_config.model.clone())
+        .unwrap_or_else(|| "none".to_owned());
+    let grounding: Option<Arc<dyn GroundingProvider>> = match grounding_config {
+        Some(grounding_config) if grounding_config.kind == "openai_compat_grounding" => {
+            let mut built =
+                OpenAiCompatGroundingProvider::new(grounding_name.clone(), grounding_config);
+            if let Some(sink) = wire_sink.clone() {
+                built = built.with_wire_sink(sink);
+            }
+            Some(Arc::new(built))
+        }
+        Some(grounding_config) => {
+            tracing::warn!(
+                kind = %grounding_config.kind,
+                provider = %grounding_name,
+                "unsupported grounding provider kind; L2 grounding disabled"
+            );
+            None
+        }
+        None => None,
+    };
+    let privacy_filter = Arc::new(
+        PrivacyFilter::from_patterns(&config.safety.privacy_window_patterns)
+            .context("invalid privacy_window_patterns in configuration")?,
+    );
+
     out_line("ClawerDive CLI starting");
     out_line(&format!("  config: {}", config_path.display()));
     out_line(&format!(
@@ -231,6 +266,8 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
     out_line(&format!("  provider: {provider_name}"));
     out_line(&format!("  kind: {kind}"));
     out_line(&format!("  model: {}", provider.model_name()));
+    out_line(&format!("  grounding_provider: {grounding_name}"));
+    out_line(&format!("  grounding_model: {grounding_model}"));
     out_line(&format!("  mode: {}", config.general.mode.as_str()));
     out_line(&format!(
         "  capture: {}",
@@ -291,6 +328,12 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         metrics: Some(Arc::clone(&metrics)),
         telemetry: Some(Arc::clone(&telemetry)),
         redactor: Some(Arc::new(LogRedactor::new(secrets.clone()))),
+        grounding,
+        high_res_frame: parts.high_res_frame,
+        grounding_max_width: config.capture.grounding_max_width,
+        jpeg_quality: config.capture.jpeg_quality,
+        privacy_filter: Some(privacy_filter),
+        capture_signals: parts.capture_signals,
     };
     let engine_options = EngineOptions {
         mode: config.general.mode,
@@ -369,6 +412,12 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
                         }
                         Ok(RuntimeEvent::ProviderError { message }) => {
                             err_line(&format!("[provider error] {message}"));
+                        }
+                        Ok(RuntimeEvent::PrivacyPauseChanged { paused, reason }) => {
+                            out_line(&format!(
+                                "[privacy] {}: {reason}",
+                                if paused { "paused" } else { "resumed" }
+                            ));
                         }
                         Ok(RuntimeEvent::ConfirmationRequested { .. })
                         | Ok(RuntimeEvent::StateChanged { .. })

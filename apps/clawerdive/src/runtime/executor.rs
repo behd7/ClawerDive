@@ -12,12 +12,13 @@ use dive_core::ActionId;
 use dive_providers::BoxFuture;
 use dive_windows::coords::normalized_to_physical;
 use dive_windows::{
-    clamp_point_to_monitor, ClipboardProvider, InputController, MonitorRect, MouseButton,
-    NormalizedPoint, PhysicalPoint, UiaControlSnapshot, UiaProvider, VirtualKey, WindowsError,
+    clamp_point_to_monitor, match_uia_control, ClipboardProvider, InputController, MonitorRect,
+    MouseButton, NormalizedPoint, PhysicalPoint, UiaControlSnapshot, UiaMatchKind, UiaProvider,
+    VirtualKey, WindowInfo, WindowManager, WindowsError, DEFAULT_UIA_CONFIDENCE_THRESHOLD,
 };
 use serde_json::{json, Value};
 
-use super::tools::{ClipboardAction, DesktopToolCall};
+use super::tools::{ClipboardAction, DesktopToolCall, WindowFocusAction};
 
 const UIA_TARGET_LOOKUP_LIMIT: usize = 150;
 const APPROX_COORD_SCALE: f64 = 1000.0;
@@ -56,6 +57,46 @@ pub struct ToolExecutionOutcome {
     pub error_code: Option<String>,
 }
 
+/// UIA lookup timing/truncation trace attached to localization results.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UiaLocalizationTrace {
+    pub elapsed_ms: Option<u64>,
+    pub visited_nodes: Option<usize>,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
+
+impl UiaLocalizationTrace {
+    fn from_snapshot(snapshot: &dive_windows::UiaTreeSnapshot) -> Self {
+        Self {
+            elapsed_ms: Some(elapsed_f64_ms(snapshot.elapsed_ms)),
+            visited_nodes: Some(snapshot.visited_nodes),
+            truncated: snapshot.truncated,
+            timed_out: snapshot.timed_out,
+        }
+    }
+}
+
+/// A resolved physical target point and how it was located.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedTarget {
+    pub point: PhysicalPoint,
+    pub source: LocalizationSource,
+    pub uia_trace: Option<UiaLocalizationTrace>,
+}
+
+/// Result of the L1 UIA localization pass.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocalizationAttempt {
+    Resolved(ResolvedTarget),
+    NeedsGrounding(UiaLocalizationTrace),
+    Failed {
+        code: String,
+        message: String,
+        uia_trace: Option<UiaLocalizationTrace>,
+    },
+}
+
 #[derive(Default)]
 struct ToolTrace {
     localization_source: Option<LocalizationSource>,
@@ -66,12 +107,35 @@ struct ToolTrace {
     error_code: Option<String>,
 }
 
+struct UnsupportedWindowManager;
+
+impl WindowManager for UnsupportedWindowManager {
+    fn list_windows(&self) -> Result<Vec<WindowInfo>, WindowsError> {
+        Err(WindowsError::Unsupported(
+            "window manager is not configured".to_owned(),
+        ))
+    }
+
+    fn focus_window(&self, _hwnd: isize) -> Result<WindowInfo, WindowsError> {
+        Err(WindowsError::Unsupported(
+            "window manager is not configured".to_owned(),
+        ))
+    }
+
+    fn focus_by_query(&self, _query: &str) -> Result<WindowInfo, WindowsError> {
+        Err(WindowsError::Unsupported(
+            "window manager is not configured".to_owned(),
+        ))
+    }
+}
+
 /// Executes `DesktopToolCall` values through injected trait implementations.
 pub struct DesktopToolExecutor {
     input: Arc<Mutex<Box<dyn InputController + Send>>>,
     uia: Arc<dyn UiaProvider + Send + Sync>,
     clipboard: Arc<dyn ClipboardProvider + Send + Sync>,
     system: Arc<dyn SystemToolRunner + Send + Sync>,
+    window_manager: Arc<dyn WindowManager>,
     monitor: MonitorRect,
     dry_run: bool,
 }
@@ -90,20 +154,174 @@ impl DesktopToolExecutor {
             uia,
             clipboard,
             system,
+            window_manager: Arc::new(UnsupportedWindowManager),
             monitor,
             dry_run,
         }
     }
 
+    /// Inject a platform-neutral native window manager.
+    pub fn with_window_manager(mut self, window_manager: Arc<dyn WindowManager>) -> Self {
+        self.window_manager = window_manager;
+        self
+    }
+
+    /// Physical monitor rectangle used for coordinate conversion.
+    pub fn monitor(&self) -> MonitorRect {
+        self.monitor
+    }
+
+    /// Whether the executor is running in dry-run mode.
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    /// Build a structured failed outcome when localization failed before
+    /// tool execution (for example UIPI elevation).
+    pub async fn execute_localization_failure(
+        &self,
+        action_id: ActionId,
+        call: &DesktopToolCall,
+        code: &str,
+        message: &str,
+        uia_trace: Option<UiaLocalizationTrace>,
+    ) -> ToolExecutionOutcome {
+        let started = Instant::now();
+        tracing::info!(
+            action_id = %action_id,
+            tool = call.tool_name(),
+            code,
+            "desktop tool localization failed"
+        );
+        let localization_source = if code == "target_not_found" {
+            Some(LocalizationSource::TargetNotFound)
+        } else {
+            None
+        };
+        let (uia_elapsed_ms, uia_visited_nodes, uia_truncated, uia_timed_out) = match uia_trace {
+            Some(trace) => (
+                trace.elapsed_ms,
+                trace.visited_nodes,
+                trace.truncated,
+                trace.timed_out,
+            ),
+            None => (None, None, false, false),
+        };
+        ToolExecutionOutcome {
+            success: false,
+            output: json!({
+                "ok": false,
+                "code": code,
+                "message": message,
+            }),
+            elapsed_ms: elapsed_ms(started),
+            localization_source,
+            uia_elapsed_ms,
+            uia_visited_nodes,
+            uia_truncated,
+            uia_timed_out,
+            error_code: Some(code.to_owned()),
+        }
+    }
+
+    /// Query the current foreground window title/process name without
+    /// blocking the Tokio worker thread.
+    pub async fn foreground_window_context(&self) -> Option<(String, String)> {
+        let manager = Arc::clone(&self.window_manager);
+        let joined = tokio::task::spawn_blocking(move || manager.foreground_window()).await;
+        joined
+            .ok()?
+            .ok()?
+            .map(|window| (window.title, window.process_name))
+    }
+
+    /// Run the L1 UIA pass for a semantic target.
+    pub async fn localize_with_uia(
+        &self,
+        target: &str,
+        approx_xy: Option<NormalizedPoint>,
+    ) -> LocalizationAttempt {
+        let target_text = target.trim();
+        if target_text.is_empty() {
+            return LocalizationAttempt::NeedsGrounding(UiaLocalizationTrace::default());
+        }
+        match self.inspect_ui(UIA_TARGET_LOOKUP_LIMIT).await {
+            Ok(snapshot) => {
+                let trace = UiaLocalizationTrace::from_snapshot(&snapshot);
+                match match_uia_control(&snapshot.controls, target_text, approx_xy, self.monitor) {
+                    Some(matched) if matched.confidence >= DEFAULT_UIA_CONFIDENCE_THRESHOLD => {
+                        let source = match matched.kind {
+                            UiaMatchKind::ExactName | UiaMatchKind::ExactAutomationId => {
+                                LocalizationSource::UiaExact
+                            }
+                            _ => LocalizationSource::UiaContains,
+                        };
+                        LocalizationAttempt::Resolved(ResolvedTarget {
+                            point: matched.point,
+                            source,
+                            uia_trace: Some(trace),
+                        })
+                    }
+                    _ => LocalizationAttempt::NeedsGrounding(trace),
+                }
+            }
+            Err(WindowsError::ElevationRequired) => LocalizationAttempt::Failed {
+                code: "elevation_required".to_owned(),
+                message: "target window runs at a higher integrity level (UIPI); cannot interact"
+                    .to_owned(),
+                uia_trace: None,
+            },
+            Err(_) => LocalizationAttempt::NeedsGrounding(UiaLocalizationTrace::default()),
+        }
+    }
+
+    /// Convert normalized approximate coordinates into a clamped monitor point.
+    pub fn resolve_approx_point(
+        &self,
+        point: NormalizedPoint,
+    ) -> Result<PhysicalPoint, (String, String)> {
+        self.approx_to_point(point)
+    }
+
     /// Execute one tool call, returning structured JSON for the model.
+    #[cfg(test)]
     pub async fn execute(
         &self,
         action_id: ActionId,
         call: &DesktopToolCall,
     ) -> ToolExecutionOutcome {
+        self.execute_configured(action_id, call, None, true).await
+    }
+
+    /// Execute a tool call using a target already resolved by the L1/L2
+    /// localization pipeline (no repeat UIA lookup).
+    pub async fn execute_resolved(
+        &self,
+        action_id: ActionId,
+        call: &DesktopToolCall,
+        resolved_target: Option<ResolvedTarget>,
+    ) -> ToolExecutionOutcome {
+        self.execute_configured(action_id, call, resolved_target, false)
+            .await
+    }
+
+    async fn execute_configured(
+        &self,
+        action_id: ActionId,
+        call: &DesktopToolCall,
+        resolved_target: Option<ResolvedTarget>,
+        allow_internal_localization: bool,
+    ) -> ToolExecutionOutcome {
         let started = Instant::now();
         let mut trace = ToolTrace::default();
-        let result = self.execute_inner(call, &mut trace).await;
+        let result = self
+            .execute_inner(
+                call,
+                &mut trace,
+                resolved_target.as_ref(),
+                allow_internal_localization,
+            )
+            .await;
         let (success, output) = match result {
             Ok(value) => (true, value),
             Err((mut code, message)) => {
@@ -146,6 +364,8 @@ impl DesktopToolExecutor {
         &self,
         call: &DesktopToolCall,
         trace: &mut ToolTrace,
+        resolved_target: Option<&ResolvedTarget>,
+        allow_internal_localization: bool,
     ) -> Result<Value, (String, String)> {
         if self.dry_run && is_write_like(call) {
             return Ok(json!({
@@ -181,7 +401,13 @@ impl DesktopToolExecutor {
                 approx_xy,
             } => {
                 let point = self
-                    .resolve_point(target.as_deref(), *approx_xy, trace)
+                    .resolve_call_point(
+                        target.as_deref(),
+                        *approx_xy,
+                        trace,
+                        resolved_target,
+                        allow_internal_localization,
+                    )
                     .await?;
                 let button = *button;
                 self.run_input(move |input| input.click(point, button))
@@ -201,7 +427,16 @@ impl DesktopToolExecutor {
                 clear_first,
             } => {
                 let point = if target.is_some() {
-                    Some(self.resolve_point(target.as_deref(), None, trace).await?)
+                    Some(
+                        self.resolve_call_point(
+                            target.as_deref(),
+                            None,
+                            trace,
+                            resolved_target,
+                            allow_internal_localization,
+                        )
+                        .await?,
+                    )
                 } else {
                     None
                 };
@@ -247,7 +482,16 @@ impl DesktopToolExecutor {
                 target,
             } => {
                 let point = if target.is_some() {
-                    Some(self.resolve_point(target.as_deref(), None, trace).await?)
+                    Some(
+                        self.resolve_call_point(
+                            target.as_deref(),
+                            None,
+                            trace,
+                            resolved_target,
+                            allow_internal_localization,
+                        )
+                        .await?,
+                    )
                 } else {
                     None
                 };
@@ -326,6 +570,41 @@ impl DesktopToolExecutor {
                     }))
                 }
             },
+            DesktopToolCall::DesktopFocusWindow {
+                action,
+                query,
+                hwnd,
+            } => {
+                let manager = Arc::clone(&self.window_manager);
+                let action = *action;
+                let query = query.clone();
+                let hwnd = *hwnd;
+                let result = tokio::task::spawn_blocking(move || -> Result<Value, WindowsError> {
+                    match action {
+                        WindowFocusAction::List => manager.list_windows().map(|windows| {
+                            let items: Vec<Value> =
+                                windows.iter().take(30).map(window_info_to_json).collect();
+                            json!({"ok": true, "windows": items})
+                        }),
+                        WindowFocusAction::Focus => {
+                            let window = if let Some(handle) = hwnd {
+                                manager.focus_window(handle)?
+                            } else {
+                                manager.focus_by_query(query.as_deref().unwrap_or(""))?
+                            };
+                            Ok(json!({"ok": true, "window": window_info_to_json(&window)}))
+                        }
+                    }
+                })
+                .await
+                .map_err(|error| {
+                    (
+                        "blocking_task_failed".to_owned(),
+                        format!("blocking window task failed: {error}"),
+                    )
+                })?;
+                result.map_err(|error| map_windows_error("desktop_focus_window failed", error))
+            }
             DesktopToolCall::SystemShell { command, cwd } => {
                 let system = Arc::clone(&self.system);
                 let command_owned = command.clone();
@@ -384,42 +663,30 @@ impl DesktopToolExecutor {
             .map_err(|error| map_windows_error("approx_xy clamp failed", error))
     }
 
-    async fn resolve_point(
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_call_point(
         &self,
         target: Option<&str>,
         approx_xy: Option<NormalizedPoint>,
         trace: &mut ToolTrace,
+        resolved_target: Option<&ResolvedTarget>,
+        allow_internal_localization: bool,
     ) -> Result<PhysicalPoint, (String, String)> {
         if let Some(target_text) = target.map(str::trim).filter(|value| !value.is_empty()) {
-            match self.inspect_ui(UIA_TARGET_LOOKUP_LIMIT).await {
-                Ok(snapshot) => {
-                    trace.uia_elapsed_ms = Some(elapsed_f64_ms(snapshot.elapsed_ms));
-                    trace.uia_visited_nodes = Some(snapshot.visited_nodes);
-                    trace.uia_truncated = snapshot.truncated;
-                    trace.uia_timed_out = snapshot.timed_out;
-                    if let Some(point) =
-                        find_matching_control_point(&snapshot.controls, target_text, self.monitor)
-                    {
-                        let exact = snapshot.controls.iter().any(|control| {
-                            control.name.eq_ignore_ascii_case(target_text)
-                                || control.automation_id.eq_ignore_ascii_case(target_text)
-                        });
-                        trace.localization_source = Some(if exact {
-                            LocalizationSource::UiaExact
-                        } else {
-                            LocalizationSource::UiaContains
-                        });
-                        return Ok(point);
-                    }
+            if let Some(resolved) = resolved_target {
+                trace.localization_source = Some(resolved.source);
+                if let Some(uia) = &resolved.uia_trace {
+                    trace.uia_elapsed_ms = uia.elapsed_ms;
+                    trace.uia_visited_nodes = uia.visited_nodes;
+                    trace.uia_truncated = uia.truncated;
+                    trace.uia_timed_out = uia.timed_out;
                 }
-                Err(WindowsError::ElevationRequired) => {
-                    return Err((
-                        "elevation_required".to_owned(),
-                        "target window runs at a higher integrity level (UIPI); cannot interact"
-                            .to_owned(),
-                    ));
-                }
-                Err(_) => {}
+                return Ok(resolved.point);
+            }
+            if allow_internal_localization {
+                return self
+                    .resolve_point_internal(target_text, approx_xy, trace)
+                    .await;
             }
             if let Some(point) = approx_xy {
                 trace.localization_source = Some(LocalizationSource::ApproxXyFallback);
@@ -442,9 +709,58 @@ impl DesktopToolExecutor {
             "this action requires a semantic `target` or `approx_xy`".to_owned(),
         ))
     }
+
+    async fn resolve_point_internal(
+        &self,
+        target_text: &str,
+        approx_xy: Option<NormalizedPoint>,
+        trace: &mut ToolTrace,
+    ) -> Result<PhysicalPoint, (String, String)> {
+        match self.inspect_ui(UIA_TARGET_LOOKUP_LIMIT).await {
+            Ok(snapshot) => {
+                let uia_trace = UiaLocalizationTrace::from_snapshot(&snapshot);
+                trace.uia_elapsed_ms = uia_trace.elapsed_ms;
+                trace.uia_visited_nodes = uia_trace.visited_nodes;
+                trace.uia_truncated = uia_trace.truncated;
+                trace.uia_timed_out = uia_trace.timed_out;
+                if let Some(matched) =
+                    match_uia_control(&snapshot.controls, target_text, approx_xy, self.monitor)
+                {
+                    if matched.confidence >= DEFAULT_UIA_CONFIDENCE_THRESHOLD {
+                        trace.localization_source = Some(match matched.kind {
+                            UiaMatchKind::ExactName | UiaMatchKind::ExactAutomationId => {
+                                LocalizationSource::UiaExact
+                            }
+                            _ => LocalizationSource::UiaContains,
+                        });
+                        return Ok(matched.point);
+                    }
+                }
+            }
+            Err(WindowsError::ElevationRequired) => {
+                return Err((
+                    "elevation_required".to_owned(),
+                    "target window runs at a higher integrity level (UIPI); cannot interact"
+                        .to_owned(),
+                ));
+            }
+            Err(_) => {}
+        }
+        if let Some(point) = approx_xy {
+            trace.localization_source = Some(LocalizationSource::ApproxXyFallback);
+            return self.approx_to_point(point);
+        }
+        trace.localization_source = Some(LocalizationSource::TargetNotFound);
+        Err((
+            "target_not_found".to_owned(),
+            format!(
+                "target `{target_text}` was not found in the foreground UI tree; call desktop_inspect_ui first or provide approx_xy"
+            ),
+        ))
+    }
 }
 
-fn is_write_like(call: &DesktopToolCall) -> bool {
+pub fn is_write_like(call: &DesktopToolCall) -> bool {
     match call {
         DesktopToolCall::DesktopClick { .. }
         | DesktopToolCall::DesktopType { .. }
@@ -453,7 +769,9 @@ fn is_write_like(call: &DesktopToolCall) -> bool {
         | DesktopToolCall::SystemOpenApp { .. }
         | DesktopToolCall::SystemShell { .. } => true,
         DesktopToolCall::SystemClipboard { action, .. } => *action == ClipboardAction::Write,
-        DesktopToolCall::DesktopInspectUi { .. } => false,
+        DesktopToolCall::DesktopInspectUi { .. } | DesktopToolCall::DesktopFocusWindow { .. } => {
+            false
+        }
     }
 }
 
@@ -507,6 +825,7 @@ fn map_windows_error(context: &str, error: WindowsError) -> (String, String) {
             "target window runs at a higher integrity level (UIPI); cannot send input or read it"
                 .to_owned(),
         ),
+        WindowsError::InvalidInput(message) => ("invalid_arguments".to_owned(), message),
         WindowsError::InvalidMonitorBounds(message)
         | WindowsError::InvalidNormalizedCoordinate(message) => {
             ("invalid_coordinates".to_owned(), message)
@@ -515,62 +834,38 @@ fn map_windows_error(context: &str, error: WindowsError) -> (String, String) {
     }
 }
 
-fn control_center(control: &UiaControlSnapshot) -> Option<PhysicalPoint> {
-    let center_x = i64::from(control.bounds.origin_x) + i64::from(control.bounds.width / 2);
-    let center_y = i64::from(control.bounds.origin_y) + i64::from(control.bounds.height / 2);
-    Some(PhysicalPoint {
-        x: i32::try_from(center_x).ok()?,
-        y: i32::try_from(center_y).ok()?,
-    })
-}
-
-/// Select the best matching control and return its clamped physical center.
-///
-/// Matching is case-insensitive on `name` and `automation_id`: exact match
-/// beats substring match, and enabled controls are preferred over disabled
-/// ones.
+/// Select the highest-confidence UIA match at/above the default threshold.
+#[cfg(test)]
 pub fn find_matching_control_point(
     controls: &[UiaControlSnapshot],
     target: &str,
     monitor: MonitorRect,
 ) -> Option<PhysicalPoint> {
-    let needle = target.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return None;
+    let matched = match_uia_control(controls, target, None, monitor)?;
+    if matched.confidence >= DEFAULT_UIA_CONFIDENCE_THRESHOLD {
+        Some(matched.point)
+    } else {
+        None
     }
-    let mut best: Option<((u8, u8), PhysicalPoint)> = None;
-    for control in controls {
-        if control.is_offscreen {
-            continue;
-        }
-        let name = control.name.trim().to_ascii_lowercase();
-        let automation_id = control.automation_id.trim().to_ascii_lowercase();
-        let rank = if name == needle || automation_id == needle {
-            0u8
-        } else if name.contains(&needle) || automation_id.contains(&needle) {
-            1u8
-        } else {
-            continue;
-        };
-        let enabled_rank = if control.is_enabled { 0u8 } else { 1u8 };
-        let Some(center) = control_center(control) else {
-            continue;
-        };
-        let Ok(point) = clamp_point_to_monitor(center, monitor) else {
-            continue;
-        };
-        let key = (enabled_rank, rank);
-        if best
-            .as_ref()
-            .map(|(best_key, _)| key < *best_key)
-            .unwrap_or(true)
-        {
-            best = Some((key, point));
-        }
-    }
-    best.map(|(_, point)| point)
 }
 
+fn window_info_to_json(window: &WindowInfo) -> Value {
+    json!({
+        "hwnd": window.hwnd,
+        "pid": window.pid,
+        "title": window.title,
+        "process_name": window.process_name,
+        "bounds": {
+            "origin_x": window.bounds.origin_x,
+            "origin_y": window.bounds.origin_y,
+            "width": window.bounds.width,
+            "height": window.bounds.height,
+        },
+        "is_visible": window.is_visible,
+        "is_minimized": window.is_minimized,
+        "is_foreground": window.is_foreground,
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
