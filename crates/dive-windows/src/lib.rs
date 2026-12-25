@@ -9,8 +9,10 @@ pub mod error;
 pub mod input;
 pub mod kill_switch;
 pub mod uia;
+pub mod uia_matcher;
 #[cfg(target_os = "windows")]
 pub mod win32;
+pub mod window;
 
 pub use coords::{
     clamp_point_to_monitor, physical_to_sendinput_absolute, MonitorRect, NormalizedBBox,
@@ -39,3 +41,8 @@ pub use uia::{
     UiaCollector, UiaControlSnapshot, UiaProvider, UiaTreeSnapshot, UIA_MAX_DEPTH,
     UIA_MAX_ELEMENTS, UIA_TIMEOUT_MS,
 };
+pub use uia_matcher::{
+    match_uia_control, normalize_uia_label, rank_uia_controls, UiaMatchKind, UiaMatchResult,
+    DEFAULT_UIA_CONFIDENCE_THRESHOLD, UIA_APPROX_COORD_SCALE,
+};
+pub use window::{rank_windows, select_best_window, WindowInfo, WindowManager, WindowMatch};

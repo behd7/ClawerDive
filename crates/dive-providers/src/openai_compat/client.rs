@@ -35,7 +35,7 @@ const REJECTED_TOOL_OUTPUT: &str = r#"{"ok":false,"code":"user_rejected"}"#;
 const OBSERVATION_TEXT: &str = "这是操作后的最新屏幕截图，请基于最新画面判断结果并继续。";
 
 #[allow(deprecated)]
-fn ensure_rustls_crypto_provider() {
+pub(crate) fn ensure_rustls_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
@@ -248,7 +248,7 @@ impl Redactor {
     }
 }
 
-fn truncate_chars(text: &str, max: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 

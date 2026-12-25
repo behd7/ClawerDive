@@ -11,9 +11,11 @@ pub use dashscope::{
     DASHSCOPE_COMMAND_CHANNEL_CAPACITY, DASHSCOPE_EVENT_CHANNEL_CAPACITY,
 };
 pub use error::ProviderError;
-pub use grounding::{GroundingProvider, GroundingRequest, GroundingResult, NormalizedPoint};
+pub use grounding::{
+    GroundingBBox, GroundingProvider, GroundingRequest, GroundingResult, NormalizedPoint,
+};
 pub use openai_compat::{
-    OpenAiCompatVlmProvider, OPENAI_COMPAT_COMMAND_CHANNEL_CAPACITY,
+    OpenAiCompatGroundingProvider, OpenAiCompatVlmProvider, OPENAI_COMPAT_COMMAND_CHANNEL_CAPACITY,
     OPENAI_COMPAT_EVENT_CHANNEL_CAPACITY,
 };
 pub use realtime::{

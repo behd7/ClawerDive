@@ -221,7 +221,7 @@ pub(crate) fn parse_sse_data(payload: &str) -> SsePayload {
     }
 }
 
-fn parse_usage(value: &Value) -> Option<TokenUsage> {
+pub(crate) fn parse_usage(value: &Value) -> Option<TokenUsage> {
     let usage = value.get("usage")?;
     if !usage.is_object() {
         return None;
