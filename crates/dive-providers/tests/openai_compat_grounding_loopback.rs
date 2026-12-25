@@ -150,6 +150,17 @@ async fn next_request(requests: &mut mpsc::Receiver<CapturedRequest>) -> Capture
         .expect("request channel closed")
 }
 
+fn header_value(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.eq_ignore_ascii_case(name) {
+            Some(value.trim().to_owned())
+        } else {
+            None
+        }
+    })
+}
+
 fn provider_for(port: u16) -> OpenAiCompatGroundingProvider {
     OpenAiCompatGroundingProvider::new(
         "dashscope_gui".to_owned(),
@@ -159,6 +170,8 @@ fn provider_for(port: u16) -> OpenAiCompatGroundingProvider {
             api_key: SecretString::new(FAKE_API_KEY),
             model: "gui-plus-test".to_owned(),
             coord_scale: 1000,
+            thinking: Some("disabled".to_owned()),
+            session_header: Some("x-opencode-session".to_owned()),
         },
     )
 }
@@ -222,11 +235,16 @@ async fn grounding_request_format_and_result_parsing() {
         .starts_with("POST /compatible-mode/v1/chat/completions HTTP/1.1"));
     let lower_head = request1.head.to_ascii_lowercase();
     assert!(lower_head.contains(&format!("authorization: bearer {FAKE_API_KEY}")));
+    let session1 = header_value(&request1.head, "x-opencode-session")
+        .expect("session header present on grounding request");
+    assert!(!session1.is_empty());
+    assert!(session1.starts_with("sess-"));
     let body: Value = serde_json::from_str(&request1.body).expect("request body json");
     assert_eq!(body["model"], "gui-plus-test");
     assert_eq!(body["stream"].as_bool(), Some(false));
     assert_eq!(body["temperature"].as_f64(), Some(0.0));
     assert_eq!(body["max_tokens"].as_u64(), Some(256));
+    assert_eq!(body["thinking"]["type"], "disabled");
     let messages = body["messages"].as_array().expect("messages array");
     assert_eq!(messages[0]["role"], "system");
     assert!(messages[0]["content"]
@@ -275,7 +293,13 @@ async fn grounding_request_format_and_result_parsing() {
         .ground(&sample_request())
         .await
         .expect("second result");
-    let _request2 = next_request(&mut requests).await;
+    let request2 = next_request(&mut requests).await;
+    let session2 = header_value(&request2.head, "x-opencode-session")
+        .expect("session header present on second grounding request");
+    assert_eq!(
+        session2, session1,
+        "grounding session header must stay stable across requests"
+    );
     assert_eq!(result2.point, NormalizedPoint { x: 200.0, y: 180.0 });
     assert_eq!(
         result2.bbox,

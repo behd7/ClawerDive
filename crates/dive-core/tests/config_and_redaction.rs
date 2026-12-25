@@ -174,3 +174,76 @@ fn tracing_output_never_contains_secret_values() {
     assert!(!output.contains(FAKE_API_KEY));
     assert!(!output.contains(FAKE_WORKSPACE_ID));
 }
+
+#[test]
+fn session_header_and_grounding_thinking_load_validate_and_debug_cleanly() {
+    let input = r#"
+[general]
+mode = "drive"
+hotkey_toggle = "Ctrl+Shift+Space"
+language = "zh-CN"
+
+[realtime]
+active_provider = "opencode"
+
+[realtime.providers.opencode]
+kind = "openai_compat_vlm"
+api_key = "sk-opencode-session-test"
+endpoint = "https://example.invalid/openai/v1"
+model = "deepseek-test"
+session_header = "x-opencode-session"
+
+[grounding]
+active_provider = "opencode_gui"
+
+[grounding.providers.opencode_gui]
+kind = "openai_compat_grounding"
+base_url = "https://example.invalid/openai/v1"
+api_key = "sk-opencode-session-test"
+model = "gui-test"
+coord_scale = 1000
+thinking = "disabled"
+session_header = "x-opencode-session"
+
+[capture]
+idle_fps = 0.5
+active_fps = 1.5
+verify_delays_ms = [250, 700, 1400]
+stream_max_width = 1280
+grounding_max_width = 1920
+jpeg_quality = 70
+
+[safety]
+double_esc_abort = true
+mouse_override_px = 15
+confirm_high_risk = true
+privacy_window_patterns = []
+"#;
+    let config = AppConfig::from_toml_str_with_env(input, |_| None)
+        .expect("config with session headers should parse");
+    config
+        .validate()
+        .expect("config with session headers is valid");
+    assert_eq!(
+        config.realtime.providers["opencode"]
+            .session_header
+            .as_deref(),
+        Some("x-opencode-session")
+    );
+    assert_eq!(
+        config.grounding.providers["opencode_gui"]
+            .thinking
+            .as_deref(),
+        Some("disabled")
+    );
+    assert_eq!(
+        config.grounding.providers["opencode_gui"]
+            .session_header
+            .as_deref(),
+        Some("x-opencode-session")
+    );
+    let debug_output = format!("{config:?}");
+    assert!(debug_output.contains("x-opencode-session"));
+    assert!(debug_output.contains("disabled"));
+    assert!(!debug_output.contains("sk-opencode-session-test"));
+}

@@ -21,6 +21,7 @@ endpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 api_key = "${DASHSCOPE_API_KEY}"
 model = "deepseek-v4.1-flash-1214"
 # thinking = "disabled"  # 可选："disabled" | "enabled"（关闭深度思考可显著降低桌面操控单步延迟）
+# session_header = "x-opencode-session"  # 可选：OpenCode Go 等要求会话亲和的端点；配置后同一会话的每次请求都自动携带相同的会话 ID 值（header 名仅允许字母/数字/-/_）
 
 [grounding]
 active_provider = "dashscope_gui"
@@ -31,6 +32,8 @@ base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 api_key = "${DASHSCOPE_API_KEY}"
 model = "gui-plus"
 coord_scale = 1000
+# thinking = "disabled"       # 可选："disabled" | "enabled"（关闭 grounding 模型深度思考，降低单次定位延迟）
+# session_header = "x-opencode-session"  # 可选：会话亲和请求头，配置后每次 grounding 请求携带同一会话 ID（如 OpenCode Go 端点）
 
 [capture]
 idle_fps = 0.5

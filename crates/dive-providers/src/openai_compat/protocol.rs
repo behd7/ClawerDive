@@ -499,6 +499,7 @@ mod tests {
                 vad_mode: None,
                 voice: None,
                 thinking: None,
+                session_header: None,
             },
         )
     }
@@ -532,6 +533,7 @@ mod tests {
                 vad_mode: None,
                 voice: None,
                 thinking: None,
+                session_header: None,
             },
         );
         assert_eq!(
@@ -555,6 +557,7 @@ mod tests {
                 vad_mode: None,
                 voice: None,
                 thinking: None,
+                session_header: None,
             },
         );
         assert!(matches!(

@@ -5,13 +5,14 @@ use std::fmt;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::Client;
+use reqwest::{header::HeaderName, Client};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use dive_core::config::RealtimeProviderConfig;
 use dive_core::secret::SecretString;
+use dive_core::telemetry::SessionId;
 
 use crate::error::ProviderError;
 use crate::realtime::{
@@ -51,6 +52,7 @@ pub struct OpenAiCompatVlmProvider {
     endpoint: String,
     model: String,
     thinking: Option<String>,
+    session_header: Option<String>,
     wire_sink: Option<WireTraceSink>,
 }
 
@@ -64,6 +66,7 @@ impl fmt::Debug for OpenAiCompatVlmProvider {
             .field("endpoint", &self.redact_text(&self.endpoint))
             .field("model", &self.model)
             .field("thinking", &self.thinking)
+            .field("session_header", &self.session_header)
             .finish()
     }
 }
@@ -78,6 +81,10 @@ impl OpenAiCompatVlmProvider {
             endpoint: config.endpoint,
             model: config.model,
             thinking: config.thinking,
+            session_header: config
+                .session_header
+                .as_ref()
+                .map(|value| value.trim().to_owned()),
             wire_sink: None,
         }
     }
@@ -200,12 +207,25 @@ impl RealtimeProvider for OpenAiCompatVlmProvider {
             let redactor = Redactor::new(&provider);
             let api_key = provider.api_key.expose().to_owned();
             let model = provider.model.clone();
+            let session_id = SessionId::generate().to_string();
+            let session_header = match provider.session_header.as_deref().map(str::trim) {
+                Some(name) if !name.is_empty() => Some(HeaderName::from_bytes(name.as_bytes()).map_err(
+                    |error| {
+                        ProviderError::Protocol(format!(
+                            "OpenAI-compatible VLM session_header `{name}` is not a valid HTTP header name: {error}"
+                        ))
+                    },
+                )?),
+                _ => None,
+            };
             tokio::spawn(run_client_task(
                 client,
                 url,
                 api_key,
                 model,
                 provider.thinking.clone(),
+                session_header,
+                session_id,
                 redactor,
                 session,
                 event_tx,
@@ -291,6 +311,8 @@ struct SessionState {
     next_response_id: u64,
     wire_sink: Option<WireTraceSink>,
     thinking: Option<String>,
+    session_header: Option<HeaderName>,
+    session_id: String,
 }
 
 impl SessionState {
@@ -337,6 +359,8 @@ impl SessionState {
             self.url.clone(),
             self.api_key.clone(),
             body,
+            self.session_header.clone(),
+            self.session_id.clone(),
             self.event_tx.clone(),
             self.redactor.clone(),
             cancel.clone(),
@@ -471,6 +495,8 @@ async fn run_client_task(
     api_key: String,
     model: String,
     thinking: Option<String>,
+    session_header: Option<HeaderName>,
+    session_id: String,
     redactor: Redactor,
     session: RealtimeSessionConfig,
     event_tx: mpsc::Sender<RealtimeEvent>,
@@ -493,6 +519,8 @@ async fn run_client_task(
         next_response_id: 0,
         wire_sink,
         thinking,
+        session_header,
+        session_id,
     };
     loop {
         let event = if let Some(flight) = state.in_flight.as_mut() {
@@ -616,6 +644,8 @@ async fn run_http_stream(
     url: String,
     api_key: String,
     body: serde_json::Value,
+    session_header: Option<HeaderName>,
+    session_id: String,
     event_tx: mpsc::Sender<RealtimeEvent>,
     redactor: Redactor,
     cancel: CancellationToken,
@@ -626,7 +656,11 @@ async fn run_http_stream(
     if let Some(sink) = wire_sink.as_ref() {
         emit_wire_json(sink, "request", &body, &redactor);
     }
-    let request_future = client.post(&url).bearer_auth(&api_key).json(&body).send();
+    let mut request = client.post(&url).bearer_auth(&api_key).json(&body);
+    if let Some(header) = &session_header {
+        request = request.header(header, session_id.as_str());
+    }
+    let request_future = request.send();
     let response = tokio::select! {
         _ = cancel.cancelled() => {
             let _ = outcome_tx.send(StreamOutcome::Cancelled);

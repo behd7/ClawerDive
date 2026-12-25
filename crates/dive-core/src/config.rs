@@ -78,6 +78,10 @@ pub struct RealtimeProviderConfig {
     pub voice: Option<String>,
     #[serde(default)]
     pub thinking: Option<String>,
+    /// Optional session-affinity header name (e.g. `x-opencode-session`)
+    /// whose value stays stable across all requests of one session.
+    #[serde(default)]
+    pub session_header: Option<String>,
 }
 
 /// Voice activity detection mode for realtime sessions.
@@ -104,6 +108,12 @@ pub struct GroundingProviderConfig {
     pub api_key: SecretString,
     pub model: String,
     pub coord_scale: u32,
+    /// Optional model thinking mode: `"disabled"` or `"enabled"`.
+    #[serde(default)]
+    pub thinking: Option<String>,
+    /// Optional session-affinity header name attached to every request.
+    #[serde(default)]
+    pub session_header: Option<String>,
 }
 
 /// Screen capture and frame streaming settings.
@@ -386,6 +396,12 @@ impl AppConfig {
                     )));
                 }
             }
+            if let Some(header) = &provider.session_header {
+                validate_session_header_name(
+                    &format!("realtime.providers.{name}.session_header"),
+                    header,
+                )?;
+            }
         }
 
         for (name, provider) in &self.grounding.providers {
@@ -393,6 +409,19 @@ impl AppConfig {
                 return Err(CoreError::ConfigValidation(format!(
                     "grounding.providers.{name}.coord_scale must be greater than 0"
                 )));
+            }
+            if let Some(thinking) = &provider.thinking {
+                if !matches!(thinking.as_str(), "disabled" | "enabled") {
+                    return Err(CoreError::ConfigValidation(format!(
+                        "grounding.providers.{name}.thinking must be \"disabled\" or \"enabled\", got `{thinking}`"
+                    )));
+                }
+            }
+            if let Some(header) = &provider.session_header {
+                validate_session_header_name(
+                    &format!("grounding.providers.{name}.session_header"),
+                    header,
+                )?;
             }
         }
 
@@ -419,6 +448,26 @@ impl AppConfig {
 
         Ok(())
     }
+}
+
+/// Validate a session-affinity header name: trimmed non-empty and limited
+/// to ASCII letters, digits, `-` and `_` (a safe HTTP header token subset).
+fn validate_session_header_name(field: &str, header: &str) -> Result<(), CoreError> {
+    let trimmed = header.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::ConfigValidation(format!(
+            "{field} must not be empty or whitespace when set"
+        )));
+    }
+    if !trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(CoreError::ConfigValidation(format!(
+            "{field} must contain only ASCII letters, digits, `-` or `_`, got `{trimmed}`"
+        )));
+    }
+    Ok(())
 }
 
 fn resolve_root<F>(
@@ -661,6 +710,89 @@ privacy_window_patterns = []
             config.validate(),
             Err(CoreError::ConfigValidation(_))
         ));
+    }
+
+    #[test]
+    fn validates_session_header_and_grounding_thinking() {
+        let mut config = AppConfig::from_toml_str_with_env(sample_config(), |_| None)
+            .expect("sample config should parse");
+        config
+            .realtime
+            .providers
+            .get_mut("dashscope")
+            .expect("realtime provider exists")
+            .session_header = Some("x-opencode-session".to_owned());
+        let grounding = config
+            .grounding
+            .providers
+            .get_mut("dashscope_gui")
+            .expect("grounding provider exists");
+        grounding.thinking = Some("disabled".to_owned());
+        grounding.session_header = Some("x-opencode-session".to_owned());
+        config.validate().expect("valid extensions accepted");
+
+        config
+            .grounding
+            .providers
+            .get_mut("dashscope_gui")
+            .expect("grounding provider exists")
+            .thinking = Some("sometimes".to_owned());
+        assert!(matches!(
+            config.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
+
+        let grounding = config
+            .grounding
+            .providers
+            .get_mut("dashscope_gui")
+            .expect("grounding provider exists");
+        grounding.thinking = Some("enabled".to_owned());
+        grounding.session_header = Some("   ".to_owned());
+        assert!(matches!(
+            config.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
+
+        for invalid in ["bad header", "bad:header", "bad\nheader", "bad\tname"] {
+            config
+                .realtime
+                .providers
+                .get_mut("dashscope")
+                .expect("realtime provider exists")
+                .session_header = Some(invalid.to_owned());
+            assert!(
+                matches!(config.validate(), Err(CoreError::ConfigValidation(_))),
+                "session header {invalid:?} must be rejected"
+            );
+        }
+
+        config
+            .realtime
+            .providers
+            .get_mut("dashscope")
+            .expect("realtime provider exists")
+            .session_header = Some("x_opencode_session".to_owned());
+        config
+            .grounding
+            .providers
+            .get_mut("dashscope_gui")
+            .expect("grounding provider exists")
+            .session_header = Some("X-Opencode-Session".to_owned());
+        config.validate().expect("valid header names accepted");
+    }
+
+    #[test]
+    fn old_configs_without_new_fields_stay_compatible() {
+        let config = AppConfig::from_toml_str_with_env(sample_config(), |_| None)
+            .expect("old config should parse");
+        config.validate().expect("old config stays valid");
+        assert_eq!(config.realtime.providers["dashscope"].session_header, None);
+        assert_eq!(config.grounding.providers["dashscope_gui"].thinking, None);
+        assert_eq!(
+            config.grounding.providers["dashscope_gui"].session_header,
+            None
+        );
     }
 
     #[test]

@@ -568,6 +568,7 @@ mod tests {
                 vad_mode: Some(VadMode::SemanticVad),
                 voice: Some("Cherry".to_owned()),
                 thinking: None,
+                session_header: None,
             },
         )
     }

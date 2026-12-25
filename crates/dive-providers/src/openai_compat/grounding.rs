@@ -11,7 +11,8 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use dive_core::config::GroundingProviderConfig;
 use dive_core::secret::SecretString;
-use reqwest::Client;
+use dive_core::telemetry::SessionId;
+use reqwest::{header::HeaderName, Client};
 use serde_json::{json, Map, Value};
 
 use crate::error::ProviderError;
@@ -60,6 +61,9 @@ pub struct OpenAiCompatGroundingProvider {
     base_url: String,
     model: String,
     coord_scale: f64,
+    thinking: Option<String>,
+    session_header: Option<String>,
+    session_id: String,
     timeout: Duration,
     wire_sink: Option<WireTraceSink>,
 }
@@ -73,6 +77,9 @@ impl fmt::Debug for OpenAiCompatGroundingProvider {
             .field("base_url", &self.redact_text(&self.base_url))
             .field("model", &self.model)
             .field("coord_scale", &self.coord_scale)
+            .field("thinking", &self.thinking)
+            .field("session_header", &self.session_header)
+            .field("session_id", &self.session_id)
             .field("timeout", &self.timeout)
             .field("wire_sink", &self.wire_sink.is_some())
             .finish()
@@ -89,6 +96,12 @@ impl OpenAiCompatGroundingProvider {
             base_url: config.base_url,
             model: config.model,
             coord_scale: f64::from(config.coord_scale),
+            thinking: config.thinking,
+            session_header: config
+                .session_header
+                .as_ref()
+                .map(|value| value.trim().to_owned()),
+            session_id: SessionId::generate().to_string(),
             timeout: DEFAULT_TIMEOUT,
             wire_sink: None,
         }
@@ -190,7 +203,7 @@ impl OpenAiCompatGroundingProvider {
             "data:image/jpeg;base64,{}",
             STANDARD.encode(&request.image_jpeg)
         );
-        json!({
+        let mut body = json!({
             "model": self.model.as_str(),
             "stream": false,
             "temperature": 0.0,
@@ -202,7 +215,13 @@ impl OpenAiCompatGroundingProvider {
                     {"type": "image_url", "image_url": {"url": image_url}}
                 ]}
             ]
-        })
+        });
+        if let Some(mode) = self.thinking.as_deref() {
+            if let Some(object) = body.as_object_mut() {
+                object.insert("thinking".to_owned(), json!({"type": mode}));
+            }
+        }
+        body
     }
 
     async fn ground_once(
@@ -227,6 +246,16 @@ impl OpenAiCompatGroundingProvider {
                 "OpenAI-compatible grounding coord_scale must be greater than 0".to_owned(),
             ));
         }
+        let session_header = match self.session_header.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => Some(HeaderName::from_bytes(name.as_bytes()).map_err(
+                |error| {
+                    ProviderError::Protocol(format!(
+                        "OpenAI-compatible grounding session_header `{name}` is not a valid HTTP header name: {error}"
+                    ))
+                },
+            )?),
+            _ => None,
+        };
         if request.image_jpeg.is_empty() {
             return Err(ProviderError::Protocol(
                 "grounding request image_jpeg must not be empty".to_owned(),
@@ -257,17 +286,15 @@ impl OpenAiCompatGroundingProvider {
                     self.redact_and_truncate(&format!("failed to build HTTP client: {error}")),
                 )
             })?;
-        let response = client
-            .post(&url)
-            .bearer_auth(api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| {
-                ProviderError::Connection(
-                    self.redact_and_truncate(&format!("HTTP request failed: {error}")),
-                )
-            })?;
+        let mut request = client.post(&url).bearer_auth(api_key).json(&body);
+        if let Some(header) = &session_header {
+            request = request.header(header, self.session_id.as_str());
+        }
+        let response = request.send().await.map_err(|error| {
+            ProviderError::Connection(
+                self.redact_and_truncate(&format!("HTTP request failed: {error}")),
+            )
+        })?;
         let status = response.status();
         if !status.is_success() {
             let body_text = response.text().await.unwrap_or_default();
@@ -675,6 +702,8 @@ mod tests {
                 api_key: SecretString::new(api_key),
                 model: model.to_owned(),
                 coord_scale,
+                thinking: None,
+                session_header: None,
             },
         )
     }
@@ -685,6 +714,24 @@ mod tests {
             "sk-secret-grounding",
             "gui-plus",
             1000,
+        )
+    }
+
+    fn provider_with_options(
+        thinking: Option<&str>,
+        session_header: Option<&str>,
+    ) -> OpenAiCompatGroundingProvider {
+        OpenAiCompatGroundingProvider::new(
+            "dashscope_gui".to_owned(),
+            GroundingProviderConfig {
+                kind: "openai_compat_grounding".to_owned(),
+                base_url: "https://example.invalid/v1".to_owned(),
+                api_key: SecretString::new("sk-session-test"),
+                model: "gui-plus".to_owned(),
+                coord_scale: 1000,
+                thinking: thinking.map(str::to_owned),
+                session_header: session_header.map(str::to_owned),
+            },
         )
     }
 
@@ -736,6 +783,38 @@ mod tests {
         assert!(!debug.contains("sk-secret-grounding"));
         assert!(debug.contains("[REDACTED]"));
         assert!(debug.contains("gui-plus"));
+    }
+
+    #[test]
+    fn request_body_includes_thinking_only_when_configured() {
+        let disabled = provider_with_options(Some("disabled"), None);
+        let body = disabled.build_request_body(&sample_request());
+        assert_eq!(body["thinking"]["type"], "disabled");
+        let unset = provider_with_options(None, None);
+        let body = unset.build_request_body(&sample_request());
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn debug_shows_session_fields_but_redacts_secrets() {
+        let provider = provider_with_options(Some("disabled"), Some("x-opencode-session"));
+        let debug = format!("{provider:?}");
+        assert!(debug.contains("x-opencode-session"));
+        assert!(debug.contains("disabled"));
+        assert!(debug.contains("sess-"));
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("sk-session-test"));
+    }
+
+    #[tokio::test]
+    async fn invalid_session_header_fails_as_protocol_error_before_http() {
+        let provider = provider_with_options(None, Some("bad header"));
+        let error = provider
+            .ground(&sample_request())
+            .await
+            .expect_err("invalid header name must fail");
+        assert!(matches!(error, ProviderError::Protocol(_)));
+        assert!(error.to_string().contains("session_header"));
     }
 
     #[tokio::test]

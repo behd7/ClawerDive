@@ -170,6 +170,17 @@ async fn next_request(requests: &mut mpsc::Receiver<CapturedRequest>) -> Capture
         .expect("request channel closed")
 }
 
+fn header_value(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.eq_ignore_ascii_case(name) {
+            Some(value.trim().to_owned())
+        } else {
+            None
+        }
+    })
+}
+
 async fn no_request_within(requests: &mut mpsc::Receiver<CapturedRequest>, ms: u64) {
     assert!(
         tokio::time::timeout(Duration::from_millis(ms), requests.recv())
@@ -227,6 +238,7 @@ fn provider_for(port: u16) -> OpenAiCompatVlmProvider {
             vad_mode: None,
             voice: None,
             thinking: Some("disabled".to_owned()),
+            session_header: Some("x-opencode-session".to_owned()),
         },
     )
 }
@@ -271,6 +283,10 @@ async fn openai_compat_vlm_parallel_tools_cancel_and_recovery() {
         .head
         .starts_with("POST /compatible-mode/v1/chat/completions HTTP/1.1"));
     assert!(lower_head.contains(&format!("authorization: bearer {}", FAKE_API_KEY)));
+    let session1 = header_value(&request1.head, "x-opencode-session")
+        .expect("session header present on first request");
+    assert!(!session1.is_empty());
+    assert!(session1.starts_with("sess-"));
     let body1: Value = serde_json::from_str(&request1.body).expect("request body json");
     assert_eq!(body1["model"], "deepseek-v4.1-flash-test");
     assert_eq!(body1["stream"], true);
@@ -318,6 +334,12 @@ async fn openai_compat_vlm_parallel_tools_cancel_and_recovery() {
         .await
         .expect("send tool 2");
     let request2 = next_request(&mut requests).await;
+    let session2 = header_value(&request2.head, "x-opencode-session")
+        .expect("session header present on second request");
+    assert_eq!(
+        session2, session1,
+        "session header must stay stable within one connection"
+    );
     let body2: Value = serde_json::from_str(&request2.body).expect("request2 json");
     let messages2 = body2["messages"].as_array().expect("messages array");
     let tool_messages: Vec<&Value> = messages2
