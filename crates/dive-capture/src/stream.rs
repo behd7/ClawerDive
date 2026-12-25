@@ -4,10 +4,12 @@
 //! always observe only the newest frame instead of a growing backlog.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, TryLockError};
 
 use tokio::sync::watch;
 
+use crate::error::CaptureError;
+use crate::pipeline::{EncodeOptions, EncodedFrame, FrameProcessor, RawFrame};
 use crate::types::CapturedFrame;
 
 /// Factory for a bounded latest-frame channel.
@@ -100,6 +102,54 @@ impl LatestFrameReceiver {
                 return None;
             }
         }
+    }
+}
+
+/// Bounded latest high-resolution raw frame cache for on-demand L2 encoding.
+///
+/// Updates use `try_lock()` only so the capture callback hot path never blocks;
+/// encoding clones the `Arc<RawFrame>` and releases the lock before resizing or
+/// JPEG encoding.
+#[derive(Clone, Default)]
+pub struct HighResFrameCache {
+    inner: Arc<Mutex<Option<Arc<RawFrame>>>>,
+}
+
+impl HighResFrameCache {
+    /// Store a new latest raw frame without blocking; returns false if the lock
+    /// is currently busy (or poisoned) and the frame was skipped.
+    pub fn try_update(&self, frame: RawFrame) -> bool {
+        match self.inner.try_lock() {
+            Ok(mut slot) => {
+                *slot = Some(Arc::new(frame));
+                true
+            }
+            Err(TryLockError::WouldBlock) | Err(TryLockError::Poisoned(_)) => false,
+        }
+    }
+
+    /// Clone the latest cached raw frame, if any.
+    pub fn latest(&self) -> Option<Arc<RawFrame>> {
+        self.inner.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Encode the latest cached raw frame on demand with the given options.
+    ///
+    /// Returns `Ok(None)` when the cache is empty. The lock is released before
+    /// calling into the SIMD resize / JPEG encoder.
+    pub fn encode_latest(
+        &self,
+        processor: &mut FrameProcessor,
+        options: EncodeOptions,
+    ) -> Result<Option<EncodedFrame>, CaptureError> {
+        let frame = match self.inner.lock() {
+            Ok(slot) => slot.clone(),
+            Err(_) => None,
+        };
+        let Some(frame) = frame else {
+            return Ok(None);
+        };
+        processor.process_to_jpeg(frame.as_ref(), options).map(Some)
     }
 }
 
@@ -203,5 +253,99 @@ mod tests {
             closed.is_none(),
             "recv_latest must return None after all senders are dropped"
         );
+    }
+
+    fn raw_frame(width: u32, height: u32, fill: u8, captured_at_ms: u64) -> RawFrame {
+        let stride = width as usize * 4;
+        let mut data = vec![fill; stride * height as usize];
+        for pixel in data.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        RawFrame {
+            bounds: MonitorBounds {
+                origin_x: 0,
+                origin_y: 0,
+                width,
+                height,
+            },
+            width,
+            height,
+            stride_bytes: stride,
+            format: FrameFormat::Bgra8,
+            captured_at_ms,
+            data,
+        }
+    }
+
+    #[test]
+    fn high_res_cache_keeps_only_latest_frame() {
+        let cache = HighResFrameCache::default();
+        assert!(cache.latest().is_none());
+        assert!(cache.try_update(raw_frame(64, 48, 10, 1)));
+        assert!(cache.try_update(raw_frame(64, 48, 20, 2)));
+        let latest = cache.latest().expect("cached frame");
+        assert_eq!(latest.captured_at_ms, 2);
+        assert_eq!(latest.data[0], 20);
+    }
+
+    #[test]
+    fn high_res_cache_empty_encode_returns_none() {
+        let cache = HighResFrameCache::default();
+        let mut processor = FrameProcessor::new();
+        let options = EncodeOptions {
+            max_width: 1920,
+            jpeg_quality: 70,
+        };
+        let result = cache
+            .encode_latest(&mut processor, options)
+            .expect("empty cache encode");
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn high_res_cache_encodes_on_demand_at_1920_without_upscale() {
+        let cache = HighResFrameCache::default();
+        assert!(cache.try_update(raw_frame(2560, 1600, 80, 10)));
+        let mut processor = FrameProcessor::new();
+        let encoded = cache
+            .encode_latest(
+                &mut processor,
+                EncodeOptions {
+                    max_width: 1920,
+                    jpeg_quality: 70,
+                },
+            )
+            .expect("encode 2560")
+            .expect("cached frame");
+        assert_eq!(encoded.source_width, 2560);
+        assert_eq!(encoded.source_height, 1600);
+        assert_eq!(encoded.target_width, 1920);
+        assert_eq!(encoded.target_height, 1200);
+        assert_eq!(encoded.frame.format, FrameFormat::Jpeg);
+        assert!(!encoded.frame.data.is_empty());
+
+        assert!(cache.try_update(raw_frame(640, 480, 80, 11)));
+        let small = cache
+            .encode_latest(
+                &mut processor,
+                EncodeOptions {
+                    max_width: 1920,
+                    jpeg_quality: 70,
+                },
+            )
+            .expect("encode 640")
+            .expect("cached frame");
+        assert_eq!(small.target_width, 640);
+        assert_eq!(small.target_height, 480);
+    }
+
+    #[test]
+    fn high_res_cache_try_update_is_non_blocking_when_locked() {
+        let cache = HighResFrameCache::default();
+        let guard = cache.inner.lock().expect("lock cache");
+        assert!(!cache.try_update(raw_frame(64, 48, 30, 1)));
+        drop(guard);
+        assert!(cache.try_update(raw_frame(64, 48, 40, 2)));
+        assert!(cache.latest().is_some());
     }
 }

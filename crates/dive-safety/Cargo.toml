@@ -5,4 +5,5 @@ edition.workspace = true
 
 [dependencies]
 dive-core = { path = "../dive-core" }
+regex.workspace = true
 thiserror.workspace = true
