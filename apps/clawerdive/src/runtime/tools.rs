@@ -45,6 +45,7 @@ pub enum DesktopToolCall {
         target: Option<String>,
         button: MouseButton,
         approx_xy: Option<NormalizedPoint>,
+        image_xy: Option<NormalizedPoint>,
     },
     DesktopType {
         text: String,
@@ -139,15 +140,22 @@ impl DesktopToolCall {
                 target,
                 button,
                 approx_xy,
+                image_xy,
             } => {
-                let where_text = target
-                    .as_deref()
-                    .map(|value| format!("target={value:?}"))
-                    .or_else(|| {
-                        approx_xy.map(|point| format!("approx_xy=({:.0},{:.0})", point.x, point.y))
-                    })
-                    .unwrap_or_else(|| "no target".to_owned());
-                format!("desktop_click {where_text} button={button:?}")
+                let mut parts = Vec::new();
+                if let Some(target) = target.as_deref() {
+                    parts.push(format!("target={target:?}"));
+                }
+                if let Some(point) = image_xy {
+                    parts.push(format!("image_xy=({:.0},{:.0})", point.x, point.y));
+                }
+                if let Some(point) = approx_xy {
+                    parts.push(format!("approx_xy=({:.0},{:.0})", point.x, point.y));
+                }
+                if parts.is_empty() {
+                    parts.push("no target".to_owned());
+                }
+                format!("desktop_click {} button={button:?}", parts.join(" "))
             }
             Self::DesktopType {
                 text,
@@ -258,6 +266,13 @@ pub fn core_tool_definitions() -> Vec<ToolDefinition> {
                         "minItems": 2,
                         "maxItems": 2,
                         "description": "Normalized [0,1000] fallback coordinates."
+                    },
+                    "image_xy": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Direct pixel coordinates [x, y] on the latest screenshot (e.g. [640, 400] for a 1280x800 image); do not normalize to [0,1000]."
                     }
                 }
             }),
@@ -469,6 +484,38 @@ fn optional_normalized_point(
     Ok(Some(NormalizedPoint { x, y }))
 }
 
+fn optional_image_point(
+    map: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<NormalizedPoint>, String> {
+    let raw = match map.get(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(value) => value,
+    };
+    let items = raw
+        .as_array()
+        .ok_or_else(|| format!("`{key}` must be an array [x, y]"))?;
+    if items.len() != 2 {
+        return Err(format!("`{key}` must contain exactly two numbers"));
+    }
+    let x = items[0]
+        .as_f64()
+        .ok_or_else(|| format!("`{key}` coordinates must be numbers"))?;
+    let y = items[1]
+        .as_f64()
+        .ok_or_else(|| format!("`{key}` coordinates must be numbers"))?;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !(0.0..=16384.0).contains(&x)
+        || !(0.0..=16384.0).contains(&y)
+    {
+        return Err(format!(
+            "`{key}` must be finite non-negative numbers within [0, 16384]"
+        ));
+    }
+    Ok(Some(NormalizedPoint { x, y }))
+}
+
 fn parse_button(map: &Map<String, Value>) -> Result<MouseButton, String> {
     match optional_string(map, "button")? {
         None => Ok(MouseButton::Left),
@@ -513,13 +560,17 @@ pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall,
             });
             let button = parse_button(&map)?;
             let approx_xy = optional_normalized_point(&map, "approx_xy")?;
-            if target.is_none() && approx_xy.is_none() {
-                return Err("desktop_click requires `target` or `approx_xy`".to_owned());
+            let image_xy = optional_image_point(&map, "image_xy")?;
+            if target.is_none() && approx_xy.is_none() && image_xy.is_none() {
+                return Err(
+                    "desktop_click requires `target`, `image_xy`, or `approx_xy`".to_owned(),
+                );
             }
             Ok(DesktopToolCall::DesktopClick {
                 target,
                 button,
                 approx_xy,
+                image_xy,
             })
         }
         "desktop_type" => {
@@ -674,7 +725,8 @@ mod tests {
             DesktopToolCall::DesktopClick {
                 ref target,
                 button: MouseButton::DoubleLeft,
-                approx_xy: None
+                approx_xy: None,
+                ..
             } if target.as_deref() == Some("保存")
         ));
 
@@ -770,7 +822,8 @@ mod tests {
             DesktopToolCall::DesktopClick {
                 target: None,
                 button: MouseButton::Right,
-                approx_xy: Some(NormalizedPoint { x: 500.0, y: 250.0 })
+                approx_xy: Some(NormalizedPoint { x: 500.0, y: 250.0 }),
+                ..
             }
         ));
     }
@@ -854,5 +907,61 @@ mod tests {
             .expect("hotkey parses");
         assert!(!hotkey.press_enter());
         assert_eq!(hotkey.hotkey_combo().as_deref(), Some("ctrl+enter"));
+    }
+
+    #[test]
+    fn parses_image_xy_and_validates_bounds_and_coexistence() {
+        let only = parse_tool_call(&request("desktop_click", r#"{"image_xy":[640,400]}"#))
+            .expect("image_xy only parses");
+        match only {
+            DesktopToolCall::DesktopClick {
+                target,
+                approx_xy,
+                image_xy,
+                ..
+            } => {
+                assert_eq!(target, None);
+                assert_eq!(approx_xy, None);
+                assert_eq!(image_xy, Some(NormalizedPoint { x: 640.0, y: 400.0 }));
+            }
+            other => panic!("unexpected call: {other:?}"),
+        }
+
+        let both = parse_tool_call(&request(
+            "desktop_click",
+            r#"{"target":"保存","image_xy":[710,186],"approx_xy":[200,300]}"#,
+        ))
+        .expect("coexisting locators parse");
+        let summary = both.summary();
+        match both {
+            DesktopToolCall::DesktopClick {
+                target,
+                approx_xy,
+                image_xy,
+                ..
+            } => {
+                assert_eq!(target.as_deref(), Some("保存"));
+                assert_eq!(image_xy, Some(NormalizedPoint { x: 710.0, y: 186.0 }));
+                assert_eq!(approx_xy, Some(NormalizedPoint { x: 200.0, y: 300.0 }));
+                assert!(summary.contains("image_xy"));
+                assert!(summary.contains("target"));
+            }
+            other => panic!("unexpected call: {other:?}"),
+        }
+
+        for invalid in [
+            r#"{"image_xy":[-1,0]}"#,
+            r#"{"image_xy":[0,-0.5]}"#,
+            r#"{"image_xy":[16385,0]}"#,
+            r#"{"image_xy":[640]}"#,
+            r#"{"image_xy":[640,400,1]}"#,
+            r#"{"image_xy":["x",400]}"#,
+            r#"{"image_xy":[1e999,0]}"#,
+        ] {
+            assert!(
+                parse_tool_call(&request("desktop_click", invalid)).is_err(),
+                "invalid image_xy must be rejected: {invalid}"
+            );
+        }
     }
 }

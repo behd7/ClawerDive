@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dive_capture::{CaptureError, EncodeOptions, EncodedFrame, FrameFormat, LatestFrameReceiver};
-use dive_core::config::ExecutionMode;
+use dive_core::config::{ExecutionMode, DEFAULT_MAX_TOOL_ROUNDS};
 use dive_core::events::{ActionIdGenerator, EventBus, RuntimeEvent};
 use dive_core::metrics::{LocalizationSource, MetricsRegistry, MetricsSnapshot};
 use dive_core::secret::{format_sensitive_text, LogRedactor};
@@ -28,15 +28,17 @@ use dive_safety::{
     RiskLevel,
 };
 use dive_windows::coords::normalized_to_physical;
-use dive_windows::{clamp_point_to_monitor, NormalizedPoint as WindowsNormalizedPoint};
+use dive_windows::{
+    clamp_point_to_monitor, NormalizedPoint as WindowsNormalizedPoint, PhysicalPoint,
+};
 use serde_json::json;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use super::executor::{
-    ConfirmationHandler, DesktopToolExecutor, LocalizationAttempt, ResolvedTarget,
-    ToolExecutionOutcome, UiaLocalizationTrace,
+    image_xy_to_normalized, ConfirmationHandler, DesktopToolExecutor, LocalizationAttempt,
+    ResolvedTarget, ToolExecutionOutcome, UiaLocalizationTrace,
 };
 use super::tools::{parse_tool_call, DesktopToolCall, WindowFocusAction};
 
@@ -75,6 +77,10 @@ type LatestStreamFallback = Arc<Mutex<Option<(Vec<u8>, u32, u32)>>>;
 #[derive(Debug, Clone, Default)]
 pub struct CaptureSignals {
     pub action_epoch_ms: Arc<AtomicU64>,
+    pub action_seq: Arc<AtomicU64>,
+    pub last_effect_action_seq: Arc<AtomicU64>,
+    pub last_effect_ms: Arc<AtomicU64>,
+    pub first_effect_ms: Arc<AtomicU64>,
     pub session_active: Arc<AtomicBool>,
     pub force_high_res: Arc<AtomicBool>,
     pub privacy_paused: Arc<AtomicBool>,
@@ -113,6 +119,8 @@ pub struct EngineDependencies {
     pub privacy_filter: Option<Arc<PrivacyFilter>>,
     /// Shared Smart FPS / action-epoch capture signals.
     pub capture_signals: Option<CaptureSignals>,
+    /// Maximum width used when settling/encoding a fresh verification frame.
+    pub stream_max_width: u32,
 }
 
 /// Tunable engine options.
@@ -123,6 +131,7 @@ pub struct EngineOptions {
     pub idle_fps: f64,
     pub include_sensitive_content: bool,
     pub verify_delay_ms: u64,
+    pub max_tool_rounds: usize,
 }
 
 impl Default for EngineOptions {
@@ -133,6 +142,7 @@ impl Default for EngineOptions {
             idle_fps: 0.5,
             include_sensitive_content: false,
             verify_delay_ms: 250,
+            max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
         }
     }
 }
@@ -172,16 +182,34 @@ enum ToolOutcome {
     TurnEnded,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameRefreshReply {
+    Fresh,
+    TimedOut,
+    NeedsFallback,
+}
+
 struct FrameRefreshRequest {
+    min_action_seq: u64,
+    action_finished_ms: u64,
     timeout: Duration,
-    reply: tokio::sync::oneshot::Sender<bool>,
+    settle: Duration,
+    max_settle: Duration,
+    reply: tokio::sync::oneshot::Sender<FrameRefreshReply>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefreshOutcome {
     Fresh,
     TimedOut,
+    NeedsFallback,
     Aborted,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DeliveredFrameState {
+    action_seq: u64,
+    at_ms: u64,
 }
 
 enum LocalizationPlan {
@@ -232,6 +260,12 @@ pub struct SessionEngine {
     frame_task: Option<JoinHandle<()>>,
     force_encode: Option<Arc<AtomicBool>>,
     verify_delay_ms: u64,
+    max_tool_rounds: usize,
+    next_action_seq: u64,
+    stream_max_width: u32,
+    last_sent_image_dims: Arc<AtomicU64>,
+    turn_error: Option<String>,
+    recent_click_points: Vec<(i32, i32)>,
     grounding: Option<Arc<dyn GroundingProvider>>,
     high_res_frame: Option<Arc<dyn HighResFrameSource>>,
     grounding_max_width: u32,
@@ -319,6 +353,12 @@ impl SessionEngine {
             frame_task: None,
             force_encode: deps.force_encode,
             verify_delay_ms: options.verify_delay_ms,
+            max_tool_rounds: options.max_tool_rounds,
+            next_action_seq: 0,
+            stream_max_width: deps.stream_max_width,
+            last_sent_image_dims: Arc::new(AtomicU64::new(0)),
+            turn_error: None,
+            recent_click_points: Vec::new(),
             grounding: deps.grounding,
             high_res_frame: deps.high_res_frame,
             grounding_max_width: deps.grounding_max_width,
@@ -369,6 +409,9 @@ impl SessionEngine {
         let event_bus = self.event_bus.clone();
         let capture_signals = self.capture_signals.clone();
         let high_res_frame = self.high_res_frame.clone();
+        let last_sent_image_dims = Arc::clone(&self.last_sent_image_dims);
+        let stream_max_width = self.stream_max_width;
+        let jpeg_quality = self.jpeg_quality;
         let latest_fallback = Arc::new(Mutex::new(None));
         self.latest_stream_fallback = Some(Arc::clone(&latest_fallback));
         let handle = tokio::spawn(async move {
@@ -385,6 +428,9 @@ impl SessionEngine {
                 latest_fallback,
                 capture_signals,
                 high_res_frame,
+                last_sent_image_dims,
+                stream_max_width,
+                jpeg_quality,
             )
             .await;
         });
@@ -393,10 +439,15 @@ impl SessionEngine {
         self.frame_task = Some(handle);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn request_frame_refresh(
         &mut self,
         force_capture: bool,
         timeout_ms: u64,
+        min_action_seq: u64,
+        action_finished_ms: u64,
+        settle_ms: u64,
+        max_settle_ms: u64,
         kill_token: &CancellationToken,
     ) -> Result<RefreshOutcome, EngineError> {
         let Some(refresh_tx) = self.frame_refresh.clone() else {
@@ -410,7 +461,11 @@ impl SessionEngine {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if refresh_tx
             .send(FrameRefreshRequest {
+                min_action_seq,
+                action_finished_ms,
                 timeout: Duration::from_millis(timeout_ms),
+                settle: Duration::from_millis(settle_ms),
+                max_settle: Duration::from_millis(max_settle_ms),
                 reply: reply_tx,
             })
             .await
@@ -431,8 +486,9 @@ impl SessionEngine {
                 Ok(RefreshOutcome::Aborted)
             }
             result = reply_rx => match result {
-                Ok(true) => Ok(RefreshOutcome::Fresh),
-                Ok(false) | Err(_) => Ok(RefreshOutcome::TimedOut),
+                Ok(FrameRefreshReply::Fresh) => Ok(RefreshOutcome::Fresh),
+                Ok(FrameRefreshReply::NeedsFallback) => Ok(RefreshOutcome::NeedsFallback),
+                Ok(FrameRefreshReply::TimedOut) | Err(_) => Ok(RefreshOutcome::TimedOut),
             },
         }
     }
@@ -635,9 +691,13 @@ impl SessionEngine {
         self.turn_last_ttft_ms = None;
         self.turn_last_total_tokens = None;
         self.turn_total_tokens = 0;
+        self.turn_error = None;
+        self.recent_click_points.clear();
         self.response_tool_counts.clear();
         if self.frame_refresh.is_some() {
-            let refresh = self.request_frame_refresh(true, 150, &kill_token).await?;
+            let refresh = self
+                .request_frame_refresh(true, 150, 0, 0, 0, 0, &kill_token)
+                .await?;
             if refresh == RefreshOutcome::Aborted {
                 self.end_round();
                 let elapsed_ms = self.current_turn_started.map(elapsed_ms).unwrap_or(0);
@@ -676,6 +736,7 @@ impl SessionEngine {
     fn finalize_turn(&mut self, turn_id: TurnId, elapsed_ms: u64, error: Option<&str>) {
         self.metrics.record_turn(elapsed_ms);
         self.metrics.update_max_tool_rounds(self.turn_tool_rounds);
+        let summary_error = error.or(self.turn_error.as_deref());
         if let Some(writer) = &self.telemetry {
             writer.write_turn_summary(
                 &self.session_id,
@@ -689,7 +750,7 @@ impl SessionEngine {
                 } else {
                     self.turn_last_total_tokens
                 },
-                error,
+                summary_error,
             );
         }
         self.current_turn_id = None;
@@ -821,6 +882,57 @@ impl SessionEngine {
                         return Err(EngineError::Provider(message));
                     }
                     RealtimeEvent::FunctionCallDone(request) => {
+                        if request
+                            .response_id
+                            .as_deref()
+                            .is_some_and(|id| self.ignored_response_ids.contains(id))
+                        {
+                            tracing::debug!(
+                                call_id = %request.call_id,
+                                response_id = ?request.response_id,
+                                "dropping late function call from ignored response"
+                            );
+                            continue;
+                        }
+                        if self.max_tool_rounds > 0
+                            && self.turn_tool_rounds
+                                >= u64::try_from(self.max_tool_rounds).unwrap_or(u64::MAX)
+                        {
+                            let limit_text = format!(
+                                "已达到单轮最大操作步数上限（{} 步），已自动停止以防止死循环；请查看当前界面状态后再继续下达指令。",
+                                self.max_tool_rounds
+                            );
+                            let refusal = json!({
+                                "ok": false,
+                                "code": "max_tool_rounds_reached",
+                                "message": limit_text,
+                            });
+                            let _ = self
+                                .sender
+                                .send_function_call_output(
+                                    FunctionCallOutput {
+                                        call_id: request.call_id.clone(),
+                                        output: refusal.to_string(),
+                                    },
+                                    false,
+                                )
+                                .await;
+                            if let Some(id) = request.response_id.as_deref() {
+                                tool_response_ids.insert(id.to_owned());
+                                self.remember_ignored_response_id(Some(id));
+                            }
+                            self.remember_ignored_response_ids(&mut tool_response_ids);
+                            self.turn_error = Some("max_tool_rounds_reached".to_owned());
+                            self.event_bus
+                                .publish(RuntimeEvent::AssistantTextDone { text: limit_text });
+                            if self.state.state() == SessionState::Thinking {
+                                self.transition_to(SessionState::Listening)?;
+                            } else if self.state.state().is_active() {
+                                let _ = self.transition_to(SessionState::Aborted);
+                                let _ = self.transition_to(SessionState::Listening);
+                            }
+                            return Ok(());
+                        }
                         self.note_first_token();
                         self.freeze_request_elapsed();
                         let count_key = request
@@ -1220,17 +1332,58 @@ impl SessionEngine {
         }
     }
 
+    fn current_image_dims(&self) -> (u32, u32) {
+        let packed = self.last_sent_image_dims.load(Ordering::Acquire);
+        (
+            ((packed >> 32) & 0xFFFF_FFFF) as u32,
+            (packed & 0xFFFF_FFFF) as u32,
+        )
+    }
+
     async fn localize_call(
         &mut self,
         call: &DesktopToolCall,
         kill_token: &CancellationToken,
         foreground: Option<&(String, String)>,
     ) -> Result<CallLocalizationOutcome, EngineError> {
-        let Some((target, approx_xy)) = localization_target(call) else {
+        let (target, approx_xy, image_xy) = match call {
+            DesktopToolCall::DesktopClick {
+                target,
+                approx_xy,
+                image_xy,
+                ..
+            } => (target.as_deref(), *approx_xy, *image_xy),
+            DesktopToolCall::DesktopType {
+                target: Some(target),
+                ..
+            } => (Some(target.as_str()), None, None),
+            DesktopToolCall::DesktopScroll {
+                target: Some(target),
+                ..
+            } => (Some(target.as_str()), None, None),
+            _ => (None, None, None),
+        };
+        let image_dims = self.current_image_dims();
+        let image_point =
+            image_xy.and_then(|point| self.executor.resolve_image_point(point, image_dims).ok());
+        let Some(target) = target.map(str::trim).filter(|value| !value.is_empty()) else {
+            if let Some(point) = image_point {
+                return Ok(CallLocalizationOutcome::Proceed(CallLocalization {
+                    resolved: Some(ResolvedTarget {
+                        point,
+                        source: LocalizationSource::ApproxXyFallback,
+                        uia_trace: None,
+                    }),
+                    failure: None,
+                }));
+            }
             return Ok(CallLocalizationOutcome::Proceed(CallLocalization::default()));
         };
         let target = target.to_owned();
-        match self.executor.localize_with_uia(&target, approx_xy).await {
+        let spatial_hint = image_xy
+            .map(|point| image_xy_to_normalized(point, image_dims))
+            .or(approx_xy);
+        match self.executor.localize_with_uia(&target, spatial_hint).await {
             LocalizationAttempt::Resolved(resolved) => {
                 Ok(CallLocalizationOutcome::Proceed(CallLocalization {
                     resolved: Some(resolved),
@@ -1240,7 +1393,12 @@ impl SessionEngine {
             LocalizationAttempt::NeedsGrounding(trace) => {
                 match self
                     .resolve_after_uia_needs_grounding(
-                        &target, approx_xy, &trace, kill_token, foreground,
+                        &target,
+                        approx_xy,
+                        image_point,
+                        &trace,
+                        kill_token,
+                        foreground,
                     )
                     .await?
                 {
@@ -1299,8 +1457,16 @@ impl SessionEngine {
         &self,
         target: &str,
         approx_xy: Option<WindowsNormalizedPoint>,
+        image_point: Option<PhysicalPoint>,
         trace: &UiaLocalizationTrace,
     ) -> LocalizationPlan {
+        if let Some(point) = image_point {
+            return LocalizationPlan::Proceed(Some(ResolvedTarget {
+                point,
+                source: LocalizationSource::ApproxXyFallback,
+                uia_trace: Some(trace.clone()),
+            }));
+        }
         if let Some(approx) = approx_xy {
             if let Some(resolved) = self.approx_resolved(approx, trace) {
                 return LocalizationPlan::Proceed(Some(resolved));
@@ -1351,6 +1517,7 @@ impl SessionEngine {
         &mut self,
         target: &str,
         approx_xy: Option<WindowsNormalizedPoint>,
+        image_point: Option<PhysicalPoint>,
         trace: &UiaLocalizationTrace,
         kill_token: &CancellationToken,
         foreground: Option<&(String, String)>,
@@ -1362,12 +1529,12 @@ impl SessionEngine {
                     pattern = %matched.pattern,
                     "skipping L2 grounding: foreground window matches privacy filter"
                 );
-                return Ok(self.fallback_after_grounding(target, approx_xy, trace));
+                return Ok(self.fallback_after_grounding(target, approx_xy, image_point, trace));
             }
         }
         let Some(grounding) = self.grounding.clone() else {
             tracing::debug!(target = %target, "no grounding provider configured; using fallback");
-            return Ok(self.fallback_after_grounding(target, approx_xy, trace));
+            return Ok(self.fallback_after_grounding(target, approx_xy, image_point, trace));
         };
         self.transition_to(SessionState::Grounding)?;
         if let Some(signals) = &self.capture_signals {
@@ -1376,7 +1543,7 @@ impl SessionEngine {
         let Some((image_jpeg, image_width, image_height)) = self.encode_grounding_image().await
         else {
             tracing::warn!(target = %target, "L2 grounding skipped: no screenshot available");
-            return Ok(self.fallback_after_grounding(target, approx_xy, trace));
+            return Ok(self.fallback_after_grounding(target, approx_xy, image_point, trace));
         };
         let window_context = foreground.map(|(title, process)| format!("{title} ({process})"));
         let request = GroundingRequest {
@@ -1470,7 +1637,7 @@ impl SessionEngine {
                     target = %target,
                     "L2 grounding returned invalid coordinates; falling back"
                 );
-                Ok(self.fallback_after_grounding(target, approx_xy, trace))
+                Ok(self.fallback_after_grounding(target, approx_xy, image_point, trace))
             }
             Err(error) => {
                 self.metrics.record_llm_error("grounding_error");
@@ -1498,7 +1665,7 @@ impl SessionEngine {
                     error = %error,
                     "L2 grounding failed; falling back to approx_xy"
                 );
-                Ok(self.fallback_after_grounding(target, approx_xy, trace))
+                Ok(self.fallback_after_grounding(target, approx_xy, image_point, trace))
             }
         }
     }
@@ -1518,6 +1685,18 @@ impl SessionEngine {
             call_id: request.call_id.clone(),
             tool_name: call.tool_name().to_owned(),
         });
+        let modifies_screen = modifies_screen(call);
+        let mut action_seq = 0u64;
+        if modifies_screen {
+            if let Some(signals) = &self.capture_signals {
+                self.next_action_seq = self.next_action_seq.saturating_add(1).max(1);
+                action_seq = self.next_action_seq;
+                signals
+                    .action_epoch_ms
+                    .store(now_epoch_ms(), Ordering::Release);
+                signals.action_seq.store(action_seq, Ordering::Release);
+            }
+        }
 
         let outcome = {
             let executor = Arc::clone(&self.executor);
@@ -1596,6 +1775,66 @@ impl SessionEngine {
             }
         }
 
+        let mut output_value = outcome.output.clone();
+        if call.tool_name() == "desktop_click" {
+            if outcome.success {
+                let x = output_value.get("x").and_then(serde_json::Value::as_i64);
+                let y = output_value.get("y").and_then(serde_json::Value::as_i64);
+                match (x, y) {
+                    (Some(x), Some(y)) => {
+                        if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) {
+                            self.recent_click_points.push((x, y));
+                            if self.recent_click_points.len() > 3 {
+                                let overflow = self.recent_click_points.len() - 3;
+                                self.recent_click_points.drain(..overflow);
+                            }
+                            if self.recent_click_points.len() == 3 {
+                                let min_x = self
+                                    .recent_click_points
+                                    .iter()
+                                    .map(|p| p.0)
+                                    .min()
+                                    .unwrap_or(x);
+                                let max_x = self
+                                    .recent_click_points
+                                    .iter()
+                                    .map(|p| p.0)
+                                    .max()
+                                    .unwrap_or(x);
+                                let min_y = self
+                                    .recent_click_points
+                                    .iter()
+                                    .map(|p| p.1)
+                                    .min()
+                                    .unwrap_or(y);
+                                let max_y = self
+                                    .recent_click_points
+                                    .iter()
+                                    .map(|p| p.1)
+                                    .max()
+                                    .unwrap_or(y);
+                                if max_x - min_x <= 24 && max_y - min_y <= 24 {
+                                    if let Some(object) = output_value.as_object_mut() {
+                                        object.insert(
+                                            "hint".to_owned(),
+                                            json!("你已连续 3 次点击几乎相同位置，请勿继续盲点：优先改传 target 语义定位或使用快捷键（如 Ctrl+F 搜索），若界面无响应请直接向用户说明情况。"),
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            self.recent_click_points.clear();
+                        }
+                    }
+                    _ => self.recent_click_points.clear(),
+                }
+            } else {
+                self.recent_click_points.clear();
+            }
+        } else {
+            self.recent_click_points.clear();
+        }
+
         self.event_bus.publish(RuntimeEvent::ToolFinished {
             action_id,
             call_id: request.call_id.clone(),
@@ -1603,30 +1842,68 @@ impl SessionEngine {
             success: outcome.success,
             elapsed_ms: outcome.elapsed_ms,
         });
-        let modifies_screen = modifies_screen(call);
         if modifies_screen {
+            let action_finished_ms = now_epoch_ms();
             self.transition_to(SessionState::Verifying)?;
             if self.frame_refresh.is_some() {
-                if let Some(signals) = &self.capture_signals {
-                    signals
-                        .action_epoch_ms
-                        .store(now_epoch_ms(), Ordering::Release);
-                }
-                let first_timeout = if self.verify_delay_ms > 0 {
-                    self.verify_delay_ms.saturating_add(120)
-                } else {
-                    0
-                };
-                let first = self
-                    .request_frame_refresh(false, first_timeout, kill_token)
-                    .await?;
-                if first == RefreshOutcome::Aborted {
-                    return Ok(None);
-                }
-                if first == RefreshOutcome::TimedOut {
-                    let fallback = self.request_frame_refresh(true, 200, kill_token).await?;
-                    if fallback == RefreshOutcome::Aborted {
+                if self.capture_signals.is_some() {
+                    let timeout = if self.verify_delay_ms > 0 {
+                        self.verify_delay_ms.max(250).saturating_add(120)
+                    } else {
+                        0
+                    };
+                    let first = self
+                        .request_frame_refresh(
+                            false,
+                            timeout,
+                            action_seq,
+                            action_finished_ms,
+                            80,
+                            220,
+                            kill_token,
+                        )
+                        .await?;
+                    if first == RefreshOutcome::Aborted {
                         return Ok(None);
+                    }
+                    if first == RefreshOutcome::NeedsFallback {
+                        let fallback = self
+                            .request_frame_refresh(
+                                true,
+                                200,
+                                action_seq,
+                                action_finished_ms,
+                                0,
+                                0,
+                                kill_token,
+                            )
+                            .await?;
+                        if fallback == RefreshOutcome::Aborted {
+                            return Ok(None);
+                        }
+                    }
+                } else {
+                    let first_timeout = if self.verify_delay_ms > 0 {
+                        self.verify_delay_ms.saturating_add(120)
+                    } else {
+                        0
+                    };
+                    let first = self
+                        .request_frame_refresh(false, first_timeout, 0, 0, 0, 0, kill_token)
+                        .await?;
+                    if first == RefreshOutcome::Aborted {
+                        return Ok(None);
+                    }
+                    if matches!(
+                        first,
+                        RefreshOutcome::TimedOut | RefreshOutcome::NeedsFallback
+                    ) {
+                        let fallback = self
+                            .request_frame_refresh(true, 200, 0, 0, 0, 0, kill_token)
+                            .await?;
+                        if fallback == RefreshOutcome::Aborted {
+                            return Ok(None);
+                        }
                     }
                 }
             }
@@ -1634,7 +1911,7 @@ impl SessionEngine {
                 .send_function_call_output(
                     FunctionCallOutput {
                         call_id: request.call_id.clone(),
-                        output: outcome.output.to_string(),
+                        output: output_value.to_string(),
                     },
                     true,
                 )
@@ -1646,7 +1923,7 @@ impl SessionEngine {
                 .send_function_call_output(
                     FunctionCallOutput {
                         call_id: request.call_id.clone(),
-                        output: outcome.output.to_string(),
+                        output: output_value.to_string(),
                     },
                     true,
                 )
@@ -1761,6 +2038,7 @@ async fn foreground_privacy_match(
         .map(|matched| matched.pattern)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mark_privacy_paused(
     privacy_paused: &mut bool,
     pattern: &str,
@@ -1769,6 +2047,7 @@ fn mark_privacy_paused(
     high_res_frame: Option<&Arc<dyn HighResFrameSource>>,
     capture_signals: Option<&CaptureSignals>,
     event_bus: &EventBus,
+    delivered: &mut DeliveredFrameState,
 ) {
     if !*privacy_paused {
         *privacy_paused = true;
@@ -1788,6 +2067,7 @@ fn mark_privacy_paused(
     if let Some(source) = high_res_frame {
         source.clear();
     }
+    *delivered = DeliveredFrameState::default();
 }
 
 fn mark_privacy_cleared(
@@ -1812,19 +2092,27 @@ fn mark_privacy_cleared(
 async fn deliver_clean_frame(
     sender: &RealtimeSender,
     data: &[u8],
+    tag: u64,
     cached: &mut Option<Vec<u8>>,
     latest_fallback: &LatestStreamFallback,
     metrics: &Arc<MetricsRegistry>,
     width: u32,
     height: u32,
+    last_sent_image_dims: &Arc<AtomicU64>,
+    delivered: &mut DeliveredFrameState,
 ) {
     *cached = Some(data.to_vec());
+    let (dim_w, dim_h) = dive_core::jpeg_dimensions(data).unwrap_or((width, height));
+    let packed = (u64::from(dim_w) << 32) | u64::from(dim_h);
+    last_sent_image_dims.store(packed, Ordering::Release);
     if let Ok(mut slot) = latest_fallback.try_lock() {
-        *slot = Some((data.to_vec(), width, height));
+        *slot = Some((data.to_vec(), dim_w, dim_h));
     }
     if sender.send_image_jpeg(data.to_vec()).await.is_ok() {
         metrics.record_image_sent();
         metrics.record_capture_pushed();
+        delivered.action_seq = tag;
+        delivered.at_ms = now_epoch_ms();
     }
 }
 
@@ -1842,9 +2130,13 @@ async fn run_frame_push_task(
     latest_fallback: LatestStreamFallback,
     capture_signals: Option<CaptureSignals>,
     high_res_frame: Option<Arc<dyn HighResFrameSource>>,
+    last_sent_image_dims: Arc<AtomicU64>,
+    stream_max_width: u32,
+    jpeg_quality: u8,
 ) {
     let mut cached: Option<Vec<u8>> = None;
     let mut privacy_paused = false;
+    let mut delivered = DeliveredFrameState::default();
     let mut poll_ticker = tokio::time::interval(Duration::from_millis(500));
     poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     poll_ticker.tick().await;
@@ -1859,9 +2151,15 @@ async fn run_frame_push_task(
                     }
                 }
             }
-            latest = frames.recv_latest() => {
+            latest = frames.recv_latest_with_tag() => {
                 match latest {
-                    Some(frame) => {
+                    Some((frame, tag)) => {
+                        if let Some(signals) = &capture_signals {
+                            let active_seq = signals.action_seq.load(Ordering::Acquire);
+                            if active_seq > 0 && tag < active_seq {
+                                continue;
+                            }
+                        }
                         if frame.format == FrameFormat::Jpeg {
                             if let Some(pattern) = foreground_privacy_match(&executor, privacy_filter.as_ref()).await {
                                 mark_privacy_paused(
@@ -1872,6 +2170,7 @@ async fn run_frame_push_task(
                                     high_res_frame.as_ref(),
                                     capture_signals.as_ref(),
                                     &event_bus,
+                                    &mut delivered,
                                 );
                                 continue;
                             }
@@ -1880,11 +2179,14 @@ async fn run_frame_push_task(
                                 deliver_clean_frame(
                                     &sender,
                                     &frame.data,
+                                    tag,
                                     &mut cached,
                                     &latest_fallback,
                                     &metrics,
                                     frame.bounds.width,
                                     frame.bounds.height,
+                                    &last_sent_image_dims,
+                                    &mut delivered,
                                 )
                                 .await;
                             } else {
@@ -1903,22 +2205,39 @@ async fn run_frame_push_task(
                 }
             }
             request = refresh_rx.recv() => {
-                let Some(FrameRefreshRequest { timeout, reply }) = request else {
+                let Some(FrameRefreshRequest {
+                    min_action_seq,
+                    action_finished_ms,
+                    timeout,
+                    settle,
+                    max_settle,
+                    reply,
+                }) = request
+                else {
                     break;
                 };
+                if min_action_seq > 0
+                    && delivered.action_seq >= min_action_seq
+                    && delivered.at_ms >= action_finished_ms
+                {
+                    let _ = reply.send(FrameRefreshReply::Fresh);
+                    continue;
+                }
                 let deadline = tokio::time::sleep(timeout);
                 tokio::pin!(deadline);
+                let mut effect_poll = tokio::time::interval(Duration::from_millis(20));
+                effect_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut fresh = false;
                 loop {
                     tokio::select! {
                         _ = shutdown.cancelled() => {
-                            let _ = reply.send(false);
+                            let _ = reply.send(FrameRefreshReply::TimedOut);
                             return;
                         }
                         _ = &mut deadline => break,
-                        latest = frames.recv_latest() => {
+                        latest = frames.recv_latest_for_min_tag(min_action_seq) => {
                             match latest {
-                                Some(frame) => {
+                                Some((frame, tag)) => {
                                     if frame.format == FrameFormat::Jpeg {
                                         if let Some(pattern) = foreground_privacy_match(&executor, privacy_filter.as_ref()).await {
                                             mark_privacy_paused(
@@ -1929,6 +2248,7 @@ async fn run_frame_push_task(
                                                 high_res_frame.as_ref(),
                                                 capture_signals.as_ref(),
                                                 &event_bus,
+                                                &mut delivered,
                                             );
                                             fresh = false;
                                             break;
@@ -1938,11 +2258,14 @@ async fn run_frame_push_task(
                                             deliver_clean_frame(
                                                 &sender,
                                                 &frame.data,
+                                                tag,
                                                 &mut cached,
                                                 &latest_fallback,
                                                 &metrics,
                                                 frame.bounds.width,
                                                 frame.bounds.height,
+                                                &last_sent_image_dims,
+                                                &mut delivered,
                                             )
                                             .await;
                                         } else {
@@ -1962,9 +2285,104 @@ async fn run_frame_push_task(
                                 None => break,
                             }
                         }
+                        _ = effect_poll.tick(), if min_action_seq > 0 && high_res_frame.is_some() => {
+                            let Some(signals) = capture_signals.as_ref() else {
+                                continue;
+                            };
+                            let effect_seq = signals.last_effect_action_seq.load(Ordering::Acquire);
+                            if effect_seq < min_action_seq {
+                                continue;
+                            }
+                            let now_ms = now_epoch_ms();
+                            let settle_ms = u64::try_from(settle.as_millis()).unwrap_or(u64::MAX);
+                            let max_settle_ms = u64::try_from(max_settle.as_millis()).unwrap_or(u64::MAX);
+                            let last_effect_ms = signals.last_effect_ms.load(Ordering::Acquire);
+                            let first_effect_ms = signals.first_effect_ms.load(Ordering::Acquire);
+                            let settled = (last_effect_ms > 0
+                                && now_ms >= last_effect_ms.saturating_add(settle_ms))
+                                || (first_effect_ms > 0
+                                    && now_ms
+                                        >= first_effect_ms.saturating_add(max_settle_ms));
+                            if !settled {
+                                continue;
+                            }
+                            if let Some(pattern) = foreground_privacy_match(&executor, privacy_filter.as_ref()).await {
+                                mark_privacy_paused(
+                                    &mut privacy_paused,
+                                    &pattern,
+                                    &mut cached,
+                                    &latest_fallback,
+                                    high_res_frame.as_ref(),
+                                    capture_signals.as_ref(),
+                                    &event_bus,
+                                    &mut delivered,
+                                );
+                                fresh = false;
+                                break;
+                            }
+                            mark_privacy_cleared(&mut privacy_paused, capture_signals.as_ref(), &event_bus);
+                            let Some(source) = high_res_frame.clone() else {
+                                break;
+                            };
+                            let options = EncodeOptions {
+                                max_width: stream_max_width.max(1),
+                                jpeg_quality: jpeg_quality.clamp(1, 100),
+                            };
+                            let joined = tokio::task::spawn_blocking(move || source.encode_latest(options)).await;
+                            match joined {
+                                Ok(Ok(Some(encoded))) => {
+                                    if !paused.load(Ordering::Acquire) {
+                                        deliver_clean_frame(
+                                            &sender,
+                                            &encoded.frame.data,
+                                            min_action_seq,
+                                            &mut cached,
+                                            &latest_fallback,
+                                            &metrics,
+                                            encoded.target_width,
+                                            encoded.target_height,
+                                            &last_sent_image_dims,
+                                            &mut delivered,
+                                        )
+                                        .await;
+                                    } else {
+                                        cached = Some(encoded.frame.data.clone());
+                                        if let Ok(mut slot) = latest_fallback.try_lock() {
+                                            *slot = Some((
+                                                encoded.frame.data.clone(),
+                                                encoded.target_width,
+                                                encoded.target_height,
+                                            ));
+                                        }
+                                    }
+                                    fresh = true;
+                                }
+                                Ok(Ok(None)) => {
+                                    tracing::warn!("settled verification frame unavailable from high-res cache");
+                                }
+                                Ok(Err(error)) => {
+                                    tracing::warn!(%error, "settled verification frame encode failed");
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "settled verification frame task failed");
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
-                let _ = reply.send(fresh);
+                let reply_value = if fresh {
+                    FrameRefreshReply::Fresh
+                } else if min_action_seq > 0
+                    && (cached.is_none()
+                        || (delivered.action_seq == min_action_seq
+                            && delivered.at_ms < action_finished_ms))
+                {
+                    FrameRefreshReply::NeedsFallback
+                } else {
+                    FrameRefreshReply::TimedOut
+                };
+                let _ = reply.send(reply_value);
             }
         }
     }
@@ -1984,25 +2402,6 @@ fn modifies_screen(call: &DesktopToolCall) -> bool {
                 ..
             }
     )
-}
-
-fn localization_target(call: &DesktopToolCall) -> Option<(&str, Option<WindowsNormalizedPoint>)> {
-    match call {
-        DesktopToolCall::DesktopClick {
-            target: Some(target),
-            approx_xy,
-            ..
-        } => Some((target.as_str(), *approx_xy)),
-        DesktopToolCall::DesktopType {
-            target: Some(target),
-            ..
-        } => Some((target.as_str(), None)),
-        DesktopToolCall::DesktopScroll {
-            target: Some(target),
-            ..
-        } => Some((target.as_str(), None)),
-        _ => None,
-    }
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

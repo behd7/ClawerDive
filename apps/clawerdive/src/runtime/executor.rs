@@ -283,6 +283,48 @@ impl DesktopToolExecutor {
         self.approx_to_point(point)
     }
 
+    /// Map direct screenshot pixel coordinates `[x, y]` into physical desktop
+    /// pixels on the configured monitor. Missing image dimensions fall back to
+    /// monitor dimensions.
+    pub fn resolve_image_point(
+        &self,
+        point: NormalizedPoint,
+        image_dims: (u32, u32),
+    ) -> Result<PhysicalPoint, (String, String)> {
+        let img_w = if image_dims.0 == 0 {
+            self.monitor.width
+        } else {
+            image_dims.0
+        };
+        let img_h = if image_dims.1 == 0 {
+            self.monitor.height
+        } else {
+            image_dims.1
+        };
+        if img_w == 0 || img_h == 0 || self.monitor.width == 0 || self.monitor.height == 0 {
+            return Err((
+                "invalid_coordinates".to_owned(),
+                "image or monitor dimensions must be non-zero".to_owned(),
+            ));
+        }
+        let x = point.x.clamp(0.0, f64::from(img_w));
+        let y = point.y.clamp(0.0, f64::from(img_h));
+        let mapped_x = f64::from(self.monitor.origin_x)
+            + (x * f64::from(self.monitor.width) / f64::from(img_w)).round();
+        let mapped_y = f64::from(self.monitor.origin_y)
+            + (y * f64::from(self.monitor.height) / f64::from(img_h)).round();
+        let raw = PhysicalPoint {
+            x: mapped_x
+                .round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+            y: mapped_y
+                .round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+        };
+        clamp_point_to_monitor(raw, self.monitor)
+            .map_err(|error| map_windows_error("image_xy clamp failed", error))
+    }
+
     /// Execute one tool call, returning structured JSON for the model.
     #[cfg(test)]
     pub async fn execute(
@@ -399,11 +441,13 @@ impl DesktopToolExecutor {
                 target,
                 button,
                 approx_xy,
+                image_xy,
             } => {
                 let point = self
                     .resolve_call_point(
                         target.as_deref(),
                         *approx_xy,
+                        *image_xy,
                         trace,
                         resolved_target,
                         allow_internal_localization,
@@ -430,6 +474,7 @@ impl DesktopToolExecutor {
                     Some(
                         self.resolve_call_point(
                             target.as_deref(),
+                            None,
                             None,
                             trace,
                             resolved_target,
@@ -485,6 +530,7 @@ impl DesktopToolExecutor {
                     Some(
                         self.resolve_call_point(
                             target.as_deref(),
+                            None,
                             None,
                             trace,
                             resolved_target,
@@ -668,24 +714,25 @@ impl DesktopToolExecutor {
         &self,
         target: Option<&str>,
         approx_xy: Option<NormalizedPoint>,
+        image_xy: Option<NormalizedPoint>,
         trace: &mut ToolTrace,
         resolved_target: Option<&ResolvedTarget>,
         allow_internal_localization: bool,
     ) -> Result<PhysicalPoint, (String, String)> {
-        if let Some(target_text) = target.map(str::trim).filter(|value| !value.is_empty()) {
-            if let Some(resolved) = resolved_target {
-                trace.localization_source = Some(resolved.source);
-                if let Some(uia) = &resolved.uia_trace {
-                    trace.uia_elapsed_ms = uia.elapsed_ms;
-                    trace.uia_visited_nodes = uia.visited_nodes;
-                    trace.uia_truncated = uia.truncated;
-                    trace.uia_timed_out = uia.timed_out;
-                }
-                return Ok(resolved.point);
+        if let Some(resolved) = resolved_target {
+            trace.localization_source = Some(resolved.source);
+            if let Some(uia) = &resolved.uia_trace {
+                trace.uia_elapsed_ms = uia.elapsed_ms;
+                trace.uia_visited_nodes = uia.visited_nodes;
+                trace.uia_truncated = uia.truncated;
+                trace.uia_timed_out = uia.timed_out;
             }
+            return Ok(resolved.point);
+        }
+        if let Some(target_text) = target.map(str::trim).filter(|value| !value.is_empty()) {
             if allow_internal_localization {
                 return self
-                    .resolve_point_internal(target_text, approx_xy, trace)
+                    .resolve_point_internal(target_text, approx_xy, image_xy, trace)
                     .await;
             }
             if let Some(point) = approx_xy {
@@ -700,13 +747,17 @@ impl DesktopToolExecutor {
                 ),
             ));
         }
+        if let Some(point) = image_xy {
+            trace.localization_source = Some(LocalizationSource::ApproxXyFallback);
+            return self.resolve_image_point(point, (0, 0));
+        }
         if let Some(point) = approx_xy {
             trace.localization_source = Some(LocalizationSource::ApproxXyFallback);
             return self.approx_to_point(point);
         }
         Err((
             "target_required".to_owned(),
-            "this action requires a semantic `target` or `approx_xy`".to_owned(),
+            "this action requires a semantic `target`, `image_xy`, or `approx_xy`".to_owned(),
         ))
     }
 
@@ -714,6 +765,7 @@ impl DesktopToolExecutor {
         &self,
         target_text: &str,
         approx_xy: Option<NormalizedPoint>,
+        image_xy: Option<NormalizedPoint>,
         trace: &mut ToolTrace,
     ) -> Result<PhysicalPoint, (String, String)> {
         match self.inspect_ui(UIA_TARGET_LOOKUP_LIMIT).await {
@@ -745,6 +797,10 @@ impl DesktopToolExecutor {
                 ));
             }
             Err(_) => {}
+        }
+        if let Some(point) = image_xy {
+            trace.localization_source = Some(LocalizationSource::ApproxXyFallback);
+            return self.resolve_image_point(point, (0, 0));
         }
         if let Some(point) = approx_xy {
             trace.localization_source = Some(LocalizationSource::ApproxXyFallback);
@@ -798,6 +854,23 @@ fn control_to_json(control: &UiaControlSnapshot) -> Value {
         "is_enabled": control.is_enabled,
         "is_offscreen": control.is_offscreen,
     })
+}
+
+/// Convert direct screenshot pixel coordinates into normalized `[0, 1000]`
+/// coordinates for UIA spatial disambiguation.
+pub fn image_xy_to_normalized(point: NormalizedPoint, image_dims: (u32, u32)) -> NormalizedPoint {
+    let width = f64::from(image_dims.0);
+    let height = f64::from(image_dims.1);
+    if width <= 0.0 || height <= 0.0 {
+        return NormalizedPoint {
+            x: point.x.clamp(0.0, 1000.0),
+            y: point.y.clamp(0.0, 1000.0),
+        };
+    }
+    NormalizedPoint {
+        x: (point.x.clamp(0.0, width) * 1000.0 / width).clamp(0.0, 1000.0),
+        y: (point.y.clamp(0.0, height) * 1000.0 / height).clamp(0.0, 1000.0),
+    }
 }
 
 fn elapsed_f64_ms(value: f64) -> u64 {
@@ -1016,6 +1089,7 @@ mod tests {
                     target: Some("保存".to_owned()),
                     button: MouseButton::Left,
                     approx_xy: None,
+                    image_xy: None,
                 },
             )
             .await;
@@ -1042,11 +1116,41 @@ mod tests {
                     target: Some("不存在".to_owned()),
                     button: MouseButton::Left,
                     approx_xy: None,
+                    image_xy: None,
                 },
             )
             .await;
         assert!(!outcome.success);
         assert_eq!(outcome.output["ok"], false);
         assert_eq!(outcome.output["code"], "target_not_found");
+    }
+
+    #[test]
+    fn image_xy_handles_negative_secondary_monitor_and_normalizes() {
+        let negative_monitor = MonitorRect {
+            origin_x: -2560,
+            origin_y: -400,
+            width: 2560,
+            height: 1600,
+        };
+        let executor = DesktopToolExecutor::new(
+            Box::new(EmptyInput),
+            Arc::new(EmptyUia),
+            Arc::new(NoopClipboard),
+            Arc::new(NoopSystem),
+            negative_monitor,
+            false,
+        );
+        let point = executor
+            .resolve_image_point(NormalizedPoint { x: 640.0, y: 400.0 }, (1280, 800))
+            .expect("negative monitor mapping");
+        assert_eq!(point, PhysicalPoint { x: -1280, y: 400 });
+        let clamped = executor
+            .resolve_image_point(NormalizedPoint { x: 2000.0, y: -5.0 }, (1280, 800))
+            .expect("clamped mapping");
+        assert_eq!(clamped, PhysicalPoint { x: -1, y: -400 });
+        let normalized =
+            image_xy_to_normalized(NormalizedPoint { x: 640.0, y: 400.0 }, (1280, 800));
+        assert_eq!(normalized, NormalizedPoint { x: 500.0, y: 500.0 });
     }
 }

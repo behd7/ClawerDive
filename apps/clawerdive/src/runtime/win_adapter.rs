@@ -286,6 +286,7 @@ struct CaptureEncodeHandler {
     sender: LatestFrameSender,
     scheduler: SmartFpsScheduler,
     last_action_epoch_ms: u64,
+    last_action_seq: u64,
     signals: CaptureSignals,
     high_res_cache: HighResFrameCache,
     force_encode: Arc<AtomicBool>,
@@ -294,10 +295,21 @@ struct CaptureEncodeHandler {
 
 impl CaptureEncodeHandler {
     fn sync_signals(&mut self) {
-        let action_epoch = self.signals.action_epoch_ms.load(Ordering::Acquire);
-        if action_epoch != 0 && action_epoch != self.last_action_epoch_ms {
-            self.scheduler.notify_action(action_epoch);
+        // Engine publishes action_epoch_ms before action_seq; read the
+        // sequence first and only load the epoch when the sequence advanced.
+        let action_seq = self.signals.action_seq.load(Ordering::Acquire);
+        if action_seq != 0 && action_seq != self.last_action_seq {
+            let action_epoch = self.signals.action_epoch_ms.load(Ordering::Acquire);
+            self.scheduler
+                .notify_action_with_seq(action_epoch, action_seq);
+            self.last_action_seq = action_seq;
             self.last_action_epoch_ms = action_epoch;
+        } else if action_seq == 0 {
+            let action_epoch = self.signals.action_epoch_ms.load(Ordering::Acquire);
+            if action_epoch != 0 && action_epoch != self.last_action_epoch_ms {
+                self.scheduler.notify_action(action_epoch);
+                self.last_action_epoch_ms = action_epoch;
+            }
         }
         self.scheduler
             .set_active(self.signals.session_active.load(Ordering::Acquire));
@@ -312,6 +324,24 @@ impl CaptureEventHandler for CaptureEncodeHandler {
         }
         self.sync_signals();
         let now_ms = now_epoch_ms();
+        let current_seq = self.signals.action_seq.load(Ordering::Acquire);
+        let mut high_res_updated = false;
+        if event.is_new_frame
+            && current_seq > 0
+            && now_ms <= self.last_action_epoch_ms.saturating_add(2000)
+        {
+            let _ = self.high_res_cache.try_update(event.frame.clone());
+            high_res_updated = true;
+            if self.signals.last_effect_action_seq.load(Ordering::Acquire) != current_seq {
+                self.signals
+                    .first_effect_ms
+                    .store(now_ms, Ordering::Release);
+            }
+            self.signals.last_effect_ms.store(now_ms, Ordering::Release);
+            self.signals
+                .last_effect_action_seq
+                .store(current_seq, Ordering::Release);
+        }
         let thumbnail = match FrameThumbnail::from_raw_frame(event.frame) {
             Ok(thumbnail) => thumbnail,
             Err(error) => {
@@ -328,7 +358,9 @@ impl CaptureEventHandler for CaptureEncodeHandler {
         }
         // Copy the full raw frame only for an actual encode or an explicit
         // high-res grounding request, never for every 165Hz callback.
-        let _ = self.high_res_cache.try_update(event.frame.clone());
+        if !high_res_updated {
+            let _ = self.high_res_cache.try_update(event.frame.clone());
+        }
         if !decision.should_encode {
             return;
         }
@@ -345,7 +377,7 @@ impl CaptureEventHandler for CaptureEncodeHandler {
                     u64::try_from(encoded.frame.data.len()).unwrap_or(u64::MAX),
                     forced,
                 );
-                self.sender.publish(encoded.frame);
+                self.sender.publish_with_tag(encoded.frame, current_seq);
                 self.metrics
                     .set_capture_channel_dropped(self.sender.dropped_frames());
             }
@@ -418,6 +450,7 @@ fn start_capture_pipeline(
         sender,
         scheduler: SmartFpsScheduler::new(smart_config),
         last_action_epoch_ms: 0,
+        last_action_seq: 0,
         signals: signals.clone(),
         high_res_cache: high_res_cache.clone(),
         force_encode: Arc::clone(&force_encode),

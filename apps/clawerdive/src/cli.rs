@@ -41,12 +41,12 @@ pub struct RunCliOptions {
 const DEFAULT_SYSTEM_PROMPT: &str = "\
 你是 ClawerDive，一个运行在 Windows 桌面上的实时多模态助手。你可以看到当前屏幕画面，并可使用 9 个桌面工具：desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、desktop_focus_window、system_open_app、system_clipboard、system_shell。\
 工作原则：\
-1. 优先使用桌面操作原语（desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、system_open_app），只读工具用 system_clipboard 读取。\
-2. 切换、前置或唤起后台/隐藏应用窗口必须优先使用 desktop_focus_window，禁止用 system_shell 编写 PowerShell ShowWindow/SetForegroundWindow 切窗。\
-3. 原生控件可先做 1 次 desktop_inspect_ui；若遇 QQ、微信、Electron、网页等自绘界面找不到目标控件，直接基于屏幕画面使用 approx_xy 点击，禁止反复用 system_shell 编写 PowerShell UIAutomation 脚本探测控件。\
-4. 每次写操作后引擎会自动等待界面重绘并附上最新截图，直接以最新截图为准判断结果。\
-5. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发用户确认；不要尝试绕过。\
-6. 若工具返回 elevation_required（目标窗口权限高于当前程序）或 user_rejected（用户拒绝高风险操作），立即如实告知用户并停止重复尝试。回复简明清晰，操作完成后说明结果。";
+1. 截图消息会附带当前图片的真实像素尺寸（如 1280x800）；使用 desktop_click 坐标点击时直接填写截图上的像素坐标 image_xy: [x, y]，不要自行换算成 [0, 1000]。\
+2. 点击重要控件（尤其是“发送”、联系人、确认/删除按钮）时，同时提供语义 target 和精确 image_xy，以发挥精准定位与安全确认。\
+3. 切换、前置或唤起后台/隐藏应用窗口必须优先使用 desktop_focus_window，禁止用 system_shell 编写 PowerShell ShowWindow/SetForegroundWindow 切窗。\
+4. 微信、QQ、飞书等聊天软件查找联系人时，切到前台后优先用 desktop_hotkey([\"ctrl\", \"f\"]) 聚焦搜索框，减少反复点击放大镜图标；自绘界面找不到控件时用 image_xy/approx_xy，禁止反复用 PowerShell UIAutomation 脚本探测控件。\
+5. 每次写操作后会附最新截图，以最新截图为准；牢记用户原始完整目标（例如打开目标联系人聊天窗后务必完成输入与发送），收到高风险确认或停滞提示时严格遵守。\
+6. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发确认，不要尝试绕过；遇到 elevation_required 或 user_rejected 立即如实告知用户并停止重复尝试。回复简明清晰，操作完成后说明结果。";
 
 /// Entry point for `--run-cli`.
 pub fn run(options: RunCliOptions) -> Result<()> {
@@ -334,6 +334,7 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         jpeg_quality: config.capture.jpeg_quality,
         privacy_filter: Some(privacy_filter),
         capture_signals: parts.capture_signals,
+        stream_max_width: config.capture.stream_max_width,
     };
     let engine_options = EngineOptions {
         mode: config.general.mode,
@@ -346,6 +347,7 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
             .first()
             .copied()
             .unwrap_or(250),
+        max_tool_rounds: config.general.max_tool_rounds,
     };
     let mut engine = SessionEngine::start(
         provider.as_ref() as &dyn RealtimeProvider,

@@ -175,6 +175,7 @@ fn response_done(id: &str) -> RealtimeEvent {
 
 struct MockInput {
     calls: Arc<Mutex<Vec<String>>>,
+    click_delay: Duration,
 }
 
 impl InputController for MockInput {
@@ -186,6 +187,9 @@ impl InputController for MockInput {
     }
 
     fn click(&mut self, point: PhysicalPoint, button: MouseButton) -> Result<(), WindowsError> {
+        if !self.click_delay.is_zero() {
+            std::thread::sleep(self.click_delay);
+        }
         if let Ok(mut calls) = self.calls.lock() {
             calls.push(format!("click:{},{},{button:?}", point.x, point.y));
         }
@@ -429,6 +433,7 @@ struct MockTools {
 struct MockWindowState {
     windows: Vec<WindowInfo>,
     elevation_error: bool,
+    foreground_delay_ms: u64,
 }
 
 #[derive(Clone, Default)]
@@ -468,9 +473,28 @@ impl MockWindowManager {
             state.elevation_error = enabled;
         }
     }
+
+    fn set_foreground_delay_ms(&self, delay_ms: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.foreground_delay_ms = delay_ms;
+        }
+    }
 }
 
 impl WindowManager for MockWindowManager {
+    fn foreground_window(&self) -> Result<Option<WindowInfo>, WindowsError> {
+        let delay_ms = self
+            .state
+            .lock()
+            .map(|state| state.foreground_delay_ms)
+            .unwrap_or(0);
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let windows = self.list_windows()?;
+        Ok(windows.into_iter().find(|window| window.is_foreground))
+    }
+
     fn list_windows(&self) -> Result<Vec<WindowInfo>, WindowsError> {
         self.state
             .lock()
@@ -616,6 +640,34 @@ fn make_executor_with_window_manager(
     uia_delay: Duration,
     window_manager: Option<Arc<MockWindowManager>>,
 ) -> (Arc<DesktopToolExecutor>, MockTools) {
+    make_executor_custom(controls, dry_run, uia_delay, window_manager, monitor())
+}
+
+fn make_executor_custom(
+    controls: Vec<UiaControlSnapshot>,
+    dry_run: bool,
+    uia_delay: Duration,
+    window_manager: Option<Arc<MockWindowManager>>,
+    monitor_rect: MonitorRect,
+) -> (Arc<DesktopToolExecutor>, MockTools) {
+    make_executor_custom_with_click_delay(
+        controls,
+        dry_run,
+        uia_delay,
+        window_manager,
+        monitor_rect,
+        Duration::ZERO,
+    )
+}
+
+fn make_executor_custom_with_click_delay(
+    controls: Vec<UiaControlSnapshot>,
+    dry_run: bool,
+    uia_delay: Duration,
+    window_manager: Option<Arc<MockWindowManager>>,
+    monitor_rect: MonitorRect,
+    click_delay: Duration,
+) -> (Arc<DesktopToolExecutor>, MockTools) {
     let input_calls = Arc::new(Mutex::new(Vec::new()));
     let uia_calls = Arc::new(AtomicUsize::new(0));
     let clipboard = MockClipboard {
@@ -625,6 +677,7 @@ fn make_executor_with_window_manager(
     let system_calls = Arc::new(Mutex::new(Vec::new()));
     let input = Box::new(MockInput {
         calls: Arc::clone(&input_calls),
+        click_delay,
     });
     let uia: Arc<dyn UiaProvider + Send + Sync> = Arc::new(MockUia {
         controls,
@@ -636,7 +689,7 @@ fn make_executor_with_window_manager(
         calls: Arc::clone(&system_calls),
     });
     let mut executor =
-        DesktopToolExecutor::new(input, uia, clipboard_trait, system, monitor(), dry_run);
+        DesktopToolExecutor::new(input, uia, clipboard_trait, system, monitor_rect, dry_run);
     if let Some(manager) = window_manager {
         executor = executor.with_window_manager(manager);
     }
@@ -691,6 +744,7 @@ struct EngineTestExtras {
     high_res_frame: Option<Arc<dyn HighResFrameSource>>,
     privacy_filter: Option<Arc<PrivacyFilter>>,
     capture_signals: Option<CaptureSignals>,
+    max_tool_rounds: Option<usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -751,6 +805,7 @@ async fn start_engine_extended(
         jpeg_quality: 70,
         privacy_filter: extras.privacy_filter,
         capture_signals: extras.capture_signals,
+        stream_max_width: 1280,
     };
     let options = EngineOptions {
         mode,
@@ -758,6 +813,9 @@ async fn start_engine_extended(
         idle_fps: 0.5,
         include_sensitive_content: false,
         verify_delay_ms,
+        max_tool_rounds: extras
+            .max_tool_rounds
+            .unwrap_or(dive_core::config::DEFAULT_MAX_TOOL_ROUNDS),
     };
     let session = RealtimeSessionConfig {
         modalities: vec![RealtimeModality::Text, RealtimeModality::Audio],
@@ -3874,4 +3932,988 @@ async fn localization_failure_records_target_not_found_and_uia_trace() {
     assert_eq!(snapshot.localization_uia.uia_calls, 1);
     assert_eq!(snapshot.localization_uia.uia_elapsed_ms.count, 1);
     assert_eq!(snapshot.tool.tools["desktop_click"].failures, 1);
+}
+
+fn jpeg_with_dimensions(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xD8];
+    bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 8]);
+    bytes.extend_from_slice(&(height as u16).to_be_bytes());
+    bytes.extend_from_slice(&(width as u16).to_be_bytes());
+    bytes.push(1);
+    bytes.extend_from_slice(&[0x01, 0x11, 0x00]);
+    bytes.extend_from_slice(&[0xFF, 0xD9]);
+    bytes
+}
+
+async fn expect_function_output_skipping_images(
+    rx: &mut mpsc::Receiver<RealtimeCommand>,
+) -> (String, Value, bool) {
+    loop {
+        match recv_command(rx).await {
+            RealtimeCommand::SendFunctionCallOutput {
+                output,
+                trigger_response,
+            } => {
+                let parsed: Value =
+                    serde_json::from_str(&output.output).expect("function output must be JSON");
+                return (output.call_id, parsed, trigger_response);
+            }
+            RealtimeCommand::SendImageJpeg(_) => {}
+            other => panic!("unexpected command while waiting for tool output: {other:?}"),
+        }
+    }
+}
+
+async fn wait_for_action_seq(signals: &CaptureSignals) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let seq = signals.action_seq.load(Ordering::Acquire);
+        if seq > 0 {
+            return seq;
+        }
+        if Instant::now() >= deadline {
+            panic!("action_seq was never assigned");
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[tokio::test]
+async fn image_xy_maps_directly_from_sent_jpeg_dimensions_to_physical_monitor() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let monitor_rect = MonitorRect {
+        origin_x: 0,
+        origin_y: 0,
+        width: 2560,
+        height: 1600,
+    };
+    let manager = Arc::new(MockWindowManager::with_foreground(
+        "无标题 - 记事本",
+        "Notepad.exe",
+    ));
+    let (executor, tools) = make_executor_custom(
+        Vec::new(),
+        false,
+        Duration::ZERO,
+        Some(manager),
+        monitor_rect,
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let (frame_tx, frame_rx) = LatestFrameChannel::new();
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let jpeg = Arc::new(jpeg_with_dimensions(1280, 800));
+    let watcher_force = Arc::clone(&force_encode);
+    let watcher_stop = Arc::clone(&stop);
+    let watcher_tx = frame_tx.clone();
+    let watcher = tokio::spawn(async move {
+        while !watcher_stop.load(Ordering::Acquire) {
+            if watcher_force.swap(false, Ordering::AcqRel) {
+                watcher_tx.publish(test_jpeg_frame(&jpeg));
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let mut engine = start_engine_with_media(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        Some(frame_rx),
+        Some(Arc::clone(&force_encode)),
+        0,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) => {}
+                RealtimeCommand::SendText { text, .. } => {
+                    assert_eq!(text, "按像素点击");
+                    break;
+                }
+                other => panic!("unexpected command before SendText: {other:?}"),
+            }
+        }
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_img_center",
+                "desktop_click",
+                r#"{"image_xy":[640,400]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger) = expect_function_output_skipping_images(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_img_center");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["x"], 1280);
+        assert_eq!(output["y"], 800);
+
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_img_offset",
+                "desktop_click",
+                r#"{"image_xy":[710,186]}"#,
+                Some("resp_2"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_2")).await;
+        let (call_id, output, trigger) = expect_function_output_skipping_images(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_img_offset");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["x"], 1420);
+        assert_eq!(output["y"], 372);
+        send_event(&event_tx, response_done("resp_3")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("按像素点击"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    stop.store(true, Ordering::Release);
+    watcher.abort();
+    assert_eq!(
+        tools.input_calls.lock().expect("input calls").as_slice(),
+        &[
+            "click:1280,800,Left".to_owned(),
+            "click:1420,372,Left".to_owned()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn verifying_discards_pre_action_stale_frames_and_waits_for_post_action_tag() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, tools) = make_executor(saved_controls(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let signals = CaptureSignals::default();
+    let (frame_tx, frame_rx) = LatestFrameChannel::new();
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let watcher_force = Arc::clone(&force_encode);
+    let watcher_tx = frame_tx.clone();
+    let turn_start_publisher = tokio::spawn(async move {
+        loop {
+            if watcher_force.swap(false, Ordering::AcqRel) {
+                watcher_tx.publish_with_tag(test_jpeg_frame(b"INITIAL_FRAME"), 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        Some(frame_rx),
+        Some(Arc::clone(&force_encode)),
+        300,
+        EngineTestExtras {
+            capture_signals: Some(signals.clone()),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server_signals = signals.clone();
+    let server_frame_tx = frame_tx.clone();
+    let server = tokio::spawn(async move {
+        let mut saw_initial = false;
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(bytes) => {
+                    if bytes == b"INITIAL_FRAME" {
+                        saw_initial = true;
+                    }
+                }
+                RealtimeCommand::SendText { text, .. } => {
+                    assert_eq!(text, "点击保存");
+                    break;
+                }
+                other => panic!("unexpected command before SendText: {other:?}"),
+            }
+        }
+        assert!(saw_initial);
+        // Stale frame tagged with a previous action generation exists in the
+        // channel before the write action completes.
+        server_frame_tx.publish_with_tag(test_jpeg_frame(b"STALE_PRE_ACTION"), 0);
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_tagged",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let action_seq = wait_for_action_seq(&server_signals).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        server_frame_tx.publish_with_tag(test_jpeg_frame(b"FRESH_POST_ACTION"), action_seq);
+        let mut saw_fresh = false;
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(bytes) => {
+                    if bytes == b"FRESH_POST_ACTION" {
+                        saw_fresh = true;
+                    }
+                }
+                RealtimeCommand::SendFunctionCallOutput { output, .. } => {
+                    assert!(saw_fresh, "fresh action-tagged frame must precede output");
+                    assert_eq!(output.call_id, "call_tagged");
+                    break;
+                }
+                other => panic!("unexpected command during tagged verify: {other:?}"),
+            }
+        }
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("点击保存"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    tokio::time::timeout(Duration::from_secs(2), turn_start_publisher)
+        .await
+        .expect("publisher timed out")
+        .expect("publisher panicked");
+    assert!(!force_encode.load(Ordering::Acquire));
+    assert_eq!(
+        tools.input_calls.lock().expect("input calls").as_slice(),
+        &["click:140,215,Left".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn verifying_encodes_settled_single_wgc_change_interrupt_from_high_res_cache() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(saved_controls(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let signals = CaptureSignals::default();
+    let (high_res, high_res_calls) = mock_high_res();
+    if let Ok(mut frame) = high_res.frame.lock() {
+        *frame = Some(b"FRESH_SETTLED_FRAME".to_vec());
+    }
+    let (frame_tx, frame_rx) = LatestFrameChannel::new();
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let watcher_force = Arc::clone(&force_encode);
+    let watcher_tx = frame_tx.clone();
+    let turn_start_publisher = tokio::spawn(async move {
+        loop {
+            if watcher_force.swap(false, Ordering::AcqRel) {
+                watcher_tx.publish_with_tag(test_jpeg_frame(b"INITIAL_FRAME"), 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        Some(frame_rx),
+        Some(Arc::clone(&force_encode)),
+        300,
+        EngineTestExtras {
+            high_res_frame: Some(high_res),
+            capture_signals: Some(signals.clone()),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server_signals = signals.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) => {}
+                RealtimeCommand::SendText { text, .. } => {
+                    assert_eq!(text, "点击保存");
+                    break;
+                }
+                other => panic!("unexpected command before SendText: {other:?}"),
+            }
+        }
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_wgc_settle",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let action_seq = wait_for_action_seq(&server_signals).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = now_epoch_ms();
+        server_signals.first_effect_ms.store(now, Ordering::Release);
+        server_signals.last_effect_ms.store(now, Ordering::Release);
+        server_signals
+            .last_effect_action_seq
+            .store(action_seq, Ordering::Release);
+        let mut saw_fresh = false;
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(bytes) => {
+                    if bytes == b"FRESH_SETTLED_FRAME" {
+                        saw_fresh = true;
+                    }
+                }
+                RealtimeCommand::SendFunctionCallOutput { output, .. } => {
+                    assert!(
+                        saw_fresh,
+                        "settled WGC interrupt frame must be encoded before output"
+                    );
+                    assert_eq!(output.call_id, "call_wgc_settle");
+                    break;
+                }
+                other => panic!("unexpected command during settled verify: {other:?}"),
+            }
+        }
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("点击保存"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    tokio::time::timeout(Duration::from_secs(2), turn_start_publisher)
+        .await
+        .expect("publisher timed out")
+        .expect("publisher panicked");
+    assert!(high_res_calls.load(Ordering::SeqCst) >= 1);
+    assert!(!force_encode.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn verifying_settled_effect_respects_privacy_window() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground(
+        "1Password - Vault",
+        "1Password.exe",
+    ));
+    let (executor, _tools) =
+        make_executor_with_window_manager(saved_controls(), false, Duration::ZERO, Some(manager));
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let signals = CaptureSignals::default();
+    let filter =
+        Arc::new(PrivacyFilter::from_patterns(&["(?i)1password"]).expect("privacy filter"));
+    let (high_res, high_res_calls) = mock_high_res();
+    if let Ok(mut frame) = high_res.frame.lock() {
+        *frame = Some(b"MUST_NOT_LEAK_PRIVACY_FRAME".to_vec());
+    }
+    let (_frame_tx, frame_rx) = LatestFrameChannel::new();
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        Some(frame_rx),
+        Some(Arc::clone(&force_encode)),
+        300,
+        EngineTestExtras {
+            high_res_frame: Some(high_res),
+            privacy_filter: Some(filter),
+            capture_signals: Some(signals.clone()),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server_signals = signals.clone();
+    let server = tokio::spawn(async move {
+        match recv_command(&mut cmd_rx).await {
+            RealtimeCommand::SendText { text, .. } => {
+                assert_eq!(text, "点击保存");
+            }
+            RealtimeCommand::SendImageJpeg(_) => {
+                panic!("privacy window initial frame must not be pushed");
+            }
+            other => panic!("unexpected command before SendText: {other:?}"),
+        }
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_privacy_settle",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let action_seq = wait_for_action_seq(&server_signals).await;
+        let now = now_epoch_ms();
+        server_signals.first_effect_ms.store(now, Ordering::Release);
+        server_signals.last_effect_ms.store(now, Ordering::Release);
+        server_signals
+            .last_effect_action_seq
+            .store(action_seq, Ordering::Release);
+        match recv_command(&mut cmd_rx).await {
+            RealtimeCommand::SendImageJpeg(_) => {
+                panic!("privacy window settled frame must never be sent");
+            }
+            RealtimeCommand::SendFunctionCallOutput { output, .. } => {
+                assert_eq!(output.call_id, "call_privacy_settle");
+            }
+            other => panic!("unexpected command during privacy verify: {other:?}"),
+        }
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("点击保存"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(high_res_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn max_tool_rounds_stops_runaway_loop_cleanly_and_allows_next_turn() {
+    let dir = std::env::temp_dir().join(format!(
+        "clawerdive-max-rounds-test-{}-{}",
+        std::process::id(),
+        now_epoch_ms()
+    ));
+    let logging_config = LoggingConfig {
+        dir: dir.to_string_lossy().into_owned(),
+        enable_metrics_jsonl: true,
+        trace_wire: false,
+        ..LoggingConfig::default()
+    };
+    let metrics = Arc::new(MetricsRegistry::new());
+    let telemetry = Arc::new(
+        TelemetryWriter::open(
+            &logging_config,
+            &["sk-max-rounds-secret".to_owned()],
+            Arc::clone(&metrics),
+        )
+        .expect("open telemetry"),
+    );
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        Some(Arc::clone(&telemetry)),
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            max_tool_rounds: Some(2),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let mut events_rx = engine.subscribe_events();
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "第一轮").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_1",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, _) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_1");
+        assert_eq!(output["ok"], true);
+
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_2",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_2"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_2")).await;
+        let (call_id, output, _) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_2");
+        assert_eq!(output["ok"], true);
+
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_3",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_3"),
+            ),
+        )
+        .await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_3");
+        assert!(!trigger);
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["code"], "max_tool_rounds_reached");
+
+        expect_send_text(&mut cmd_rx, "第二轮").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_4",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_4"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_4")).await;
+        let (call_id, output, _) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_4");
+        assert_eq!(output["ok"], true);
+        send_event(&event_tx, response_done("resp_5")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("第一轮"))
+        .await
+        .expect("first turn timed out")
+        .expect("first turn succeeded");
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    let events = drain_events(&mut events_rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RuntimeEvent::AssistantTextDone { text }
+            if text.contains("最大操作步数上限（2 步）")
+    )));
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("第二轮"))
+        .await
+        .expect("second turn timed out")
+        .expect("second turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+    telemetry.flush();
+    let metrics_path = telemetry
+        .metrics_path()
+        .expect("metrics path")
+        .to_path_buf();
+    let contents = std::fs::read_to_string(&metrics_path).expect("read jsonl");
+    assert!(!contents.contains("sk-max-rounds-secret"));
+    let summaries: Vec<Value> = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["event"] == "turn_summary")
+        .collect();
+    assert!(summaries.len() >= 2);
+    assert_eq!(summaries[0]["tool_rounds"], 2);
+    assert_eq!(summaries[0]["error"], "max_tool_rounds_reached");
+    assert_eq!(summaries[1]["tool_rounds"], 1);
+    assert!(summaries[1]["error"].is_null());
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.tool.tools["desktop_inspect_ui"].calls, 3);
+    telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn repeated_identical_clicks_attach_stagnation_hint() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, tools) = make_executor(saved_controls(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "连续点击保存").await;
+        for index in 1..=3 {
+            send_event(
+                &event_tx,
+                function_call_done(
+                    &format!("call_click_{index}"),
+                    "desktop_click",
+                    r#"{"target":"保存"}"#,
+                    Some(&format!("resp_{index}")),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done(&format!("resp_{index}"))).await;
+            let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+            assert_eq!(call_id, format!("call_click_{index}"));
+            assert!(trigger);
+            assert_eq!(output["ok"], true);
+            assert_eq!(output["x"], 140);
+            assert_eq!(output["y"], 215);
+            if index < 3 {
+                assert!(output.get("hint").is_none());
+            } else {
+                let hint = output["hint"].as_str().expect("third click hint");
+                assert!(hint.contains("连续 3 次"));
+                assert!(hint.contains("target"));
+            }
+        }
+
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_other",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_4"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_4")).await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_other");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_click_after_reset",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("resp_5"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_5")).await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_click_after_reset");
+        assert!(trigger);
+        assert!(output.get("hint").is_none());
+        send_event(&event_tx, response_done("resp_6")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("连续点击保存"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(
+        tools.input_calls.lock().expect("input calls").as_slice(),
+        &[
+            "click:140,215,Left".to_owned(),
+            "click:140,215,Left".to_owned(),
+            "click:140,215,Left".to_owned(),
+            "click:140,215,Left".to_owned()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn max_tool_rounds_drops_remaining_parallel_function_calls_from_same_response() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let metrics = Arc::new(MetricsRegistry::new());
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            max_tool_rounds: Some(1),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "第一轮").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_1",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, _) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_1");
+        assert_eq!(output["ok"], true);
+
+        // Two parallel calls share the same response id; the first one hits the
+        // per-turn round cap and the second one must be dropped as a late call
+        // from that ignored response instead of running on the next turn.
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_2a",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_2"),
+            ),
+        )
+        .await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_2b",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_2"),
+            ),
+        )
+        .await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_2a");
+        assert!(!trigger);
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["code"], "max_tool_rounds_reached");
+
+        expect_send_text(&mut cmd_rx, "第二轮").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_3",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_3"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_3")).await;
+        let (call_id, output, _) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_3");
+        assert_eq!(output["ok"], true);
+        send_event(&event_tx, response_done("resp_4")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("第一轮"))
+        .await
+        .expect("first turn timed out")
+        .expect("first turn succeeded");
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("第二轮"))
+        .await
+        .expect("second turn timed out")
+        .expect("second turn succeeded");
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(metrics.snapshot().tool.tools["desktop_inspect_ui"].calls, 2);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn verifying_returns_immediately_when_background_task_already_delivered_post_action_frame() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground(
+        "无标题 - 记事本",
+        "Notepad.exe",
+    ));
+    manager.set_foreground_delay_ms(60);
+    let (executor, _tools) = make_executor_custom_with_click_delay(
+        saved_controls(),
+        false,
+        Duration::ZERO,
+        Some(manager),
+        monitor(),
+        Duration::from_millis(30),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let signals = CaptureSignals::default();
+    let filter =
+        Arc::new(PrivacyFilter::from_patterns(&["(?i)1password"]).expect("privacy filter"));
+    let (frame_tx, frame_rx) = LatestFrameChannel::new();
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let watcher_force = Arc::clone(&force_encode);
+    let watcher_tx = frame_tx.clone();
+    let turn_start_publisher = tokio::spawn(async move {
+        loop {
+            if watcher_force.swap(false, Ordering::AcqRel) {
+                watcher_tx.publish_with_tag(test_jpeg_frame(b"INITIAL_FRAME"), 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        Some(frame_rx),
+        Some(Arc::clone(&force_encode)),
+        500,
+        EngineTestExtras {
+            privacy_filter: Some(filter),
+            capture_signals: Some(signals.clone()),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server_signals = signals.clone();
+    let server_frame_tx = frame_tx.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) => {}
+                RealtimeCommand::SendText { text, .. } => {
+                    assert_eq!(text, "点击保存");
+                    break;
+                }
+                other => panic!("unexpected command before SendText: {other:?}"),
+            }
+        }
+        let started = Instant::now();
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_post_action_delivered",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let action_seq = wait_for_action_seq(&server_signals).await;
+        server_frame_tx.publish_with_tag(test_jpeg_frame(b"POST_ACTION_DELIVERED"), action_seq);
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) => {}
+                RealtimeCommand::SendFunctionCallOutput { output, .. } => {
+                    let elapsed = started.elapsed();
+                    assert_eq!(output.call_id, "call_post_action_delivered");
+                    assert!(
+                        elapsed < Duration::from_millis(150),
+                        "background post-action frame should short-circuit verification, elapsed={elapsed:?}"
+                    );
+                    break;
+                }
+                other => panic!("unexpected command during post-action verify: {other:?}"),
+            }
+        }
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("点击保存"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    tokio::time::timeout(Duration::from_secs(2), turn_start_publisher)
+        .await
+        .expect("publisher timed out")
+        .expect("publisher panicked");
+    assert!(!force_encode.load(Ordering::Acquire));
+    engine.shutdown().await.expect("shutdown");
 }
