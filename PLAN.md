@@ -333,13 +333,16 @@ privacy_window_patterns = ["(?i)1password", "(?i)bitwarden", "(?i)keepass"]
 - **Phase 2C 验收说明**：已完成全部离线单元测试与 Mock 集成测试（原生窗口管理、L1→L2 混合定位、Grounding Token 计量、上下文确认、隐私窗口暂停推帧/L2 跳过、帧差提前完成验证、Smart FPS 调度与 `invalid_arguments` 连续 action_id 观测）及 Release 构建验证，待主人实机复测验收。
 
 ### Phase 3：高自由度形态 —— MCP 扩展 + 多模型 + 纯 Rust 桌面 UI（5~7 天）
-- [ ] `dive-mcp`：集成 `rmcp` 加载 `mcp_servers.json`（Stdio + Streamable HTTP），实现 Tool Router（置顶工具常驻 + `discover_mcp_tools` 按需激活）
-- [ ] `dive-providers`：新增第二个国内 Realtime Provider（如智谱 `GLM-Realtime`）与通用 HTTP VLM 降级通道，验证配置热切换
-- [ ] `apps/clawerdive`：
-  - 系统托盘（`tray-icon` + `muda`）+ 全局热键（`global-hotkey`）
-  - `egui` 极简悬浮状态胶囊（实时状态、模式切换、一键急停、快捷文字输入框）与设置面板（多模型 Key 管理 + MCP Server 配置）
-  - Win32 + Direct2D 全屏透明穿透 Overlay（虚拟光标轨迹、点击涟漪、高危目标红框确认），强制启用 `WDA_EXCLUDEFROMCAPTURE`
-- [ ] 接入 Windows DPAPI 加密持久化 API Key
+- [x] `dive-mcp`：纯 Rust 实现 MCP 2025-03-26 客户端（Stdio + Streamable HTTP/SSE 兼容，不依赖外部 Node/rmcp 运行时）与 Tool Router（置顶工具常驻 + `discover_mcp_tools` 按需激活，已接入实时运行时）
+- [x] 多模型与通用 HTTP VLM 通道：已落地 `qwen_omni_realtime` + `openai_compat_vlm` + `openai_compat_grounding`，OpenCode Go `session_header` 会话亲和头，以及桌面 UI 运行时 Provider 热切换（重载 DPAPI 密钥后重连并保留 mode/共享 metrics/telemetry）
+- [ ] 第二个 WebSocket Realtime Provider（如智谱 `GLM-Realtime`，按需后续按同一 `RealtimeProvider` Trait 接入）
+- [x] `apps/clawerdive`：
+  - [x] 系统托盘（`tray-icon` + `muda`，程序化图标 + 中文右键菜单）+ 全局热键（`global-hotkey`，解析/注册失败优雅降级）
+  - [x] 纯 Rust `egui`（`eframe` glow）极简悬浮状态胶囊（实时状态、模式切换、一键急停、快捷文字输入框、隐私/高风险确认/回复折叠区，Best-Effort `WDA_EXCLUDEFROMCAPTURE`）与设置面板（三 Tab：Provider/DPAPI Key 管理、MCP Server 状态、运行监控，支持「应用 / 重新连接」热切换）
+  - [x] Win32 + Direct2D 96 DPI 全屏透明穿透 Overlay（点击双环涟漪、目标蓝/高危红圆角高亮框，强制 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 失败即销毁窗口；空闲 KillTimer 零刷新）
+  - [x] 桌面 UI 与实时引擎全链路总装：专用 runtime 线程 + Tokio，有界通道命令桥接，单一确认源（confirm_id 防陈旧/竞态），EventBus 事件映射，Provider 热切换重载 DPAPI 配置，干净 Shutdown/资源回收
+- [x] 接入 Windows DPAPI（`CryptProtectData`/`CryptUnprotectData`）加密持久化 API Key 与 JSON vault 原子替换
+- [ ] 主人实机验收：脱离终端默认 `--run-ui` / 独立 `.exe` 常驻空闲内存 < 40MB、真实多 Provider 切换与 MCP 挂载、Overlay/DPI/托盘/热键交互体验实测（离线单测与 Release 构建已覆盖）
 - **验收标准**：脱离终端独立运行 `.exe`，常驻空闲内存 < 40MB；支持 UI 内切换模型与挂载外部 MCP Server。
 
 ### Phase 4：全双工语音打磨与 Guide 模式（后续演进）

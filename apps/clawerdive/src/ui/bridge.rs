@@ -113,20 +113,20 @@ pub fn demo_metrics_snapshot() -> MetricsSnapshot {
     snapshot.capture.pushed_frames = 50;
     snapshot.capture.dropped_frames = 6;
     snapshot.capture.resize_us.count = 56;
-    snapshot.capture.resize_us.avg = 2.1;
-    snapshot.capture.resize_us.p50 = 1.9;
-    snapshot.capture.resize_us.p95 = 3.4;
-    snapshot.capture.resize_us.max = 4.8;
+    snapshot.capture.resize_us.avg = 2100.0;
+    snapshot.capture.resize_us.p50 = 1900.0;
+    snapshot.capture.resize_us.p95 = 3400.0;
+    snapshot.capture.resize_us.max = 4800.0;
     snapshot.capture.encode_us.count = 56;
-    snapshot.capture.encode_us.avg = 6.8;
-    snapshot.capture.encode_us.p50 = 6.1;
-    snapshot.capture.encode_us.p95 = 9.2;
-    snapshot.capture.encode_us.max = 11.5;
+    snapshot.capture.encode_us.avg = 6800.0;
+    snapshot.capture.encode_us.p50 = 6100.0;
+    snapshot.capture.encode_us.p95 = 9200.0;
+    snapshot.capture.encode_us.max = 11500.0;
     snapshot.capture.total_capture_us.count = 56;
-    snapshot.capture.total_capture_us.avg = 9.1;
-    snapshot.capture.total_capture_us.p50 = 8.4;
-    snapshot.capture.total_capture_us.p95 = 12.6;
-    snapshot.capture.total_capture_us.max = 15.0;
+    snapshot.capture.total_capture_us.avg = 9100.0;
+    snapshot.capture.total_capture_us.p50 = 8400.0;
+    snapshot.capture.total_capture_us.p95 = 12600.0;
+    snapshot.capture.total_capture_us.max = 15000.0;
 
     snapshot.provider.requests_total = 12;
     snapshot.provider.ttft_ms.count = 12;
@@ -493,6 +493,10 @@ mod tests {
         assert!(!config.mcp_statuses.is_empty());
         assert!(config.hotkey_toggle.contains("Space"));
         assert!(config.secret_vault_path.is_some());
+        let stats = demo_metrics_snapshot();
+        assert_eq!(stats.capture.resize_us.avg, 2100.0);
+        assert_eq!(stats.capture.encode_us.avg, 6800.0);
+        assert_eq!(stats.capture.total_capture_us.avg, 9100.0);
     }
 
     #[test]

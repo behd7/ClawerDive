@@ -6,6 +6,7 @@ pub mod bridge;
 pub mod capsule;
 pub mod fonts;
 pub mod hotkey;
+pub mod runtime_host;
 pub mod settings;
 pub mod tray;
 
@@ -21,6 +22,7 @@ use crate::ui::bridge::{
 use crate::ui::capsule::{desired_height, show_capsule, UiAppState};
 use crate::ui::fonts::configure_cjk_fonts;
 use crate::ui::hotkey::GlobalHotkeyHandle;
+use crate::ui::runtime_host::{RunUiOptions, RuntimeHost};
 use crate::ui::settings::clear_secret_input_buffer;
 use crate::ui::tray::{TrayAction, TrayHandle};
 
@@ -39,6 +41,8 @@ pub struct DesktopUiApp {
     ctx: egui::Context,
     animated_height: f32,
     shutdown_sent: bool,
+    window_affinity_applied: bool,
+    window_affinity_attempts: u8,
 }
 
 impl DesktopUiApp {
@@ -94,6 +98,8 @@ impl DesktopUiApp {
             ctx,
             animated_height: BASE_HEIGHT,
             shutdown_sent: false,
+            window_affinity_applied: false,
+            window_affinity_attempts: 0,
         }
     }
 
@@ -203,6 +209,20 @@ impl DesktopUiApp {
 
 impl eframe::App for DesktopUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "windows")]
+        if !self.window_affinity_applied
+            && self.window_affinity_attempts < 10
+            && self.state.capsule_visible
+        {
+            self.window_affinity_attempts = self.window_affinity_attempts.saturating_add(1);
+            if try_exclude_capsule_from_capture() {
+                self.window_affinity_applied = true;
+            } else if self.window_affinity_attempts >= 10 {
+                tracing::warn!(
+                    "failed to apply WDA_EXCLUDEFROMCAPTURE to desktop UI capsule after 10 attempts; giving up"
+                );
+            }
+        }
         self.poll_external_events(ctx);
         if !self.state.capsule_visible {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -251,6 +271,107 @@ impl Drop for DesktopUiApp {
         }
         clear_secret_input_buffer(&self.ctx);
     }
+}
+
+/// Launch the desktop UI connected to the real live runtime host and cleanly
+/// join the background runtime thread on exit.
+pub fn run_live_ui(options: RunUiOptions) -> Result<()> {
+    let host = RuntimeHost::spawn(options).map_err(|error| anyhow!(error))?;
+    let RuntimeHost {
+        launch_config,
+        command_tx,
+        update_rx,
+        worker,
+    } = host;
+    let result = run_desktop_ui(launch_config, command_tx, update_rx);
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
+    result
+}
+
+#[cfg(target_os = "windows")]
+fn try_exclude_capsule_from_capture() -> bool {
+    use std::ffi::c_void;
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    };
+
+    struct SearchContext {
+        pid: u32,
+        titled: isize,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if hwnd.0.is_null() || lparam.0 == 0 {
+            return BOOL(1);
+        }
+        let context = unsafe { &mut *(lparam.0 as *mut SearchContext) };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != context.pid {
+            return BOOL(1);
+        }
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let length = unsafe { GetWindowTextLengthW(hwnd) };
+        if length <= 0 {
+            return BOOL(1);
+        }
+        let capped = usize::try_from(length).unwrap_or(0).min(256);
+        let mut buffer = vec![0u16; capped + 1];
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+        let count = usize::try_from(copied.max(0)).unwrap_or(0).min(capped);
+        let title = String::from_utf16_lossy(&buffer[..count]);
+        if title.contains("ClawerDive") {
+            context.titled = hwnd.0 as isize;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut context = SearchContext {
+        pid: std::process::id(),
+        titled: 0,
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut context as *mut SearchContext as isize),
+        )
+    };
+    if context.titled == 0 {
+        return false;
+    }
+    match unsafe {
+        SetWindowDisplayAffinity(HWND(context.titled as *mut c_void), WDA_EXCLUDEFROMCAPTURE)
+    } {
+        Ok(()) => {
+            tracing::info!(
+                hwnd = context.titled,
+                "desktop UI capsule excluded from screen capture (WDA_EXCLUDEFROMCAPTURE)"
+            );
+            true
+        }
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) attempt failed for desktop UI capsule"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn try_exclude_capsule_from_capture() -> bool {
+    false
 }
 
 /// Launch the desktop UI against bounded runtime channels. This entry point

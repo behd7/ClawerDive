@@ -19,6 +19,19 @@ pub struct AppConfig {
     pub logging: LoggingConfig,
 }
 
+/// Tolerant, non-secret configuration metadata used to open the desktop UI
+/// even when strict `${ENV}` / DPAPI resolution is not yet possible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiConfigMetadata {
+    pub mode: ExecutionMode,
+    pub hotkey_toggle: String,
+    pub active_realtime: String,
+    pub available_realtime: Vec<String>,
+    pub active_grounding: String,
+    pub available_grounding: Vec<String>,
+    pub confirm_high_risk: bool,
+}
+
 /// Default per-turn tool-call round limit (see `GeneralConfig::max_tool_rounds`).
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 15;
 
@@ -218,6 +231,26 @@ impl AppConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::load_from_file_with_providers_and_secret_lookup(
+            path,
+            realtime_provider_override,
+            None,
+            fallback_lookup,
+        )
+    }
+
+    /// Same as [`Self::load_from_file_with_secret_lookup`], optionally
+    /// overriding `grounding.active_provider` before strict placeholder
+    /// resolution and validation.
+    pub fn load_from_file_with_providers_and_secret_lookup<F>(
+        path: impl AsRef<Path>,
+        realtime_provider_override: Option<&str>,
+        grounding_provider_override: Option<&str>,
+        fallback_lookup: F,
+    ) -> Result<(Self, Option<PathBuf>), CoreError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let path = path.as_ref();
         let contents = std::fs::read_to_string(path).map_err(|source| CoreError::ConfigRead {
             path: path.to_path_buf(),
@@ -243,9 +276,10 @@ impl AppConfig {
             }
         }
 
-        let config = Self::from_toml_str_with_env_and_provider(
+        let config = Self::from_toml_str_with_env_and_providers(
             &contents,
             realtime_provider_override,
+            grounding_provider_override,
             |name| {
                 std::env::var(name)
                     .ok()
@@ -254,6 +288,20 @@ impl AppConfig {
             },
         )?;
         Ok((config, dotenv_path))
+    }
+
+    /// Read tolerant UI metadata from a TOML file without resolving
+    /// `${ENV}` placeholders, so the desktop UI can still launch and let the
+    /// user store missing secrets in DPAPI.
+    pub fn inspect_ui_metadata_from_file(
+        path: impl AsRef<Path>,
+    ) -> Result<UiConfigMetadata, CoreError> {
+        let path = path.as_ref();
+        let contents = std::fs::read_to_string(path).map_err(|source| CoreError::ConfigRead {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        inspect_ui_metadata_from_toml_str(&contents)
     }
 
     /// Discover the default local configuration path in priority order:
@@ -306,6 +354,21 @@ impl AppConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::from_toml_str_with_env_and_providers(input, realtime_provider_override, None, lookup)
+    }
+
+    /// Parse a TOML string with optional realtime and grounding provider
+    /// overrides applied before strict active-provider placeholder resolution
+    /// and validation.
+    pub fn from_toml_str_with_env_and_providers<F>(
+        input: &str,
+        realtime_provider_override: Option<&str>,
+        grounding_provider_override: Option<&str>,
+        lookup: F,
+    ) -> Result<Self, CoreError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let raw: toml::Value =
             toml::from_str(input).map_err(|error| CoreError::ConfigParse(error.to_string()))?;
         let realtime_active = realtime_provider_override.map(str::to_owned).or_else(|| {
@@ -314,11 +377,12 @@ impl AppConfig {
                 .and_then(toml::Value::as_str)
                 .map(str::to_owned)
         });
-        let grounding_active = raw
-            .get("grounding")
-            .and_then(|value| value.get("active_provider"))
-            .and_then(toml::Value::as_str)
-            .map(str::to_owned);
+        let grounding_active = grounding_provider_override.map(str::to_owned).or_else(|| {
+            raw.get("grounding")
+                .and_then(|value| value.get("active_provider"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        });
         let mut resolved = resolve_root(
             raw,
             &lookup,
@@ -331,6 +395,17 @@ impl AppConfig {
                 .and_then(toml::Value::as_table_mut)
             {
                 realtime.insert(
+                    "active_provider".to_owned(),
+                    toml::Value::String(override_name.to_owned()),
+                );
+            }
+        }
+        if let Some(override_name) = grounding_provider_override {
+            if let Some(grounding) = resolved
+                .get_mut("grounding")
+                .and_then(toml::Value::as_table_mut)
+            {
+                grounding.insert(
                     "active_provider".to_owned(),
                     toml::Value::String(override_name.to_owned()),
                 );
@@ -484,6 +559,74 @@ impl AppConfig {
         }
 
         Ok(())
+    }
+}
+
+fn inspect_ui_metadata_from_toml_str(input: &str) -> Result<UiConfigMetadata, CoreError> {
+    let raw: toml::Value =
+        toml::from_str(input).map_err(|error| CoreError::ConfigParse(error.to_string()))?;
+    let general = raw.get("general").and_then(toml::Value::as_table);
+    let mode = general
+        .and_then(|table| table.get("mode"))
+        .and_then(toml::Value::as_str)
+        .and_then(parse_execution_mode)
+        .unwrap_or(ExecutionMode::Drive);
+    let hotkey_toggle = general
+        .and_then(|table| table.get("hotkey_toggle"))
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Ctrl+Shift+Space")
+        .to_owned();
+    let confirm_high_risk = raw
+        .get("safety")
+        .and_then(toml::Value::as_table)
+        .and_then(|table| table.get("confirm_high_risk"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+
+    let (active_realtime, mut available_realtime) = inspect_provider_section(&raw, "realtime");
+    available_realtime.sort();
+    let (active_grounding, mut available_grounding) = inspect_provider_section(&raw, "grounding");
+    available_grounding.sort();
+
+    Ok(UiConfigMetadata {
+        mode,
+        hotkey_toggle,
+        active_realtime,
+        available_realtime,
+        active_grounding,
+        available_grounding,
+        confirm_high_risk,
+    })
+}
+
+fn inspect_provider_section(raw: &toml::Value, section: &str) -> (String, Vec<String>) {
+    let Some(table) = raw.get(section).and_then(toml::Value::as_table) else {
+        return (String::new(), Vec::new());
+    };
+    let available = table
+        .get("providers")
+        .and_then(toml::Value::as_table)
+        .map(|providers| providers.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let active = table
+        .get("active_provider")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| available.first().cloned())
+        .unwrap_or_default();
+    (active, available)
+}
+
+fn parse_execution_mode(raw: &str) -> Option<ExecutionMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "drive" => Some(ExecutionMode::Drive),
+        "ask" => Some(ExecutionMode::Ask),
+        "guide" => Some(ExecutionMode::Guide),
+        _ => None,
     }
 }
 
@@ -1259,5 +1402,196 @@ privacy_window_patterns = []
         let error = AppConfig::from_toml_str_with_env(&invalid, |_| None)
             .expect_err("invalid thinking must be rejected");
         assert!(matches!(error, CoreError::ConfigValidation(_)));
+    }
+    #[test]
+    fn grounding_override_applies_before_strict_env_resolution() {
+        let input = r#"
+[general]
+mode = "drive"
+hotkey_toggle = "Ctrl+Shift+Space"
+language = "zh-CN"
+
+[realtime]
+active_provider = "p"
+[realtime.providers.p]
+kind = "k"
+api_key = "literal"
+endpoint = "wss://example.invalid"
+model = "m"
+
+[grounding]
+active_provider = "g1"
+[grounding.providers.g1]
+kind = "openai_compat_grounding"
+base_url = "https://example.invalid/v1"
+api_key = "${G1_KEY}"
+model = "m"
+coord_scale = 1000
+[grounding.providers.g2]
+kind = "openai_compat_grounding"
+base_url = "https://example.invalid/v1"
+api_key = "${G2_KEY}"
+model = "m"
+coord_scale = 1000
+
+[capture]
+idle_fps = 0.5
+active_fps = 1.5
+verify_delays_ms = []
+stream_max_width = 1280
+grounding_max_width = 1920
+jpeg_quality = 70
+
+[safety]
+double_esc_abort = true
+mouse_override_px = 15
+confirm_high_risk = true
+privacy_window_patterns = []
+"#;
+        // Without override g1 is strict and fails on missing G1_KEY.
+        let error = AppConfig::from_toml_str_with_env_and_provider(input, None, |name| {
+            (name == "G2_KEY").then(|| "secret-g2".to_owned())
+        })
+        .expect_err("missing active grounding key must fail");
+        assert!(matches!(error, CoreError::MissingEnvVar(ref name) if name == "G1_KEY"));
+
+        // Overriding grounding to g2 makes G2 strict and leaves g1 non-strict.
+        let config =
+            AppConfig::from_toml_str_with_env_and_providers(input, None, Some("g2"), |name| {
+                (name == "G2_KEY").then(|| "secret-g2".to_owned())
+            })
+            .expect("g2 override should resolve strict key");
+        assert_eq!(config.grounding.active_provider, "g2");
+        assert_eq!(
+            config.grounding.providers["g2"].api_key.expose(),
+            "secret-g2"
+        );
+        assert_eq!(
+            config.grounding.providers["g1"].api_key.expose(),
+            "${G1_KEY}"
+        );
+
+        // Overriding to g1 requires G1_KEY even if G2_KEY exists.
+        let error =
+            AppConfig::from_toml_str_with_env_and_providers(input, None, Some("g1"), |name| {
+                (name == "G2_KEY").then(|| "secret-g2".to_owned())
+            })
+            .expect_err("g1 override must require G1_KEY");
+        assert!(matches!(error, CoreError::MissingEnvVar(ref name) if name == "G1_KEY"));
+    }
+
+    #[test]
+    fn load_from_file_with_providers_applies_both_overrides_before_strict_env() {
+        let path = std::env::temp_dir().join(format!(
+            "clawerdive-config-override-test-{}.toml",
+            std::process::id()
+        ));
+        let input = sample_config()
+            .replace(
+                "[realtime]
+active_provider = \"dashscope\"",
+                "[realtime]
+active_provider = \"dashscope\"\n[realtime.providers.alt]\nkind = \"openai_compat_vlm\"\napi_key = \"${ALT_KEY}\"\nendpoint = \"https://example.invalid\"\nmodel = \"alt-model\"",
+            )
+            .replace(
+                "[grounding]\nactive_provider = \"dashscope_gui\"",
+                "[grounding]\nactive_provider = \"dashscope_gui\"\n[grounding.providers.alt_gui]\nkind = \"openai_compat_grounding\"\nbase_url = \"https://example.invalid/v1\"\napi_key = \"${ALT_GUI_KEY}\"\nmodel = \"alt-gui\"\ncoord_scale = 1000",
+            );
+        std::fs::write(&path, input).expect("write temp config");
+        let (config, _dotenv) = AppConfig::load_from_file_with_providers_and_secret_lookup(
+            &path,
+            Some("alt"),
+            Some("alt_gui"),
+            |name| match name {
+                "ALT_KEY" => Some("alt-secret".to_owned()),
+                "ALT_GUI_KEY" => Some("alt-gui-secret".to_owned()),
+                _ => None,
+            },
+        )
+        .expect("override config parses");
+        assert_eq!(config.realtime.active_provider, "alt");
+        assert_eq!(config.grounding.active_provider, "alt_gui");
+        assert_eq!(
+            config.realtime.providers["alt"].api_key.expose(),
+            "alt-secret"
+        );
+        assert_eq!(
+            config.grounding.providers["alt_gui"].api_key.expose(),
+            "alt-gui-secret"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn inspect_ui_metadata_tolerates_missing_env_placeholders() {
+        let input = r#"
+[general]
+mode = "ask"
+hotkey_toggle = "Ctrl+Alt+K"
+language = "zh-CN"
+
+[realtime]
+active_provider = "zeta"
+[realtime.providers.zeta]
+kind = "openai_compat_vlm"
+api_key = "${MISSING_KEY}"
+endpoint = "https://example.invalid"
+model = "z-model"
+[realtime.providers.alpha]
+kind = "qwen_omni_realtime"
+api_key = "${MISSING_KEY_2}"
+endpoint = "wss://example.invalid"
+model = "a-model"
+
+[grounding]
+active_provider = "gui_b"
+[grounding.providers.gui_b]
+kind = "openai_compat_grounding"
+base_url = "https://example.invalid"
+api_key = "${MISSING_GUI_KEY}"
+model = "g-model"
+coord_scale = 1000
+[grounding.providers.gui_a]
+kind = "openai_compat_grounding"
+base_url = "https://example.invalid"
+api_key = "${MISSING_GUI_KEY_2}"
+model = "g-model"
+coord_scale = 1000
+
+[capture]
+idle_fps = 0.5
+active_fps = 1.5
+verify_delays_ms = []
+stream_max_width = 1280
+grounding_max_width = 1920
+jpeg_quality = 70
+
+[safety]
+double_esc_abort = true
+mouse_override_px = 15
+confirm_high_risk = false
+privacy_window_patterns = []
+"#;
+        let path = std::env::temp_dir().join(format!(
+            "clawerdive-ui-metadata-test-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, input).expect("write temp metadata config");
+        let metadata =
+            AppConfig::inspect_ui_metadata_from_file(&path).expect("metadata inspection succeeds");
+        assert_eq!(metadata.mode, ExecutionMode::Ask);
+        assert_eq!(metadata.hotkey_toggle, "Ctrl+Alt+K");
+        assert_eq!(metadata.active_realtime, "zeta");
+        assert_eq!(
+            metadata.available_realtime,
+            vec!["alpha".to_owned(), "zeta".to_owned()]
+        );
+        assert_eq!(metadata.active_grounding, "gui_b");
+        assert_eq!(
+            metadata.available_grounding,
+            vec!["gui_a".to_owned(), "gui_b".to_owned()]
+        );
+        assert!(!metadata.confirm_high_risk);
+        let _ = std::fs::remove_file(&path);
     }
 }

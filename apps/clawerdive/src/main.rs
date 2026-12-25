@@ -4,6 +4,8 @@ mod cli;
 mod runtime;
 mod ui;
 
+use crate::ui::runtime_host::RunUiOptions;
+
 use anyhow::{anyhow, bail, Context, Result};
 
 use dive_core::config::AppConfig;
@@ -13,6 +15,7 @@ const HELP: &str = "\
 ClawerDive - realtime multimodal desktop assistant (Phase 1 MVP)
 
 USAGE:
+    clawerdive [--run-ui] [--config <path>] [--provider <name>] [--dry-run] [--no-capture] [--trace-wire]
     clawerdive --check-config [path]
     clawerdive --check-windows
     clawerdive --run-cli [--config <path>] [--provider <name>] [--text-only] [--dry-run] [--no-capture] [--trace-wire]
@@ -21,26 +24,28 @@ USAGE:
     clawerdive --help
 
 OPTIONS:
+    --run-ui                 Launch the desktop UI with the live runtime (also the default when no arguments are given)
+    --config <path>          Configuration file for --run-cli / --run-ui (optional; auto-discovered if omitted)
+    --provider <name>        Override realtime.active_provider for --run-cli / --run-ui
+    --dry-run                Do not execute write tools in --run-cli / --run-ui
+    --no-capture             Disable screen capture streaming in --run-cli / --run-ui
+    --trace-wire             Enable sanitized wire JSONL capture for --run-cli / --run-ui
     --check-config [path]    Load, validate and summarize a configuration file
                              (auto-discovers config.local.toml, %APPDATA%\\ClawerDive\\config.toml, config.example.toml)
     --check-windows          Read-only Windows diagnostics (DPI, UIPI, UIA, kill switch)
     --run-cli                Interactive realtime CLI session (Windows; requires real API key)
-    --config <path>          Configuration file for --run-cli (optional; auto-discovered if omitted)
-    --provider <name>        Override realtime.active_provider for --run-cli
     --text-only              Request text-only realtime modalities for --run-cli
-    --dry-run                Do not execute write tools in --run-cli
-    --no-capture             Disable screen capture streaming in --run-cli
-    --trace-wire             Enable sanitized wire JSONL capture for --run-cli
     --bench-capture [frames] Windows capture + resize + JPEG benchmark (default frames: 30)
     --max-width <u32>        Maximum benchmark output width (default: 1280)
     --quality <u8>           Benchmark JPEG quality, 1..=100 (default: 70)
-    --ui-preview             Launch offline desktop UI preview (tray, global hotkey, capsule, settings)
+    --ui-preview             Launch offline desktop UI preview (tray, global hotkey, capsule, settings; zero API calls)
     --help                   Print this help message
 ";
 
 #[derive(Debug)]
 enum Command {
     Help,
+    RunUi(RunUiOptions),
     CheckConfig(Option<String>),
     CheckWindows,
     RunCli(cli::RunCliOptions),
@@ -54,10 +59,14 @@ enum Command {
 
 fn parse_command(args: &[String]) -> Result<Command> {
     let Some(command) = args.first().map(String::as_str) else {
-        return Ok(Command::Help);
+        return Ok(Command::RunUi(RunUiOptions::default()));
     };
     match command {
         "--help" | "-h" => Ok(Command::Help),
+        "--run-ui" => {
+            let options = parse_run_ui_args(&args[1..])?;
+            Ok(Command::RunUi(options))
+        }
         "--check-config" => {
             if args.len() > 2 {
                 bail!("--check-config accepts at most one configuration file path\n\n{HELP}");
@@ -98,6 +107,7 @@ fn run_command(command: Command) -> Result<()> {
             print!("{HELP}");
             Ok(())
         }
+        Command::RunUi(options) => ui::run_live_ui(options),
         Command::CheckConfig(path) => check_config(path.as_deref()),
         Command::CheckWindows => check_windows::run(),
         Command::RunCli(options) => cli::run(options),
@@ -169,6 +179,43 @@ fn parse_bench_args(args: &[String]) -> Result<(usize, u32, u8)> {
     }
 
     Ok((frames, max_width, quality))
+}
+
+fn parse_run_ui_args(args: &[String]) -> Result<RunUiOptions> {
+    let mut options = RunUiOptions::default();
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--config" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| anyhow!("--config requires a path"))?;
+                options.config_path = Some(value.clone());
+                index += 2;
+            }
+            "--provider" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| anyhow!("--provider requires a name"))?;
+                options.provider = Some(value.clone());
+                index += 2;
+            }
+            "--dry-run" => {
+                options.dry_run = true;
+                index += 1;
+            }
+            "--no-capture" => {
+                options.no_capture = true;
+                index += 1;
+            }
+            "--trace-wire" => {
+                options.trace_wire = true;
+                index += 1;
+            }
+            other => bail!("unknown --run-ui argument `{other}`\n\n{HELP}"),
+        }
+    }
+    Ok(options)
 }
 
 fn parse_run_cli_args(args: &[String]) -> Result<cli::RunCliOptions> {
@@ -294,7 +341,7 @@ mod tests {
         assert!(HELP.contains("--bench-capture"));
         assert!(matches!(
             parse_command(&args(&[])).expect("no args"),
-            Command::Help
+            Command::RunUi(_)
         ));
         assert!(matches!(
             parse_command(&args(&["--help"])).expect("help"),
@@ -377,5 +424,61 @@ mod tests {
             other => panic!("expected BenchCapture, got {other:?}"),
         }
         assert!(parse_command(&args(&["--unknown"])).is_err());
+    }
+    #[test]
+    fn default_no_args_launches_live_ui() {
+        match parse_command(&args(&[])).expect("no args") {
+            Command::RunUi(options) => {
+                assert!(options.config_path.is_none());
+                assert!(options.provider.is_none());
+                assert!(!options.dry_run);
+                assert!(!options.no_capture);
+                assert!(!options.trace_wire);
+            }
+            other => panic!("expected RunUi, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_ui_flags_parse_and_reject_invalid_arguments() {
+        let parsed = parse_command(&args(&[
+            "--run-ui",
+            "--config",
+            "custom.toml",
+            "--provider",
+            "deepseek",
+            "--dry-run",
+            "--no-capture",
+            "--trace-wire",
+        ]))
+        .expect("run-ui args");
+        match parsed {
+            Command::RunUi(options) => {
+                assert_eq!(options.config_path.as_deref(), Some("custom.toml"));
+                assert_eq!(options.provider.as_deref(), Some("deepseek"));
+                assert!(options.dry_run);
+                assert!(options.no_capture);
+                assert!(options.trace_wire);
+            }
+            other => panic!("expected RunUi, got {other:?}"),
+        }
+        assert!(parse_command(&args(&["--run-ui", "--bogus"])).is_err());
+        assert!(parse_command(&args(&["--run-ui", "--config"])).is_err());
+        assert!(parse_command(&args(&["--run-ui", "--provider"])).is_err());
+    }
+
+    #[test]
+    fn help_documents_default_ui_and_run_ui() {
+        assert!(HELP.contains("--run-ui"));
+        assert!(HELP.contains("default when no arguments"));
+        assert!(HELP.contains("--ui-preview"));
+        assert!(matches!(
+            parse_command(&args(&["--help"])).expect("help"),
+            Command::Help
+        ));
+        assert!(matches!(
+            parse_command(&args(&["-h"])).expect("-h"),
+            Command::Help
+        ));
     }
 }

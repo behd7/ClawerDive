@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 
+use dive_core::state::SessionState;
 use dive_windows::{EncryptedSecretVault, SecretProtector};
 use eframe::egui;
 
@@ -57,6 +58,25 @@ impl SettingsTab {
             Self::Stats => "运行监控",
         }
     }
+}
+
+/// Current effective provider status shown at the top of the models tab.
+pub fn current_provider_status_line(
+    active_realtime: &str,
+    active_grounding: &str,
+    state: SessionState,
+) -> String {
+    let suffix = if state == SessionState::Idle {
+        "（未连接）"
+    } else {
+        ""
+    };
+    format!("当前生效：Realtime={active_realtime} / Grounding={active_grounding}{suffix}")
+}
+
+/// Convert a microsecond metrics value to milliseconds for UI display.
+pub fn capture_us_to_ms(us: f64) -> f64 {
+    us / 1000.0
 }
 
 /// Non-sensitive settings UI state. Never stores API-key plaintext.
@@ -261,12 +281,19 @@ pub fn show_settings_panel(
 }
 
 fn show_models_and_keys(ui: &mut egui::Ui, app: &mut UiAppState, cmd_tx: &SyncSender<UiCommand>) {
+    let status_line =
+        current_provider_status_line(&app.active_realtime, &app.active_grounding, app.state);
+    ui.label(
+        egui::RichText::new(status_line)
+            .strong()
+            .size(12.0)
+            .color(egui::Color32::from_rgb(130, 220, 255)),
+    );
     let mut provider_switch: Option<UiCommand> = None;
     {
         let settings = &mut app.settings;
         ui.horizontal(|ui| {
             ui.label("Realtime Provider");
-            let previous = settings.realtime_provider.clone();
             egui::ComboBox::from_id_salt("realtime_provider_combo")
                 .selected_text(settings.realtime_provider.clone())
                 .width(210.0)
@@ -279,16 +306,9 @@ fn show_models_and_keys(ui: &mut egui::Ui, app: &mut UiAppState, cmd_tx: &SyncSe
                         );
                     }
                 });
-            if settings.realtime_provider != previous {
-                provider_switch = Some(UiCommand::SwitchProvider {
-                    realtime: Some(settings.realtime_provider.clone()),
-                    grounding: None,
-                });
-            }
         });
         ui.horizontal(|ui| {
             ui.label("Grounding Provider");
-            let previous = settings.grounding_provider.clone();
             egui::ComboBox::from_id_salt("grounding_provider_combo")
                 .selected_text(settings.grounding_provider.clone())
                 .width(210.0)
@@ -301,12 +321,19 @@ fn show_models_and_keys(ui: &mut egui::Ui, app: &mut UiAppState, cmd_tx: &SyncSe
                         );
                     }
                 });
-            if settings.grounding_provider != previous {
+        });
+        ui.horizontal(|ui| {
+            if ui.button("应用 / 重新连接").clicked() {
                 provider_switch = Some(UiCommand::SwitchProvider {
-                    realtime: None,
+                    realtime: Some(settings.realtime_provider.clone()),
                     grounding: Some(settings.grounding_provider.clone()),
                 });
             }
+            ui.label(
+                egui::RichText::new("切换 Provider 或保存新密钥后点击重连")
+                    .size(11.0)
+                    .color(egui::Color32::from_gray(150)),
+            );
         });
         ui.add_space(4.0);
         ui.label(
@@ -579,8 +606,8 @@ fn show_stats(ui: &mut egui::Ui, app: &mut UiAppState, cmd_tx: &SyncSender<UiCom
                     ui.label(format!(
                         "{} / resize avg {:.1} ms / encode avg {:.1} ms / 推帧 {} / 丢帧 {}",
                         capture_backend,
-                        stats.capture.resize_us.avg,
-                        stats.capture.encode_us.avg,
+                        capture_us_to_ms(stats.capture.resize_us.avg),
+                        capture_us_to_ms(stats.capture.encode_us.avg),
                         stats.capture.pushed_frames,
                         stats.capture.dropped_frames
                     ));
@@ -696,6 +723,17 @@ mod tests {
     }
 
     #[test]
+    fn capture_us_to_ms_converts_microseconds_to_milliseconds() {
+        assert!((capture_us_to_ms(2100.0) - 2.1).abs() < 1e-9);
+        assert!((capture_us_to_ms(6800.0) - 6.8).abs() < 1e-9);
+        assert!((capture_us_to_ms(9100.0) - 9.1).abs() < 1e-9);
+        assert_eq!(capture_us_to_ms(0.0), 0.0);
+        let stats = demo_metrics_snapshot();
+        assert!((capture_us_to_ms(stats.capture.resize_us.avg) - 2.1).abs() < 1e-9);
+        assert!((capture_us_to_ms(stats.capture.encode_us.avg) - 6.8).abs() < 1e-9);
+    }
+
+    #[test]
     fn settings_tabs_labels_and_provider_sync_are_complete() {
         let labels: Vec<&str> = SettingsTab::ALL.iter().map(|tab| tab.label()).collect();
         assert_eq!(labels, vec!["模型与密钥", "MCP 扩展", "运行监控"]);
@@ -707,6 +745,14 @@ mod tests {
         state.apply_provider_switched("opencode_go", "opencode_gui");
         assert_eq!(state.realtime_provider, "opencode_go");
         assert_eq!(state.grounding_provider, "opencode_gui");
+        assert_eq!(
+            current_provider_status_line("opencode_go", "opencode_gui", SessionState::Idle),
+            "当前生效：Realtime=opencode_go / Grounding=opencode_gui（未连接）"
+        );
+        assert_eq!(
+            current_provider_status_line("opencode_go", "opencode_gui", SessionState::Listening),
+            "当前生效：Realtime=opencode_go / Grounding=opencode_gui"
+        );
     }
 
     #[test]

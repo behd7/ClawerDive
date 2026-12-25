@@ -5,13 +5,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use dive_core::config::{AppConfig, ExecutionMode, VadMode};
+use dive_core::config::{
+    AppConfig, ExecutionMode, GroundingProviderConfig, RealtimeProviderConfig, VadMode,
+};
 use dive_core::events::RuntimeEvent;
 use dive_core::logging::init_logging_with_counter;
 use dive_core::metrics::MetricsRegistry;
 use dive_core::secret::LogRedactor;
 use dive_core::telemetry::TelemetryWriter;
-use dive_mcp::{McpServersFile, McpToolRouter, DEFAULT_MAX_PINNED_TOOLS};
+use dive_mcp::{McpServerStatus, McpServersFile, McpToolRouter, DEFAULT_MAX_PINNED_TOOLS};
 use dive_providers::grounding::GroundingProvider;
 use dive_providers::realtime::{
     RealtimeModality, RealtimeProvider, RealtimeSessionConfig, WireTraceSink,
@@ -56,6 +58,17 @@ pub fn load_app_config_with_dpapi(
     config_path: Option<&str>,
     provider_override: Option<&str>,
 ) -> Result<LoadedAppConfig> {
+    load_app_config_with_dpapi_overrides(config_path, provider_override, None)
+}
+
+/// Shared loader used by both `--run-cli` and the desktop UI runtime host.
+/// Supports optional realtime/grounding provider overrides applied before
+/// strict `${ENV}` resolution, with DPAPI vault as a quiet fallback.
+pub(crate) fn load_app_config_with_dpapi_overrides(
+    config_path: Option<&str>,
+    realtime_provider_override: Option<&str>,
+    grounding_provider_override: Option<&str>,
+) -> Result<LoadedAppConfig> {
     let path = match config_path {
         Some(path) => PathBuf::from(path),
         None => AppConfig::discover_config_path().ok_or_else(|| {
@@ -68,9 +81,13 @@ pub fn load_app_config_with_dpapi(
     let fallback = crate::runtime::win_adapter::dpapi_secret_lookup();
     #[cfg(not(target_os = "windows"))]
     let fallback = |_: &str| -> Option<String> { None };
-    let (config, dotenv_path) =
-        AppConfig::load_from_file_with_secret_lookup(&path, provider_override, fallback)
-            .with_context(|| format!("failed to load config `{}`", path.display()))?;
+    let (config, dotenv_path) = AppConfig::load_from_file_with_providers_and_secret_lookup(
+        &path,
+        realtime_provider_override,
+        grounding_provider_override,
+        fallback,
+    )
+    .with_context(|| format!("failed to load config `{}`", path.display()))?;
     Ok(LoadedAppConfig {
         path,
         dotenv_path,
@@ -78,7 +95,108 @@ pub fn load_app_config_with_dpapi(
     })
 }
 
-fn build_system_prompt(confirm_high_risk: bool) -> String {
+/// Shared realtime provider builder for CLI and desktop UI host.
+pub(crate) fn build_realtime_provider(
+    provider_name: &str,
+    provider_config: RealtimeProviderConfig,
+    wire_sink: Option<WireTraceSink>,
+) -> Result<Arc<dyn RealtimeProvider>> {
+    let kind = provider_config.kind.clone();
+    match kind.as_str() {
+        "qwen_omni_realtime" => {
+            let mut built =
+                DashScopeRealtimeProvider::new(provider_name.to_owned(), provider_config);
+            if let Some(sink) = wire_sink {
+                built = built.with_wire_sink(sink);
+            }
+            Ok(Arc::new(built))
+        }
+        "openai_compat_vlm" => {
+            let mut built = OpenAiCompatVlmProvider::new(provider_name.to_owned(), provider_config);
+            if let Some(sink) = wire_sink {
+                built = built.with_wire_sink(sink);
+            }
+            Ok(Arc::new(built))
+        }
+        other => bail!("unsupported realtime provider kind `{other}`"),
+    }
+}
+
+/// Shared grounding provider builder for CLI and desktop UI host.
+pub(crate) fn build_grounding_provider(
+    grounding_name: &str,
+    grounding_config: Option<GroundingProviderConfig>,
+    wire_sink: Option<WireTraceSink>,
+) -> Option<Arc<dyn GroundingProvider>> {
+    match grounding_config {
+        Some(grounding_config) if grounding_config.kind == "openai_compat_grounding" => {
+            let mut built =
+                OpenAiCompatGroundingProvider::new(grounding_name.to_owned(), grounding_config);
+            if let Some(sink) = wire_sink {
+                built = built.with_wire_sink(sink);
+            }
+            Some(Arc::new(built))
+        }
+        Some(grounding_config) => {
+            tracing::warn!(
+                kind = %grounding_config.kind,
+                provider = %grounding_name,
+                "unsupported grounding provider kind; L2 grounding disabled"
+            );
+            None
+        }
+        None => None,
+    }
+}
+
+/// Optional MCP router plus status snapshot and legacy CLI summary line.
+pub(crate) struct LoadedMcpRouter {
+    pub router: Option<Arc<tokio::sync::Mutex<McpToolRouter>>>,
+    pub summary: Option<String>,
+    pub statuses: Vec<McpServerStatus>,
+}
+
+/// Shared optional MCP router loader for CLI and desktop UI host.
+pub(crate) async fn load_optional_mcp_router() -> LoadedMcpRouter {
+    match McpServersFile::discover_config_path() {
+        Some(path) => match McpServersFile::load_from_file(&path) {
+            Ok(file) => {
+                let router = McpToolRouter::connect_all(&file, DEFAULT_MAX_PINNED_TOOLS).await;
+                let statuses = router.statuses().to_vec();
+                let connected = statuses.iter().filter(|status| status.connected).count();
+                let total = statuses.len();
+                let active = router.active_tools().len();
+                let summary = Some(format!(
+                    "  mcp_servers: {connected}/{total} (active_tools={active})"
+                ));
+                LoadedMcpRouter {
+                    router: Some(Arc::new(tokio::sync::Mutex::new(router))),
+                    summary,
+                    statuses,
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "failed to load MCP server config; MCP servers disabled"
+                );
+                LoadedMcpRouter {
+                    router: None,
+                    summary: None,
+                    statuses: Vec::new(),
+                }
+            }
+        },
+        None => LoadedMcpRouter {
+            router: None,
+            summary: None,
+            statuses: Vec::new(),
+        },
+    }
+}
+
+pub(crate) fn build_system_prompt(confirm_high_risk: bool) -> String {
     let mut prompt = String::from(
         "\
 你是 ClawerDive，一个运行在 Windows 桌面上的实时多模态助手。你可以看到当前屏幕画面，并可使用 10 个桌面工具：desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、desktop_focus_window、system_open_app、system_clipboard、system_shell、discover_mcp_tools。\
@@ -123,14 +241,20 @@ pub fn run(options: RunCliOptions) -> Result<()> {
     }
 }
 
-struct PendingConfirmation {
-    tool_name: String,
-    summary: String,
-    reply: tokio::sync::oneshot::Sender<bool>,
+pub(crate) struct PendingConfirmation {
+    pub tool_name: String,
+    pub summary: String,
+    pub reply: tokio::sync::oneshot::Sender<bool>,
 }
 
-struct ChannelConfirmationHandler {
+pub(crate) struct ChannelConfirmationHandler {
     tx: mpsc::Sender<PendingConfirmation>,
+}
+
+impl ChannelConfirmationHandler {
+    pub(crate) fn new(tx: mpsc::Sender<PendingConfirmation>) -> Self {
+        Self { tx }
+    }
 }
 
 impl ConfirmationHandler for ChannelConfirmationHandler {
@@ -246,23 +370,7 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         vad_mode: provider_config.vad_mode.unwrap_or(VadMode::SemanticVad),
         tools: core_tool_definitions(),
     };
-    let provider: Arc<dyn RealtimeProvider> = match kind.as_str() {
-        "qwen_omni_realtime" => {
-            let mut built = DashScopeRealtimeProvider::new(provider_name.clone(), provider_config);
-            if let Some(sink) = wire_sink.clone() {
-                built = built.with_wire_sink(sink);
-            }
-            Arc::new(built)
-        }
-        "openai_compat_vlm" => {
-            let mut built = OpenAiCompatVlmProvider::new(provider_name.clone(), provider_config);
-            if let Some(sink) = wire_sink.clone() {
-                built = built.with_wire_sink(sink);
-            }
-            Arc::new(built)
-        }
-        other => bail!("unsupported realtime provider kind `{other}`"),
-    };
+    let provider = build_realtime_provider(&provider_name, provider_config, wire_sink.clone())?;
 
     let grounding_name = config.grounding.active_provider.clone();
     let grounding_config = config.grounding.providers.get(&grounding_name).cloned();
@@ -270,57 +378,18 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         .as_ref()
         .map(|grounding_config| grounding_config.model.clone())
         .unwrap_or_else(|| "none".to_owned());
-    let grounding: Option<Arc<dyn GroundingProvider>> = match grounding_config {
-        Some(grounding_config) if grounding_config.kind == "openai_compat_grounding" => {
-            let mut built =
-                OpenAiCompatGroundingProvider::new(grounding_name.clone(), grounding_config);
-            if let Some(sink) = wire_sink.clone() {
-                built = built.with_wire_sink(sink);
-            }
-            Some(Arc::new(built))
-        }
-        Some(grounding_config) => {
-            tracing::warn!(
-                kind = %grounding_config.kind,
-                provider = %grounding_name,
-                "unsupported grounding provider kind; L2 grounding disabled"
-            );
-            None
-        }
-        None => None,
-    };
+    let grounding = build_grounding_provider(&grounding_name, grounding_config, wire_sink.clone());
     let privacy_filter = Arc::new(
         PrivacyFilter::from_patterns(&config.safety.privacy_window_patterns)
             .context("invalid privacy_window_patterns in configuration")?,
     );
     // Optional external MCP servers: auto-discovered, failures tolerated per
     // server by the router, and skipped entirely when no config file exists.
-    let (mcp_router, mcp_summary) = match McpServersFile::discover_config_path() {
-        Some(path) => match McpServersFile::load_from_file(&path) {
-            Ok(file) => {
-                let router = McpToolRouter::connect_all(&file, DEFAULT_MAX_PINNED_TOOLS).await;
-                let statuses = router.statuses();
-                let connected = statuses.iter().filter(|status| status.connected).count();
-                let total = statuses.len();
-                let active = router.active_tools().len();
-                (
-                    Some(Arc::new(tokio::sync::Mutex::new(router))),
-                    Some(format!(
-                        "  mcp_servers: {connected}/{total} (active_tools={active})"
-                    )),
-                )
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    path = %path.display(),
-                    "failed to load MCP server config; MCP servers disabled"
-                );
-                (None, None)
-            }
-        },
-        None => (None, None),
-    };
+    let LoadedMcpRouter {
+        router: mcp_router,
+        summary: mcp_summary,
+        statuses: _,
+    } = load_optional_mcp_router().await;
 
     out_line("ClawerDive CLI starting");
     out_line(&format!("  config: {}", config_path.display()));
