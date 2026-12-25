@@ -5,9 +5,11 @@
 //! isolated behind `cfg(target_os = "windows")` in [`win32`].
 
 pub mod coords;
+pub mod dpapi;
 pub mod error;
 pub mod input;
 pub mod kill_switch;
+pub mod overlay;
 pub mod uia;
 pub mod uia_matcher;
 #[cfg(target_os = "windows")]
@@ -18,6 +20,7 @@ pub use coords::{
     clamp_point_to_monitor, physical_to_sendinput_absolute, MonitorRect, NormalizedBBox,
     NormalizedPoint, PhysicalPoint, VirtualDesktopRect,
 };
+pub use dpapi::{EncryptedSecretVault, SecretProtector};
 pub use error::WindowsError;
 pub use input::{
     is_extended_key, parse_hotkey_tokens, virtual_key_code, ClipboardProvider, InputController,
@@ -36,6 +39,11 @@ pub fn clipboard_retry_count() -> u64 {
     0
 }
 
+pub use overlay::{
+    HighlightPrimitive, NoopOverlayController, OverlayColor, OverlayCommand, OverlayController,
+    OverlayRenderList, OverlayScene, RipplePrimitive, MAX_HIGHLIGHTS, MAX_RIPPLES,
+    RIPPLE_END_RADIUS, RIPPLE_START_RADIUS,
+};
 pub use uia::{
     is_interactive_control_type_name, is_valid_control_snapshot, uia_control_type_name,
     UiaCollector, UiaControlSnapshot, UiaProvider, UiaTreeSnapshot, UIA_MAX_DEPTH,
@@ -46,3 +54,8 @@ pub use uia_matcher::{
     DEFAULT_UIA_CONFIDENCE_THRESHOLD, UIA_APPROX_COORD_SCALE,
 };
 pub use window::{rank_windows, select_best_window, WindowInfo, WindowManager, WindowMatch};
+
+#[cfg(target_os = "windows")]
+pub use win32::dpapi::Win32DpapiProtector;
+#[cfg(target_os = "windows")]
+pub use win32::overlay::Win32Overlay;

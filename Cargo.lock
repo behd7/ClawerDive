@@ -227,9 +227,13 @@ dependencies = [
 name = "dive-mcp"
 version = "0.1.0"
 dependencies = [
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -263,6 +267,9 @@ dependencies = [
 name = "dive-windows"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio-util",
  "tracing",
