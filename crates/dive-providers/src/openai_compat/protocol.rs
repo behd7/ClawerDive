@@ -8,10 +8,10 @@ use serde_json::{json, Map, Value};
 
 use crate::realtime::{TokenUsage, ToolDefinition};
 
-/// Hysteresis watermark: trigger one block trim only above 64 messages.
-pub(crate) const HISTORY_HIGH_WATERMARK: usize = 64;
-/// Block trim target: after trimming keep at most 32 recent messages.
-pub(crate) const HISTORY_LOW_WATERMARK: usize = 32;
+/// Hysteresis watermark: trigger one block trim only above 200 messages.
+pub(crate) const HISTORY_HIGH_WATERMARK: usize = 200;
+/// Block trim target: after trimming keep at most 120 recent messages.
+pub(crate) const HISTORY_LOW_WATERMARK: usize = 120;
 /// Defensive maximum number of non-system history messages retained.
 pub(crate) const MAX_HISTORY_MESSAGES: usize = HISTORY_HIGH_WATERMARK;
 
@@ -427,19 +427,23 @@ pub(crate) fn build_chat_request(
 }
 
 pub(crate) fn user_message(text: &str, jpeg: Option<&[u8]>) -> Value {
-    match jpeg {
-        Some(bytes) => {
-            let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes));
-            json!({
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": text},
-                    {"type": "image_url", "image_url": {"url": url}}
-                ]
-            })
-        }
-        None => json!({"role": "user", "content": text}),
+    let Some(bytes) = jpeg else {
+        return json!({"role": "user", "content": text});
+    };
+    let mut annotated = text.to_owned();
+    if let Some((width, height)) = dive_core::jpeg_dimensions(bytes) {
+        annotated.push_str(&format!(
+            "\n[当前截图尺寸: {width}x{height} 像素，使用 desktop_click 的 image_xy 可直接填图上像素坐标 [x, y]]"
+        ));
     }
+    let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes));
+    json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": annotated},
+            {"type": "image_url", "image_url": {"url": url}}
+        ]
+    })
 }
 
 pub(crate) fn tool_message(call_id: &str, content: &str) -> Value {
@@ -644,14 +648,17 @@ mod tests {
             json!({"role": "user", "content": "a"}),
             json!({"role": "assistant", "content": "b"}),
             json!({"role": "tool", "tool_call_id": "call_1", "content": "{}"}),
+            json!({"role": "user", "content": "c"}),
+            json!({"role": "tool", "tool_call_id": "call_2", "content": "{}"}),
         ];
-        for index in 0..63 {
+        for index in 0..199 {
             messages.push(json!({"role": "user", "content": format!("m{index}")}));
         }
-        assert_eq!(messages.len(), 66);
+        assert_eq!(messages.len(), 204);
         let body = build_chat_request("test-vlm", None, &messages, &[], None);
         let wire = body["messages"].as_array().expect("messages");
-        assert_eq!(wire.len(), 63);
+        // The cut start (index 4) lands on a tool message, so it is skipped.
+        assert_eq!(wire.len(), 199);
         assert_eq!(wire[0]["role"], "user");
         assert!(!wire.iter().any(|message| message["role"] == "tool"));
     }
@@ -666,31 +673,31 @@ mod tests {
 
     #[test]
     fn block_trim_preserves_prefix_until_high_watermark() {
-        let mut history: Vec<Value> = (0..64)
+        let mut history: Vec<Value> = (0..200)
             .map(|index| json!({"role": "user", "content": format!("m{index}")}))
             .collect();
         let first_before = history[0].clone();
         trim_history_if_needed(&mut history);
-        assert_eq!(history.len(), 64);
+        assert_eq!(history.len(), 200);
         assert_eq!(history[0], first_before);
 
         history.push(json!({"role": "assistant", "content": "extra"}));
-        assert_eq!(history.len(), 65);
+        assert_eq!(history.len(), 201);
         trim_history_if_needed(&mut history);
         assert!(history.len() <= HISTORY_LOW_WATERMARK);
         assert_ne!(history[0]["role"], "tool");
         let stable_prefix = history[0].clone();
-        while history.len() < 64 {
+        while history.len() < 200 {
             history.push(json!({"role": "user", "content": "steady"}));
         }
         trim_history_if_needed(&mut history);
-        assert_eq!(history.len(), 64);
+        assert_eq!(history.len(), 200);
         assert_eq!(history[0], stable_prefix);
 
         // Boundary whose low-watermark head is a tool message skips it.
-        let mut boundary: Vec<Value> = (0..65)
+        let mut boundary: Vec<Value> = (0..201)
             .map(|index| {
-                if index == 33 {
+                if index == 81 {
                     json!({"role": "tool", "tool_call_id": "c1", "content": "{}"})
                 } else {
                     json!({"role": "user", "content": format!("u{index}")})
@@ -700,6 +707,17 @@ mod tests {
         trim_history_if_needed(&mut boundary);
         assert!(boundary.len() <= HISTORY_LOW_WATERMARK);
         assert_ne!(boundary[0]["role"], "tool");
+    }
+
+    #[test]
+    fn mid_sized_history_of_150_messages_is_not_trimmed() {
+        let mut history: Vec<Value> = (0..150)
+            .map(|index| json!({"role": "user", "content": format!("m{index}")}))
+            .collect();
+        let first_before = history[0].clone();
+        trim_history_if_needed(&mut history);
+        assert_eq!(history.len(), 150);
+        assert_eq!(history[0], first_before);
     }
 
     #[test]
@@ -749,10 +767,75 @@ mod tests {
         assert_eq!(body["model"], "test-vlm");
         assert_eq!(body["stream"], true);
         let wire = body["messages"].as_array().expect("messages");
-        assert_eq!(wire.len(), 65);
+        // 70 messages stay below the enlarged 200-message cap: no trim.
+        assert_eq!(wire.len(), 71);
         assert_eq!(wire[0]["role"], "system");
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["name"], "desktop_click");
-        assert!(!body.to_string().contains("data:image/jpeg"));
+        // With the enlarged cap nothing is cut, so only the latest
+        // image-bearing message keeps its screenshot.
+        let wire_text = body.to_string();
+        assert!(wire_text.contains("[previous screenshot omitted]"));
+        assert_eq!(wire_text.matches("data:image/jpeg;base64,").count(), 1);
+
+        // Exceeding the hard cap keeps only the newest 200 messages.
+        let mut many = messages.clone();
+        for index in 0..140 {
+            many.push(json!({"role": "user", "content": format!("extra {index}")}));
+        }
+        assert_eq!(many.len(), 210);
+        let body = build_chat_request("test-vlm", None, &many, &[], None);
+        let wire = body["messages"].as_array().expect("messages");
+        assert_eq!(wire.len(), 200);
+        assert_ne!(wire[0]["role"], "tool");
+        assert!(wire.iter().any(|message| message["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("extra 139")));
+    }
+
+    /// Build a minimal structurally-valid JPEG whose SOF0 declares the given
+    /// pixel size.
+    fn synthetic_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8]; // SOI
+                                          // APP0 (JFIF) segment.
+        bytes.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+        bytes.extend_from_slice(&[0u8; 14]);
+        // DQT segment.
+        bytes.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x45]);
+        bytes.extend_from_slice(&[0u8; 67]);
+        // SOF0: precision 8, height, width, one component.
+        bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B]);
+        bytes.push(8);
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(&[0x01, 0x11, 0x00]);
+        bytes.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        bytes
+    }
+
+    #[test]
+    fn user_message_annotates_real_jpeg_dimensions_only() {
+        let jpeg = synthetic_jpeg(1280, 800);
+        let message = user_message("看这张图", Some(&jpeg));
+        let parts = message["content"].as_array().expect("content parts");
+        let text = parts[0]["text"].as_str().expect("text");
+        assert!(text.contains("看这张图"));
+        assert!(text.contains("1280x800"));
+        assert!(text.contains("image_xy"));
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .expect("url")
+            .starts_with("data:image/jpeg;base64,"));
+
+        // Non-JPEG placeholder bytes stay unannotated.
+        let plain = user_message("占位", Some(b"FAKE"));
+        let text = plain["content"][0]["text"].as_str().expect("text");
+        assert_eq!(text, "占位");
+
+        // Text-only messages keep the plain string content shape.
+        let no_image = user_message("纯文本", None);
+        assert_eq!(no_image["content"], "纯文本");
     }
 }

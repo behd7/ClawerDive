@@ -19,7 +19,7 @@ impl LatestFrameChannel {
     /// Create a `(LatestFrameSender, LatestFrameReceiver)` pair.
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> (LatestFrameSender, LatestFrameReceiver) {
-        let (tx, rx) = watch::channel::<Option<(u64, Arc<CapturedFrame>)>>(None);
+        let (tx, rx) = watch::channel::<Option<(u64, u64, Arc<CapturedFrame>)>>(None);
         let published = Arc::new(AtomicU64::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
         let consumed_seq = Arc::new(AtomicU64::new(0));
@@ -42,7 +42,7 @@ impl LatestFrameChannel {
 /// Non-blocking publisher for the newest captured frame.
 #[derive(Clone)]
 pub struct LatestFrameSender {
-    tx: watch::Sender<Option<(u64, Arc<CapturedFrame>)>>,
+    tx: watch::Sender<Option<(u64, u64, Arc<CapturedFrame>)>>,
     published: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
     consumed_seq: Arc<AtomicU64>,
@@ -53,13 +53,20 @@ impl LatestFrameSender {
     ///
     /// Never blocks. If the previously published frame had not been consumed
     /// by [`LatestFrameReceiver::recv_latest`], it is counted as dropped.
-    pub fn publish(&self, frame: CapturedFrame) {
+    pub fn publish(&self, frame: CapturedFrame) -> u64 {
+        self.publish_with_tag(frame, 0)
+    }
+
+    /// Publish a frame carrying an action-generation tag. Receivers waiting
+    /// for a given minimum tag can discard pre-action stale frames.
+    pub fn publish_with_tag(&self, frame: CapturedFrame, tag: u64) -> u64 {
         let old_seq = self.published.fetch_add(1, Ordering::SeqCst);
         if old_seq > 0 && old_seq > self.consumed_seq.load(Ordering::SeqCst) {
             self.dropped.fetch_add(1, Ordering::SeqCst);
         }
         let new_seq = old_seq + 1;
-        self.tx.send_replace(Some((new_seq, Arc::new(frame))));
+        self.tx.send_replace(Some((new_seq, tag, Arc::new(frame))));
+        new_seq
     }
 
     /// Total number of frames passed to [`publish`](Self::publish).
@@ -75,7 +82,7 @@ impl LatestFrameSender {
 
 /// Receiver that always observes only the latest published frame.
 pub struct LatestFrameReceiver {
-    rx: watch::Receiver<Option<(u64, Arc<CapturedFrame>)>>,
+    rx: watch::Receiver<Option<(u64, u64, Arc<CapturedFrame>)>>,
     consumed_seq: Arc<AtomicU64>,
     last_seen_seq: u64,
 }
@@ -87,19 +94,44 @@ impl LatestFrameReceiver {
     /// frame is available. Intermediate frames superseded while waiting are
     /// skipped. An already-consumed sequence is never returned again.
     pub async fn recv_latest(&mut self) -> Option<Arc<CapturedFrame>> {
+        self.recv_latest_with_tag().await.map(|(frame, _)| frame)
+    }
+
+    async fn recv_next_tagged(&mut self) -> Option<(Arc<CapturedFrame>, u64)> {
         loop {
             {
                 let current = self.rx.borrow_and_update();
-                if let Some((seq, frame)) = current.as_ref() {
+                if let Some((seq, tag, frame)) = current.as_ref() {
                     if *seq > self.last_seen_seq {
                         self.last_seen_seq = *seq;
                         self.consumed_seq.fetch_max(*seq, Ordering::SeqCst);
-                        return Some(Arc::clone(frame));
+                        return Some((Arc::clone(frame), *tag));
                     }
                 }
             }
             if self.rx.changed().await.is_err() {
                 return None;
+            }
+        }
+    }
+
+    /// Wait for the next unconsumed frame and return it with its tag.
+    pub async fn recv_latest_with_tag(&mut self) -> Option<(Arc<CapturedFrame>, u64)> {
+        self.recv_next_tagged().await
+    }
+
+    /// Wait for the next unconsumed frame whose tag is at least `min_tag`.
+    ///
+    /// Older frames are consumed/dropped (updating sequence bookkeeping)
+    /// until a fresh tagged frame arrives or the channel closes.
+    pub async fn recv_latest_for_min_tag(
+        &mut self,
+        min_tag: u64,
+    ) -> Option<(Arc<CapturedFrame>, u64)> {
+        loop {
+            let (frame, tag) = self.recv_next_tagged().await?;
+            if tag >= min_tag {
+                return Some((frame, tag));
             }
         }
     }
@@ -165,6 +197,7 @@ impl HighResFrameCache {
 mod tests {
     use super::*;
     use crate::types::{FrameFormat, MonitorBounds};
+    use std::time::Duration;
 
     fn make_frame(index: u64) -> CapturedFrame {
         CapturedFrame {
@@ -355,5 +388,47 @@ mod tests {
         drop(guard);
         assert!(cache.try_update(raw_frame(64, 48, 40, 2)));
         assert!(cache.latest().is_some());
+    }
+
+    #[tokio::test]
+    async fn recv_latest_with_tag_returns_monotonic_tags() {
+        let (sender, mut receiver) = LatestFrameChannel::new();
+        let seq1 = sender.publish_with_tag(make_frame(1), 7);
+        let seq2 = sender.publish_with_tag(make_frame(2), 9);
+        assert!(seq2 > seq1);
+        let (frame, tag) = receiver.recv_latest_with_tag().await.expect("tagged frame");
+        assert_eq!(frame.captured_at_ms, 2);
+        assert_eq!(tag, 9);
+        sender.publish(make_frame(3));
+        let (frame, tag) = receiver
+            .recv_latest_with_tag()
+            .await
+            .expect("legacy tag frame");
+        assert_eq!(frame.captured_at_ms, 3);
+        assert_eq!(tag, 0);
+    }
+
+    #[tokio::test]
+    async fn recv_latest_for_min_tag_skips_old_tags_until_fresh_or_closed() {
+        let (sender, mut receiver) = LatestFrameChannel::new();
+        sender.publish_with_tag(make_frame(1), 1);
+        sender.publish_with_tag(make_frame(2), 2);
+        let publisher = sender.clone();
+        let publish_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            publisher.publish_with_tag(make_frame(3), 3);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            publisher.publish_with_tag(make_frame(4), 5);
+        });
+        let (frame, tag) =
+            tokio::time::timeout(Duration::from_secs(1), receiver.recv_latest_for_min_tag(4))
+                .await
+                .expect("must not block forever")
+                .expect("fresh tagged frame required");
+        assert_eq!(frame.captured_at_ms, 4);
+        assert_eq!(tag, 5);
+        publish_task.await.expect("publisher task");
+        drop(sender);
+        assert!(receiver.recv_latest_for_min_tag(6).await.is_none());
     }
 }

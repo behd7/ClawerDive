@@ -111,6 +111,7 @@ impl Default for FrameDiffConfig {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameDiffResult {
     pub changed_ratio: f64,
+    pub changed_pixels: usize,
     pub mean_abs_diff: f64,
     pub is_changed: bool,
 }
@@ -153,6 +154,7 @@ pub fn compute_frame_diff(
     let mean_abs_diff = abs_sum as f64 / count;
     Ok(FrameDiffResult {
         changed_ratio,
+        changed_pixels: changed_total,
         mean_abs_diff,
         is_changed: changed_ratio >= config.changed_ratio_threshold,
     })
@@ -277,6 +279,7 @@ mod tests {
         let after = FrameThumbnail::from_raw_frame(&frame).expect("after thumb");
         let result = compute_frame_diff(&before, &after, FrameDiffConfig::default()).expect("diff");
         assert!(result.changed_ratio > 0.0);
+        assert!(result.changed_pixels > 0);
         assert!(result.is_changed);
     }
 

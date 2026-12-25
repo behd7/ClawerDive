@@ -58,16 +58,44 @@ fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+const APP_ALIAS_GROUPS: &[&[&str]] = &[
+    &["微信", "weixin", "wechat"],
+    &["记事本", "notepad"],
+    &["计算器", "calc", "calculator"],
+    &["资源管理器", "explorer"],
+    &["浏览器", "msedge", "chrome"],
+];
+
+fn expand_alias_variants(term: &str) -> Vec<String> {
+    let normalized = term.trim().to_lowercase();
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let mut variants = vec![normalized.clone()];
+    if let Some(group) = APP_ALIAS_GROUPS
+        .iter()
+        .find(|group| group.iter().any(|alias| *alias == normalized))
+    {
+        for alias in *group {
+            let value = alias.to_lowercase();
+            if !variants.contains(&value) {
+                variants.push(value);
+            }
+        }
+    }
+    variants
+}
+
 fn text_tier(candidate: &str, query: &str) -> Option<f64> {
     if candidate.is_empty() || query.is_empty() {
         return None;
     }
     if candidate == query {
-        Some(0.82)
+        Some(0.84)
     } else if candidate.starts_with(query) {
-        Some(0.62)
+        Some(0.64)
     } else if candidate.contains(query) {
-        Some(0.42)
+        Some(0.44)
     } else {
         None
     }
@@ -80,28 +108,40 @@ fn score_window(window: &WindowInfo, query: &str) -> Option<f64> {
         return None;
     }
     let query_proc = strip_exe(query);
-    let tier = [
-        text_tier(&title, query),
-        text_tier(&process, query),
-        text_tier(&process, &query_proc),
-    ]
-    .into_iter()
-    .flatten()
-    .fold(None, |best: Option<f64>, value| {
-        Some(best.map_or(value, |current| current.max(value)))
-    })?;
+    let mut query_variants = expand_alias_variants(query);
+    for variant in expand_alias_variants(&query_proc) {
+        if !query_variants.contains(&variant) {
+            query_variants.push(variant);
+        }
+    }
+    let tier = query_variants
+        .iter()
+        .flat_map(|variant| [text_tier(&title, variant), text_tier(&process, variant)])
+        .flatten()
+        .fold(None, |best: Option<f64>, value| {
+            Some(best.map_or(value, |current| current.max(value)))
+        })?;
 
-    // Tie-breakers stay below the gap between semantic tiers so exact text
-    // always outranks prefix/substring matches.
+    // Tie-breakers (visibility, state, size, area) stay below the gap between
+    // semantic tiers so exact text always outranks prefix/substring matches.
     let mut bonus = 0.0;
     if window.is_visible {
-        bonus += 0.08;
+        bonus += 0.06;
     }
     if !window.is_minimized {
-        bonus += 0.04;
+        bonus += 0.03;
     }
     if window.bounds.width > 0 && window.bounds.height > 0 {
-        bonus += 0.03;
+        bonus += 0.02;
+    }
+    let area = f64::from(window.bounds.width) * f64::from(window.bounds.height);
+    let area_ratio = (area / (1920.0 * 1080.0)).clamp(0.0, 1.0);
+    bonus += area_ratio.sqrt() * 0.05;
+    if !window.is_visible
+        && !window.is_foreground
+        && (window.bounds.width < 200 || window.bounds.height < 150)
+    {
+        bonus -= 0.12;
     }
     Some((tier + bonus).clamp(0.0, 1.0))
 }
@@ -251,5 +291,67 @@ mod tests {
         let matching = rank_windows(&windows, "QQ");
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0].window.hwnd, 41);
+    }
+
+    #[test]
+    fn alias_and_main_window_ranking_prefers_weixin_main_window() {
+        let windows = vec![
+            window(
+                50,
+                "微信",
+                "Weixin.exe",
+                true,
+                false,
+                (100, 100, 1341, 1091),
+            ),
+            window(
+                51,
+                "WeChatAppEx",
+                "WeChatAppEx.exe",
+                false,
+                true,
+                (200, 120, 175, 197),
+            ),
+            window(
+                52,
+                "微信小程序",
+                "WeChatAppEx.exe",
+                false,
+                false,
+                (0, 0, 175, 197),
+            ),
+        ];
+        for query in ["WeChat", "微信", "wechat", "Weixin.exe"] {
+            let matched = select_best_window(&windows, query).expect("window match");
+            assert_eq!(matched.window.hwnd, 50, "query `{query}`");
+            assert_eq!(matched.window.process_name, "Weixin.exe");
+        }
+    }
+
+    #[test]
+    fn same_title_qq_hidden_windows_pick_largest_main_window() {
+        let windows = vec![
+            window(60, "QQ", "QQ.exe", false, false, (0, 0, 47, 37)),
+            window(61, "QQ", "QQ.exe", false, false, (0, 0, 350, 510)),
+            window(62, "QQ", "QQ.exe", false, false, (0, 0, 721, 641)),
+            window(63, "QQ", "QQ.exe", false, false, (0, 0, 800, 600)),
+            window(64, "QQ", "QQ.exe", false, false, (0, 0, 1260, 843)),
+        ];
+        let ranked = rank_windows(&windows, "QQ");
+        assert_eq!(ranked.len(), 5);
+        assert_eq!(ranked[0].window.hwnd, 64);
+        assert_eq!(ranked[0].window.bounds.width, 1260);
+        assert!(ranked[0].score > ranked[1].score);
+    }
+
+    #[test]
+    fn small_hidden_non_foreground_window_gets_penalized() {
+        let windows = vec![
+            window(70, "QQ", "QQ.exe", false, false, (0, 0, 47, 37)),
+            window(71, "QQ", "QQ.exe", false, false, (0, 0, 800, 600)),
+        ];
+        let ranked = rank_windows(&windows, "QQ");
+        assert_eq!(ranked[0].window.hwnd, 71);
+        assert!(ranked[0].score - ranked[1].score > 0.1);
     }
 }

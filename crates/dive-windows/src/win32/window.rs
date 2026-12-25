@@ -8,10 +8,16 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    VK_MENU,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
+    SetWindowPos, ShowWindow, ASFW_ANY, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use crate::coords::MonitorRect;
@@ -136,10 +142,17 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     if hwnd.0.is_null() || lparam.0 == 0 {
         return BOOL(1);
     }
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        return BOOL(1);
+    }
     // SAFETY: `lparam` points to the stack-owned EnumContext for the duration
     // of the synchronous EnumWindows call.
     let context = unsafe { &mut *(lparam.0 as *mut EnumContext) };
     let info = query_window_info(hwnd);
+    if info.bounds.width == 0 && info.bounds.height == 0 && !info.is_minimized {
+        return BOOL(1);
+    }
     let title_nonempty = !info.title.trim().is_empty();
     let process_nonempty = !info.process_name.trim().is_empty();
     if title_nonempty || process_nonempty {
@@ -223,6 +236,32 @@ impl Drop for AttachThreadInputGuard {
     }
 }
 
+fn alt_key_input(key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_MENU,
+                wScan: 0,
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn send_alt_tap() {
+    let inputs = [alt_key_input(false), alt_key_input(true)];
+    if let Ok(size) = i32::try_from(std::mem::size_of::<INPUT>()) {
+        let _ = unsafe { SendInput(&inputs, size) };
+    }
+}
+
 /// Native Windows window manager backed by `EnumWindows`/Win32 focus APIs.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Win32WindowManager;
@@ -256,12 +295,25 @@ impl Win32WindowManager {
             let _ = unsafe { BringWindowToTop(hwnd) };
             focused = unsafe { SetForegroundWindow(hwnd) }.as_bool();
             drop(guard);
-            if !focused && unsafe { GetForegroundWindow() } != hwnd {
-                return Err(WindowsError::Platform(format!(
-                    "SetForegroundWindow failed for hwnd {:#x}",
-                    hwnd.0 as isize
-                )));
-            }
+        }
+        if !focused || unsafe { GetForegroundWindow() } != hwnd {
+            let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
+            let _ = unsafe { SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags) };
+            let _ = unsafe { BringWindowToTop(hwnd) };
+            focused = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+        }
+        if !focused || unsafe { GetForegroundWindow() } != hwnd {
+            send_alt_tap();
+            let _ = unsafe { BringWindowToTop(hwnd) };
+            focused = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+        }
+        if !focused && unsafe { GetForegroundWindow() } != hwnd {
+            return Err(WindowsError::Platform(format!(
+                "SetForegroundWindow failed for hwnd {:#x}",
+                hwnd.0 as isize
+            )));
         }
         Ok(query_window_info(hwnd))
     }

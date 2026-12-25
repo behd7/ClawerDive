@@ -19,12 +19,23 @@ pub struct AppConfig {
     pub logging: LoggingConfig,
 }
 
+/// Default per-turn tool-call round limit (see `GeneralConfig::max_tool_rounds`).
+pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 15;
+
+fn default_max_tool_rounds() -> usize {
+    DEFAULT_MAX_TOOL_ROUNDS
+}
+
 /// General application behavior.
 #[derive(Debug, Clone, Deserialize)]
 pub struct GeneralConfig {
     pub mode: ExecutionMode,
     pub hotkey_toggle: String,
     pub language: String,
+    /// Maximum tool-call rounds per user turn (guards against runaway
+    /// loops burning quota).
+    #[serde(default = "default_max_tool_rounds")]
+    pub max_tool_rounds: usize,
 }
 
 /// Execution mode selects how much autonomy the agent has.
@@ -355,6 +366,12 @@ impl AppConfig {
             )));
         }
 
+        if self.general.max_tool_rounds == 0 {
+            return Err(CoreError::ConfigValidation(
+                "general.max_tool_rounds must be at least 1".to_owned(),
+            ));
+        }
+
         if !self.capture.idle_fps.is_finite() || self.capture.idle_fps <= 0.0 {
             return Err(CoreError::ConfigValidation(format!(
                 "capture.idle_fps must be a finite number greater than 0, got {}",
@@ -663,6 +680,36 @@ privacy_window_patterns = []
             config.grounding.providers["dashscope_gui"].coord_scale,
             1000
         );
+    }
+
+    #[test]
+    fn max_tool_rounds_defaults_customizes_and_validates() {
+        let config = AppConfig::from_toml_str_with_env(sample_config(), |_| None)
+            .expect("sample config should parse");
+        assert_eq!(config.general.max_tool_rounds, DEFAULT_MAX_TOOL_ROUNDS);
+        config.validate().expect("default max_tool_rounds is valid");
+
+        let mut customized = AppConfig::from_toml_str_with_env(
+            &sample_config().replace(
+                "language = \"zh-CN\"",
+                "language = \"zh-CN\"\nmax_tool_rounds = 30",
+            ),
+            |_| None,
+        )
+        .expect("customized config should parse");
+        assert_eq!(customized.general.max_tool_rounds, 30);
+        customized
+            .validate()
+            .expect("custom max_tool_rounds is valid");
+
+        customized.general.max_tool_rounds = 0;
+        let error = customized
+            .validate()
+            .expect_err("zero max_tool_rounds must be rejected");
+        assert!(matches!(error, CoreError::ConfigValidation(_)));
+        assert!(error
+            .to_string()
+            .contains("general.max_tool_rounds must be at least 1"));
     }
 
     #[test]
