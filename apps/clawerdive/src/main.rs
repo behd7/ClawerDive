@@ -2,6 +2,7 @@ mod bench;
 mod check_windows;
 mod cli;
 mod runtime;
+mod ui;
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -16,6 +17,7 @@ USAGE:
     clawerdive --check-windows
     clawerdive --run-cli [--config <path>] [--provider <name>] [--text-only] [--dry-run] [--no-capture] [--trace-wire]
     clawerdive --bench-capture [frames] [--max-width <u32>] [--quality <u8>]
+    clawerdive --ui-preview
     clawerdive --help
 
 OPTIONS:
@@ -32,45 +34,88 @@ OPTIONS:
     --bench-capture [frames] Windows capture + resize + JPEG benchmark (default frames: 30)
     --max-width <u32>        Maximum benchmark output width (default: 1280)
     --quality <u8>           Benchmark JPEG quality, 1..=100 (default: 70)
+    --ui-preview             Launch offline desktop UI preview (tray, global hotkey, capsule, settings)
     --help                   Print this help message
 ";
 
-fn main() -> Result<()> {
-    ensure_workspace_linkage();
+#[derive(Debug)]
+enum Command {
+    Help,
+    CheckConfig(Option<String>),
+    CheckWindows,
+    RunCli(cli::RunCliOptions),
+    BenchCapture {
+        frames: usize,
+        max_width: u32,
+        quality: u8,
+    },
+    UiPreview,
+}
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+fn parse_command(args: &[String]) -> Result<Command> {
     let Some(command) = args.first().map(String::as_str) else {
-        print!("{HELP}");
-        return Ok(());
+        return Ok(Command::Help);
     };
-
     match command {
-        "--help" | "-h" => {
-            print!("{HELP}");
-            Ok(())
-        }
+        "--help" | "-h" => Ok(Command::Help),
         "--check-config" => {
             if args.len() > 2 {
                 bail!("--check-config accepts at most one configuration file path\n\n{HELP}");
             }
-            check_config(args.get(1).map(String::as_str))
+            Ok(Command::CheckConfig(args.get(1).cloned()))
         }
         "--check-windows" => {
             if args.len() != 1 {
                 bail!("--check-windows does not accept arguments\n\n{HELP}");
             }
-            check_windows::run()
+            Ok(Command::CheckWindows)
         }
         "--bench-capture" => {
             let (frames, max_width, quality) = parse_bench_args(&args[1..])?;
-            bench::run_capture_bench(frames, max_width, quality)
+            Ok(Command::BenchCapture {
+                frames,
+                max_width,
+                quality,
+            })
         }
         "--run-cli" => {
             let options = parse_run_cli_args(&args[1..])?;
-            cli::run(options)
+            Ok(Command::RunCli(options))
+        }
+        "--ui-preview" => {
+            if args.len() != 1 {
+                bail!("--ui-preview does not accept arguments\n\n{HELP}");
+            }
+            Ok(Command::UiPreview)
         }
         other => bail!("unknown argument `{other}`\n\n{HELP}"),
     }
+}
+
+fn run_command(command: Command) -> Result<()> {
+    match command {
+        Command::Help => {
+            print!("{HELP}");
+            Ok(())
+        }
+        Command::CheckConfig(path) => check_config(path.as_deref()),
+        Command::CheckWindows => check_windows::run(),
+        Command::RunCli(options) => cli::run(options),
+        Command::BenchCapture {
+            frames,
+            max_width,
+            quality,
+        } => bench::run_capture_bench(frames, max_width, quality),
+        Command::UiPreview => ui::run_preview_ui(),
+    }
+}
+
+fn main() -> Result<()> {
+    ensure_workspace_linkage();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = parse_command(&args)?;
+    run_command(command)
 }
 
 fn parse_bench_args(args: &[String]) -> Result<(usize, u32, u8)> {
@@ -230,4 +275,107 @@ fn ensure_workspace_linkage() {
     let _ = std::any::type_name::<dive_windows::WindowsError>();
     let _ = std::any::type_name::<dive_mcp::McpError>();
     let _ = std::any::type_name::<dive_safety::SafetyError>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn help_lists_ui_preview_and_existing_commands() {
+        assert!(HELP.contains("--ui-preview"));
+        assert!(HELP.contains("--run-cli"));
+        assert!(HELP.contains("--check-config"));
+        assert!(HELP.contains("--check-windows"));
+        assert!(HELP.contains("--bench-capture"));
+        assert!(matches!(
+            parse_command(&args(&[])).expect("no args"),
+            Command::Help
+        ));
+        assert!(matches!(
+            parse_command(&args(&["--help"])).expect("help"),
+            Command::Help
+        ));
+        assert!(matches!(
+            parse_command(&args(&["-h"])).expect("-h"),
+            Command::Help
+        ));
+    }
+
+    #[test]
+    fn ui_preview_argument_parses_and_rejects_extras() {
+        assert!(matches!(
+            parse_command(&args(&["--ui-preview"])).expect("preview"),
+            Command::UiPreview
+        ));
+        let error =
+            parse_command(&args(&["--ui-preview", "extra"])).expect_err("extras must be rejected");
+        assert!(error.to_string().contains("does not accept arguments"));
+    }
+
+    #[test]
+    fn run_cli_flags_parse_without_regression() {
+        let parsed = parse_command(&args(&[
+            "--run-cli",
+            "--config",
+            "custom.toml",
+            "--provider",
+            "deepseek",
+            "--text-only",
+            "--dry-run",
+            "--no-capture",
+            "--trace-wire",
+        ]))
+        .expect("run-cli args");
+        match parsed {
+            Command::RunCli(options) => {
+                assert_eq!(options.config_path.as_deref(), Some("custom.toml"));
+                assert_eq!(options.provider.as_deref(), Some("deepseek"));
+                assert!(options.text_only);
+                assert!(options.dry_run);
+                assert!(options.no_capture);
+                assert!(options.trace_wire);
+            }
+            other => panic!("expected RunCli, got {other:?}"),
+        }
+        assert!(parse_command(&args(&["--run-cli", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn check_config_and_other_flags_parse_without_regression() {
+        assert!(matches!(
+            parse_command(&args(&["--check-config"])).expect("check config"),
+            Command::CheckConfig(None)
+        ));
+        match parse_command(&args(&["--check-config", "config.example.toml"]))
+            .expect("check config path")
+        {
+            Command::CheckConfig(Some(path)) => assert_eq!(path, "config.example.toml"),
+            other => panic!("expected CheckConfig, got {other:?}"),
+        }
+        assert!(parse_command(&args(&["--check-config", "a", "b"])).is_err());
+        assert!(matches!(
+            parse_command(&args(&["--check-windows"])).expect("check windows"),
+            Command::CheckWindows
+        ));
+        match parse_command(&args(&["--bench-capture", "12", "--max-width", "800"]))
+            .expect("bench args")
+        {
+            Command::BenchCapture {
+                frames,
+                max_width,
+                quality,
+            } => {
+                assert_eq!(frames, 12);
+                assert_eq!(max_width, 800);
+                assert_eq!(quality, 70);
+            }
+            other => panic!("expected BenchCapture, got {other:?}"),
+        }
+        assert!(parse_command(&args(&["--unknown"])).is_err());
+    }
 }

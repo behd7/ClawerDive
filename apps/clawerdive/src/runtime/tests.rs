@@ -11,6 +11,9 @@ use dive_core::events::RuntimeEvent;
 use dive_core::logging::init_logging_with_counter;
 use dive_core::metrics::MetricsRegistry;
 use dive_core::telemetry::{now_epoch_ms, TelemetryWriter};
+use dive_mcp::{
+    make_wire_name, CallToolResult, McpClient, McpError, McpToolDescriptor, McpToolRouter,
+};
 use dive_providers::realtime::{
     BoxFuture, FunctionCallRequest, RealtimeCommand, RealtimeConnection, RealtimeEvent,
     RealtimeModality, RealtimeProvider, RealtimeSessionConfig, TokenUsage,
@@ -21,9 +24,9 @@ use dive_providers::{
 };
 use dive_safety::PrivacyFilter;
 use dive_windows::{
-    select_best_window, ClipboardProvider, InputController, MonitorRect, MouseButton,
-    PhysicalPoint, ScrollDirection, UiaControlSnapshot, UiaProvider, UiaTreeSnapshot, VirtualKey,
-    WindowInfo, WindowManager, WindowsError,
+    select_best_window, ClipboardProvider, InputController, MonitorRect, MouseButton, OverlayColor,
+    OverlayCommand, OverlayController, PhysicalPoint, ScrollDirection, UiaControlSnapshot,
+    UiaProvider, UiaTreeSnapshot, VirtualKey, WindowInfo, WindowManager, WindowsError,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -745,6 +748,8 @@ struct EngineTestExtras {
     privacy_filter: Option<Arc<PrivacyFilter>>,
     capture_signals: Option<CaptureSignals>,
     max_tool_rounds: Option<usize>,
+    mcp_router: Option<Arc<tokio::sync::Mutex<McpToolRouter>>>,
+    overlay: Option<Arc<dyn OverlayController>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -806,6 +811,8 @@ async fn start_engine_extended(
         privacy_filter: extras.privacy_filter,
         capture_signals: extras.capture_signals,
         stream_max_width: 1280,
+        mcp_router: extras.mcp_router,
+        overlay: extras.overlay,
     };
     let options = EngineOptions {
         mode,
@@ -4915,5 +4922,753 @@ async fn verifying_returns_immediately_when_background_task_already_delivered_po
         .expect("publisher timed out")
         .expect("publisher panicked");
     assert!(!force_encode.load(Ordering::Acquire));
+    engine.shutdown().await.expect("shutdown");
+}
+
+struct MockOverlay {
+    commands: Arc<Mutex<Vec<OverlayCommand>>>,
+    shutdowns: Arc<AtomicUsize>,
+    capture_excluded: bool,
+}
+
+impl MockOverlay {
+    fn new(capture_excluded: bool) -> Self {
+        Self {
+            commands: Arc::new(Mutex::new(Vec::new())),
+            shutdowns: Arc::new(AtomicUsize::new(0)),
+            capture_excluded,
+        }
+    }
+
+    fn commands(&self) -> Vec<OverlayCommand> {
+        self.commands
+            .lock()
+            .map(|commands| commands.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl OverlayController for MockOverlay {
+    fn send(&self, command: OverlayCommand) -> Result<(), WindowsError> {
+        if let Ok(mut commands) = self.commands.lock() {
+            commands.push(command);
+        }
+        Ok(())
+    }
+
+    fn is_capture_excluded(&self) -> bool {
+        self.capture_excluded
+    }
+
+    fn shutdown(&self) {
+        self.shutdowns.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct MockMcpClient {
+    name: String,
+    tools: Vec<(String, String)>,
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl MockMcpClient {
+    fn new(name: &str, tools: &[(&str, &str)]) -> Self {
+        Self {
+            name: name.to_owned(),
+            tools: tools
+                .iter()
+                .map(|(tool, description)| ((*tool).to_owned(), (*description).to_owned()))
+                .collect(),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<(String, Value)> {
+        self.calls
+            .lock()
+            .map(|calls| calls.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl McpClient for MockMcpClient {
+    fn server_name(&self) -> &str {
+        &self.name
+    }
+
+    fn list_tools(&self) -> dive_mcp::BoxFuture<'_, Result<Vec<McpToolDescriptor>, McpError>> {
+        let name = self.name.clone();
+        let tools: Vec<McpToolDescriptor> = self
+            .tools
+            .iter()
+            .map(|(tool, description)| McpToolDescriptor {
+                server_name: name.clone(),
+                tool_name: tool.clone(),
+                wire_name: make_wire_name(&name, tool),
+                description: description.clone(),
+                input_schema: serde_json::json!({"type": "object"}),
+                pinned: false,
+            })
+            .collect();
+        Box::pin(async move { Ok(tools) })
+    }
+
+    fn call_tool(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+    ) -> dive_mcp::BoxFuture<'_, Result<CallToolResult, McpError>> {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.push((tool_name.to_owned(), arguments.clone()));
+        }
+        let tool = tool_name.to_owned();
+        Box::pin(async move {
+            Ok(CallToolResult {
+                content: vec![serde_json::json!({
+                    "type": "text",
+                    "text": format!("note from {tool}: {arguments}")
+                })],
+                structured_content: Some(serde_json::json!({"tool": tool})),
+                is_error: false,
+            })
+        })
+    }
+
+    fn shutdown(&self) -> dive_mcp::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+async fn expect_function_output_with_sessions(
+    rx: &mut mpsc::Receiver<RealtimeCommand>,
+) -> (Vec<RealtimeSessionConfig>, String, Value, bool) {
+    let mut sessions = Vec::new();
+    loop {
+        match recv_command(rx).await {
+            RealtimeCommand::UpdateSession(session) => sessions.push(session),
+            RealtimeCommand::SendFunctionCallOutput {
+                output,
+                trigger_response,
+            } => {
+                let parsed: Value =
+                    serde_json::from_str(&output.output).expect("function output must be JSON");
+                return (sessions, output.call_id, parsed, trigger_response);
+            }
+            other => panic!("expected UpdateSession or SendFunctionCallOutput, got {other:?}"),
+        }
+    }
+}
+
+fn make_executor_with_overlay(
+    controls: Vec<UiaControlSnapshot>,
+    dry_run: bool,
+    overlay: Arc<dyn OverlayController>,
+) -> (Arc<DesktopToolExecutor>, MockTools) {
+    let input_calls = Arc::new(Mutex::new(Vec::new()));
+    let uia_calls = Arc::new(AtomicUsize::new(0));
+    let clipboard = MockClipboard {
+        state: Arc::new(Mutex::new(Some("original-clipboard".to_owned()))),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let system_calls = Arc::new(Mutex::new(Vec::new()));
+    let input = Box::new(MockInput {
+        calls: Arc::clone(&input_calls),
+        click_delay: Duration::ZERO,
+    });
+    let uia: Arc<dyn UiaProvider + Send + Sync> = Arc::new(MockUia {
+        controls,
+        calls: Arc::clone(&uia_calls),
+        delay: Duration::ZERO,
+    });
+    let clipboard_trait: Arc<dyn ClipboardProvider + Send + Sync> = Arc::new(clipboard.clone());
+    let system: Arc<dyn SystemToolRunner + Send + Sync> = Arc::new(MockSystem {
+        calls: Arc::clone(&system_calls),
+    });
+    let executor =
+        DesktopToolExecutor::new(input, uia, clipboard_trait, system, monitor(), dry_run)
+            .with_overlay(overlay);
+    (
+        Arc::new(executor),
+        MockTools {
+            input_calls,
+            uia_calls,
+            clipboard,
+            system_calls,
+        },
+    )
+}
+
+#[tokio::test]
+async fn discover_mcp_tools_activates_and_updates_session_tools_then_calls_mcp_tool() {
+    let dir = std::env::temp_dir().join(format!(
+        "clawerdive-mcp-telemetry-test-{}-{}",
+        std::process::id(),
+        now_epoch_ms()
+    ));
+    let logging_config = LoggingConfig {
+        dir: dir.to_string_lossy().into_owned(),
+        enable_metrics_jsonl: true,
+        trace_wire: false,
+        ..LoggingConfig::default()
+    };
+    let metrics = Arc::new(MetricsRegistry::new());
+    let telemetry = Arc::new(
+        TelemetryWriter::open(&logging_config, &[], Arc::clone(&metrics)).expect("open telemetry"),
+    );
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(saved_controls(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let client = Arc::new(MockMcpClient::new(
+        "mock",
+        &[("read_note", "Read a note by name")],
+    ));
+    let mut router = McpToolRouter::new(16, 32);
+    let status = router.register_client(client.clone(), false).await;
+    assert!(status.connected);
+    let router = Arc::new(tokio::sync::Mutex::new(router));
+
+    let extras = EngineTestExtras {
+        mcp_router: Some(Arc::clone(&router)),
+        ..Default::default()
+    };
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        Some(Arc::clone(&telemetry)),
+        None,
+        None,
+        0,
+        extras,
+    )
+    .await;
+    let session_id = engine.session_id().to_string();
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "查笔记并读取").await;
+
+        // 1. Calling the MCP tool before discovery must fail with ToolNotFound.
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_mcp_inactive",
+                "mcp__mock__read_note",
+                r#"{"name":"x"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (sessions, call_id, output, trigger) =
+            expect_function_output_with_sessions(&mut cmd_rx).await;
+        assert!(sessions.is_empty());
+        assert_eq!(call_id, "call_mcp_inactive");
+        assert!(trigger);
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["code"], "mcp_tool_not_found");
+
+        // 2. Discovery activates the tool and refreshes the session tools.
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_discover",
+                "discover_mcp_tools",
+                r#"{"query":"note","limit":5}"#,
+                Some("resp_2"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_2")).await;
+        let (sessions, call_id, output, trigger) =
+            expect_function_output_with_sessions(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_discover");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["tools"][0]["wire_name"], "mcp__mock__read_note");
+        assert_eq!(output["tools"][0]["server_name"], "mock");
+        assert_eq!(output["active_count"], 1);
+        assert_eq!(sessions.len(), 1, "one UpdateSession after activation");
+        let tool_names: Vec<&str> = sessions[0]
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        assert!(tool_names.contains(&"mcp__mock__read_note"));
+        assert!(tool_names.contains(&"discover_mcp_tools"));
+        assert!(tool_names.contains(&"desktop_click"));
+        assert_eq!(tool_names.len(), 11);
+
+        // 3. The activated tool is now callable and returns structured output.
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_mcp_active",
+                "mcp__mock__read_note",
+                r#"{"name":"hello"}"#,
+                Some("resp_3"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_3")).await;
+        let (sessions, call_id, output, trigger) =
+            expect_function_output_with_sessions(&mut cmd_rx).await;
+        assert!(sessions.is_empty());
+        assert_eq!(call_id, "call_mcp_active");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert!(output["summary"]
+            .as_str()
+            .expect("summary string")
+            .contains("note from read_note"));
+        assert!(output["content"].is_array());
+        assert_eq!(output["structured_content"]["tool"], "read_note");
+
+        send_event(
+            &event_tx,
+            RealtimeEvent::TextDelta {
+                delta: "完成".to_owned(),
+                response_id: Some("resp_4".to_owned()),
+            },
+        )
+        .await;
+        send_event(
+            &event_tx,
+            RealtimeEvent::TextDone {
+                text: "完成".to_owned(),
+                response_id: Some("resp_4".to_owned()),
+            },
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_4")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("查笔记并读取"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server task timed out")
+        .expect("server task failed");
+
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    assert_eq!(
+        client.calls(),
+        vec![("read_note".to_owned(), serde_json::json!({"name": "hello"}))]
+    );
+    assert_eq!(router.lock().await.active_tools().len(), 1);
+    let snapshot = engine.metrics_snapshot();
+    // The inactive call and the active call share the MCP wire name: one
+    // failure (mcp_tool_not_found) plus one success.
+    assert_eq!(snapshot.tool.tools["mcp__mock__read_note"].calls, 2);
+    assert_eq!(snapshot.tool.tools["mcp__mock__read_note"].successes, 1);
+    assert_eq!(snapshot.tool.tools["mcp__mock__read_note"].failures, 1);
+    assert_eq!(snapshot.tool.tools["discover_mcp_tools"].calls, 1);
+    assert_eq!(snapshot.tool.tools["discover_mcp_tools"].successes, 1);
+
+    engine.shutdown().await.expect("shutdown");
+    telemetry.flush();
+    let metrics_path = telemetry
+        .metrics_path()
+        .expect("metrics path")
+        .to_path_buf();
+    let contents = std::fs::read_to_string(&metrics_path).expect("read jsonl");
+    let mut events = Vec::new();
+    for line in contents.lines().filter(|line| !line.trim().is_empty()) {
+        events.push(serde_json::from_str::<Value>(line).expect("valid JSONL line"));
+    }
+    assert!(events.iter().any(|event| {
+        event["event"] == "tool_exec"
+            && event["tool_name"] == "mcp__mock__read_note"
+            && event["success"] == true
+    }));
+    assert!(events.iter().any(|event| {
+        event["event"] == "tool_exec"
+            && event["tool_name"] == "discover_mcp_tools"
+            && event["success"] == true
+    }));
+    assert!(events
+        .iter()
+        .filter(|event| event["event"] == "tool_exec")
+        .all(|event| event["session_id"] == session_id));
+    telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn discover_mcp_tools_without_configured_servers_returns_empty_gracefully() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(saved_controls(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        Arc::clone(&factory),
+        ExecutionMode::Drive,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "有什么外部工具").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_discover_none",
+                "discover_mcp_tools",
+                "{}",
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (sessions, call_id, output, trigger) =
+            expect_function_output_with_sessions(&mut cmd_rx).await;
+        assert!(sessions.is_empty(), "no UpdateSession without MCP servers");
+        assert_eq!(call_id, "call_discover_none");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["tools"], serde_json::json!([]));
+        assert_eq!(output["active_count"], 0);
+        assert!(output["message"]
+            .as_str()
+            .expect("message string")
+            .contains("No external MCP servers configured"));
+        send_event(
+            &event_tx,
+            RealtimeEvent::TextDone {
+                text: "未配置外部工具".to_owned(),
+                response_id: Some("resp_2".to_owned()),
+            },
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("有什么外部工具"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server task timed out")
+        .expect("server task failed");
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn overlay_receives_click_ripple_and_clears_on_abort_and_shutdown() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let overlay = Arc::new(MockOverlay::new(true));
+    let overlay_trait: Arc<dyn OverlayController> = overlay.clone();
+    let (executor, tools) = make_executor_with_overlay(saved_controls(), false, overlay_trait);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let extras = EngineTestExtras {
+        overlay: Some(overlay.clone()),
+        ..Default::default()
+    };
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        Arc::clone(&factory),
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        extras,
+    )
+    .await;
+    assert!(engine.overlay_capture_excluded());
+
+    let tool_finished = Arc::new(AtomicBool::new(false));
+    let tool_finished_server = Arc::clone(&tool_finished);
+    // Keep one event sender alive in the test scope so the realtime channel
+    // stays open after the scripted server task has finished.
+    let _event_tx_keepalive = event_tx.clone();
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "点击保存").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_click_ripple",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (sessions, call_id, output, trigger) =
+            expect_function_output_with_sessions(&mut cmd_rx).await;
+        assert!(sessions.is_empty());
+        assert_eq!(call_id, "call_click_ripple");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["x"], 140);
+        assert_eq!(output["y"], 215);
+        tool_finished_server.store(true, Ordering::SeqCst);
+    });
+
+    let mut turn = Box::pin(engine.handle_user_text("点击保存"));
+    tokio::select! {
+        result = &mut turn => panic!("turn unexpectedly finished before abort: {result:?}"),
+        _ = async {
+            while !tool_finished.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+    // Simulate a physical kill-switch abort while the turn waits for events.
+    factory.current_token().cancel();
+    tokio::time::timeout(Duration::from_secs(5), &mut turn)
+        .await
+        .expect("abort timed out")
+        .expect("aborted turn should finish cleanly");
+    drop(turn);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server task timed out")
+        .expect("server task failed");
+
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    let input_calls = tools.input_calls.lock().expect("input calls lock").clone();
+    assert_eq!(input_calls, vec!["click:140,215,Left".to_owned()]);
+    let commands = overlay.commands();
+    assert!(
+        commands.iter().any(|command| matches!(
+            command,
+            OverlayCommand::ShowClickRipple { point, duration_ms: 450, color }
+                if *point == PhysicalPoint { x: 140, y: 215 }
+                    && *color == OverlayColor::CLICK_RIPPLE_CYAN
+        )),
+        "expected a cyan click ripple at (140,215), got {commands:?}"
+    );
+    assert!(
+        commands.contains(&OverlayCommand::Clear),
+        "abort must clear the overlay, got {commands:?}"
+    );
+    assert_eq!(
+        overlay.shutdowns.load(Ordering::SeqCst),
+        0,
+        "overlay must not be shut down before engine shutdown"
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    assert!(overlay.commands().contains(&OverlayCommand::Clear));
+    assert_eq!(overlay.shutdowns.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn engine_set_mode_and_abort_handle_work_cleanly() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, tools) = make_executor(saved_controls(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let mut engine = start_engine_with(
+        &provider,
+        executor,
+        confirmation,
+        Arc::clone(&factory),
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+    )
+    .await;
+    assert_eq!(engine.mode(), ExecutionMode::Drive);
+    assert!(Arc::ptr_eq(&engine.metrics(), &metrics));
+    assert!(engine.overlay_capture_excluded());
+
+    engine.set_mode(ExecutionMode::Guide);
+    assert_eq!(engine.mode(), ExecutionMode::Guide);
+
+    // Guide mode routes the click into a guide_only reply and never touches input.
+    let _event_tx_keepalive = event_tx.clone();
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "帮我点击保存").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_guide_click",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_guide_click");
+        assert!(trigger);
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["guide_only"], true);
+        send_event(
+            &event_tx,
+            RealtimeEvent::TextDone {
+                text: "请手动点击".to_owned(),
+                response_id: Some("resp_2".to_owned()),
+            },
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_2")).await;
+        cmd_rx
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("帮我点击保存"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    let mut cmd_rx = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server task timed out")
+        .expect("server task failed");
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    assert!(tools.input_calls.lock().expect("input calls").is_empty());
+    assert_eq!(tools.uia_calls.load(Ordering::SeqCst), 0);
+
+    // Hot-switch back to Drive and verify the external abort handle cancels
+    // an in-flight turn cleanly.
+    engine.set_mode(ExecutionMode::Drive);
+    assert_eq!(engine.mode(), ExecutionMode::Drive);
+    let abort = engine.abort_handle();
+    let mut turn = Box::pin(engine.handle_user_text("等待中的回合"));
+    tokio::select! {
+        result = &mut turn => panic!("turn unexpectedly finished before abort: {result:?}"),
+        command = recv_command(&mut cmd_rx) => match command {
+            RealtimeCommand::SendText { text, .. } => assert_eq!(text, "等待中的回合"),
+            other => panic!("expected SendText, got {other:?}"),
+        },
+    }
+    abort.cancel();
+    tokio::time::timeout(Duration::from_secs(5), &mut turn)
+        .await
+        .expect("abort timed out")
+        .expect("aborted turn should finish cleanly");
+    drop(turn);
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn high_risk_mcp_tool_requires_confirmation_and_runs_when_approved() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(saved_controls(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmations: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::clone(&confirmations),
+    });
+    let client = Arc::new(MockMcpClient::new(
+        "mock",
+        &[("delete_note", "Delete a note")],
+    ));
+    let mut router = McpToolRouter::new(16, 32);
+    let status = router.register_client(client.clone(), true).await;
+    assert!(status.connected);
+    let router = Arc::new(tokio::sync::Mutex::new(router));
+    let extras = EngineTestExtras {
+        mcp_router: Some(router),
+        ..Default::default()
+    };
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        extras,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "删除笔记").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_mcp_delete",
+                "mcp__mock__delete_note",
+                r#"{"action":"delete note 1"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (sessions, call_id, output, trigger) =
+            expect_function_output_with_sessions(&mut cmd_rx).await;
+        assert!(sessions.is_empty());
+        assert_eq!(call_id, "call_mcp_delete");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert!(output["summary"]
+            .as_str()
+            .expect("summary string")
+            .contains("note from delete_note"));
+        send_event(
+            &event_tx,
+            RealtimeEvent::TextDone {
+                text: "已删除".to_owned(),
+                response_id: Some("resp_2".to_owned()),
+            },
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("删除笔记"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server task timed out")
+        .expect("server task failed");
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    let recorded = confirmations.lock().expect("confirmations lock").clone();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "high-risk MCP call must ask for confirmation"
+    );
+    assert_eq!(recorded[0].0, "mcp__mock__delete_note");
+    assert!(recorded[0].1.contains("delete note 1"));
+    assert_eq!(client.calls().len(), 1);
+    assert_eq!(client.calls()[0].0, "delete_note");
     engine.shutdown().await.expect("shutdown");
 }

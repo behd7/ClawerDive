@@ -1,5 +1,6 @@
 //! Phase 1 core desktop tool definitions and argument parsing.
 
+use dive_mcp::McpToolDescriptor;
 use dive_providers::realtime::{FunctionCallRequest, ToolDefinition};
 use dive_windows::{
     parse_hotkey_tokens, MouseButton, NormalizedPoint, ScrollDirection, VirtualKey,
@@ -81,6 +82,11 @@ pub enum DesktopToolCall {
         query: Option<String>,
         hwnd: Option<isize>,
     },
+    /// Discover and dynamically activate external MCP tools by keyword.
+    DiscoverMcpTools {
+        query: String,
+        limit: usize,
+    },
 }
 
 impl DesktopToolCall {
@@ -96,6 +102,7 @@ impl DesktopToolCall {
             Self::SystemClipboard { .. } => "system_clipboard",
             Self::SystemShell { .. } => "system_shell",
             Self::DesktopFocusWindow { .. } => "desktop_focus_window",
+            Self::DiscoverMcpTools { .. } => "discover_mcp_tools",
         }
     }
 
@@ -130,6 +137,7 @@ impl DesktopToolCall {
             Self::SystemClipboard { action, .. } => Some(action.as_str()),
             Self::SystemShell { command, .. } => Some(command.as_str()),
             Self::DesktopFocusWindow { query, .. } => query.as_deref(),
+            Self::DiscoverMcpTools { .. } => None,
         }
     }
 
@@ -197,6 +205,9 @@ impl DesktopToolCall {
                 "desktop_focus_window action={} query={query:?} hwnd={hwnd:?}",
                 action.as_str()
             ),
+            Self::DiscoverMcpTools { query, limit } => {
+                format!("discover_mcp_tools query={query:?} limit={limit}")
+            }
         };
         truncate_text(&raw, 300)
     }
@@ -392,7 +403,74 @@ pub fn core_tool_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "discover_mcp_tools".to_owned(),
+            description: "Discover and dynamically activate configured external MCP tools by keyword; call with an empty query to list inactive MCP tools. Activated tools become callable by their wire_name."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keyword query matched against tool name, description and server name.",
+                        "default": ""
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 16,
+                        "default": 8,
+                        "description": "Maximum number of matching tools to activate (1..=16)."
+                    }
+                }
+            }),
+        },
     ]
+}
+
+/// Convert active MCP tool descriptors into realtime session tool definitions.
+///
+/// Empty or malformed input schemas fall back to `{"type":"object","properties":{}}`
+/// so Function Calling endpoints always receive a valid schema.
+pub fn mcp_descriptors_to_tool_definitions(
+    descriptors: &[McpToolDescriptor],
+) -> Vec<ToolDefinition> {
+    descriptors
+        .iter()
+        .map(|descriptor| {
+            let description = descriptor.description.trim();
+            let description = if description.is_empty() {
+                format!(
+                    "MCP tool `{}` from server `{}`",
+                    descriptor.tool_name, descriptor.server_name
+                )
+            } else {
+                description.to_owned()
+            };
+            ToolDefinition {
+                name: descriptor.wire_name.clone(),
+                description,
+                parameters: normalized_mcp_schema(&descriptor.input_schema),
+            }
+        })
+        .collect()
+}
+
+fn normalized_mcp_schema(schema: &Value) -> Value {
+    let Some(map) = schema.as_object() else {
+        return json!({"type": "object", "properties": {}});
+    };
+    if map.is_empty() {
+        return json!({"type": "object", "properties": {}});
+    }
+    let mut normalized = map.clone();
+    normalized
+        .entry("type".to_owned())
+        .or_insert_with(|| json!("object"));
+    normalized
+        .entry("properties".to_owned())
+        .or_insert_with(|| json!({}));
+    Value::Object(normalized)
 }
 
 fn parse_object(arguments_json: &str) -> Result<Map<String, Value>, String> {
@@ -674,6 +752,17 @@ pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall,
                 hwnd,
             })
         }
+        "discover_mcp_tools" => {
+            let query = optional_string(&map, "query")?
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_default();
+            let limit = optional_i64(&map, "limit")?.unwrap_or(8);
+            if !(1..=16).contains(&limit) {
+                return Err("`limit` must be between 1 and 16".to_owned());
+            }
+            let limit = usize::try_from(limit).map_err(|_| "`limit` is out of range".to_owned())?;
+            Ok(DesktopToolCall::DiscoverMcpTools { query, limit })
+        }
         other => Err(format!("unsupported tool `{other}`")),
     }
 }
@@ -693,9 +782,9 @@ mod tests {
     }
 
     #[test]
-    fn registers_exactly_nine_core_tools() {
+    fn registers_exactly_ten_core_tools() {
         let definitions = core_tool_definitions();
-        assert_eq!(definitions.len(), 9);
+        assert_eq!(definitions.len(), 10);
         let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(
             names,
@@ -708,7 +797,8 @@ mod tests {
                 "system_open_app",
                 "system_clipboard",
                 "system_shell",
-                "desktop_focus_window"
+                "desktop_focus_window",
+                "discover_mcp_tools"
             ]
         );
         assert!(definitions
@@ -989,5 +1079,84 @@ mod tests {
                 "invalid image_xy must be rejected: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn parses_discover_mcp_tools_with_defaults_and_limits() {
+        let defaulted =
+            parse_tool_call(&request("discover_mcp_tools", "{}")).expect("defaults parse");
+        assert_eq!(defaulted.tool_name(), "discover_mcp_tools");
+        assert_eq!(defaulted.classification_target(), None);
+        assert!(!defaulted.press_enter());
+        assert_eq!(defaulted.hotkey_combo(), None);
+        assert!(defaulted.summary().contains("discover_mcp_tools"));
+        match defaulted {
+            DesktopToolCall::DiscoverMcpTools { query, limit } => {
+                assert_eq!(query, "");
+                assert_eq!(limit, 8);
+            }
+            other => panic!("unexpected call: {other:?}"),
+        }
+
+        let explicit = parse_tool_call(&request(
+            "discover_mcp_tools",
+            r#"{"query":"  read note  ","limit":3}"#,
+        ))
+        .expect("explicit values parse");
+        match explicit {
+            DesktopToolCall::DiscoverMcpTools { query, limit } => {
+                assert_eq!(query, "read note");
+                assert_eq!(limit, 3);
+            }
+            other => panic!("unexpected call: {other:?}"),
+        }
+
+        for invalid in [
+            r#"{"limit":0}"#,
+            r#"{"limit":17}"#,
+            r#"{"limit":-1}"#,
+            r#"{"query":5}"#,
+        ] {
+            assert!(
+                parse_tool_call(&request("discover_mcp_tools", invalid)).is_err(),
+                "invalid discover_mcp_tools args must be rejected: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn converts_mcp_descriptors_to_tool_definitions_with_schema_fallback() {
+        let descriptors = vec![
+            McpToolDescriptor {
+                server_name: "notes".to_owned(),
+                tool_name: "read_note".to_owned(),
+                wire_name: "mcp__notes__read_note".to_owned(),
+                description: "Read a note".to_owned(),
+                input_schema: json!({"type": "object", "properties": {"name": {"type": "string"}}}),
+                pinned: true,
+            },
+            McpToolDescriptor {
+                server_name: "notes".to_owned(),
+                tool_name: "ping".to_owned(),
+                wire_name: "mcp__notes__ping".to_owned(),
+                description: "  ".to_owned(),
+                input_schema: json!(null),
+                pinned: false,
+            },
+        ];
+        let definitions = mcp_descriptors_to_tool_definitions(&descriptors);
+        assert_eq!(definitions.len(), 2);
+        assert_eq!(definitions[0].name, "mcp__notes__read_note");
+        assert_eq!(definitions[0].description, "Read a note");
+        assert_eq!(
+            definitions[0].parameters["properties"]["name"]["type"],
+            "string"
+        );
+        assert_eq!(definitions[1].name, "mcp__notes__ping");
+        assert!(definitions[1].description.contains("ping"));
+        assert_eq!(
+            definitions[1].parameters,
+            json!({"type": "object", "properties": {}})
+        );
     }
 }

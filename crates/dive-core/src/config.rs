@@ -199,6 +199,25 @@ impl AppConfig {
         path: impl AsRef<Path>,
         realtime_provider_override: Option<&str>,
     ) -> Result<(Self, Option<PathBuf>), CoreError> {
+        Self::load_from_file_with_secret_lookup(path, realtime_provider_override, |_| None)
+    }
+
+    /// Load a configuration file resolving `${VAR}` placeholders with the
+    /// priority **process environment > `.env` file > `fallback_lookup`**.
+    ///
+    /// `fallback_lookup` lets Windows callers plug in the DPAPI-encrypted
+    /// secret vault without changing the `.env` workflow: it is only consulted
+    /// when neither the process environment nor the discovered `.env` file
+    /// defines the variable. Active-provider placeholders remain mandatory
+    /// and inactive providers keep unresolved placeholders as before.
+    pub fn load_from_file_with_secret_lookup<F>(
+        path: impl AsRef<Path>,
+        realtime_provider_override: Option<&str>,
+        fallback_lookup: F,
+    ) -> Result<(Self, Option<PathBuf>), CoreError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let path = path.as_ref();
         let contents = std::fs::read_to_string(path).map_err(|source| CoreError::ConfigRead {
             path: path.to_path_buf(),
@@ -231,6 +250,7 @@ impl AppConfig {
                 std::env::var(name)
                     .ok()
                     .or_else(|| dotenv.get(name).cloned())
+                    .or_else(|| fallback_lookup(name))
             },
         )?;
         Ok((config, dotenv_path))
@@ -1032,6 +1052,111 @@ privacy_window_patterns = []
             config.realtime.providers["dashscope"].api_key.expose(),
             "from-dotenv"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_lookup_fallback_priority_is_env_over_dotenv_over_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "clawerdive-secret-lookup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let config_path = dir.join("config.toml");
+        let env_path = dir.join(".env");
+
+        // Unique variable names so parallel tests cannot interfere.
+        const ENV_ONLY: &str = "CLAWERDIVE_P3B_SECRET_ENV_ONLY";
+        const FALLBACK_ONLY: &str = "CLAWERDIVE_P3B_SECRET_FALLBACK_ONLY";
+        const DOTENV_WINS: &str = "CLAWERDIVE_P3B_SECRET_DOTENV_WINS";
+        const ENV_WINS: &str = "CLAWERDIVE_P3B_SECRET_ENV_WINS";
+        for name in [ENV_ONLY, FALLBACK_ONLY, DOTENV_WINS, ENV_WINS] {
+            std::env::remove_var(name);
+        }
+
+        std::fs::write(
+            &env_path,
+            format!("{DOTENV_WINS}=from-dotenv\n{ENV_WINS}=from-dotenv\n"),
+        )
+        .expect("write .env");
+        let base = sample_config().replace("sk-123", "${SECRET_TOKEN}");
+        std::fs::write(&config_path, &base).expect("write config");
+
+        let fallback = |name: &str| match name {
+            "SECRET_TOKEN" => Some("from-fallback".to_owned()),
+            _ => None,
+        };
+
+        // 1. No process env and no .env entry for SECRET_TOKEN -> fallback wins.
+        let (config, loaded_env) =
+            AppConfig::load_from_file_with_secret_lookup(&config_path, None, fallback)
+                .expect("fallback lookup should satisfy the placeholder");
+        assert_eq!(loaded_env.as_deref(), Some(env_path.as_path()));
+        assert_eq!(
+            config.realtime.providers["dashscope"].api_key.expose(),
+            "from-fallback"
+        );
+
+        // 2. .env entry present -> .env wins over the fallback.
+        std::fs::write(
+            &config_path,
+            base.replace("${SECRET_TOKEN}", &format!("${{{DOTENV_WINS}}}")),
+        )
+        .expect("write config with dotenv var");
+        let (config, _) =
+            AppConfig::load_from_file_with_secret_lookup(&config_path, None, |name| match name {
+                DOTENV_WINS => Some("from-fallback".to_owned()),
+                _ => None,
+            })
+            .expect("dotenv should win over fallback");
+        assert_eq!(
+            config.realtime.providers["dashscope"].api_key.expose(),
+            "from-dotenv"
+        );
+
+        // 3. Process env present -> process env wins over both .env and fallback.
+        std::env::set_var(ENV_WINS, "from-process-env");
+        std::fs::write(
+            &config_path,
+            base.replace("${SECRET_TOKEN}", &format!("${{{ENV_WINS}}}")),
+        )
+        .expect("write config with process env var");
+        let (config, _) =
+            AppConfig::load_from_file_with_secret_lookup(&config_path, None, |name| match name {
+                ENV_WINS => Some("from-fallback".to_owned()),
+                _ => None,
+            })
+            .expect("process env should win over dotenv and fallback");
+        assert_eq!(
+            config.realtime.providers["dashscope"].api_key.expose(),
+            "from-process-env"
+        );
+
+        // 4. Process env alone satisfies the placeholder without any fallback.
+        std::fs::write(
+            &config_path,
+            base.replace("${SECRET_TOKEN}", &format!("${{{ENV_ONLY}}}")),
+        )
+        .expect("write config with env-only var");
+        let error = AppConfig::load_from_file_with_secret_lookup(&config_path, None, |_| None)
+            .expect_err("missing var must still fail without any lookup source");
+        match error {
+            CoreError::MissingEnvVar(name) => assert_eq!(name, ENV_ONLY),
+            other => panic!("unexpected error: {other}"),
+        }
+        std::env::set_var(ENV_ONLY, "from-env-only");
+        let (config, _) =
+            AppConfig::load_from_file_with_secret_lookup(&config_path, None, |_| None)
+                .expect("process env resolves alone");
+        assert_eq!(
+            config.realtime.providers["dashscope"].api_key.expose(),
+            "from-env-only"
+        );
+
+        for name in [ENV_ONLY, FALLBACK_ONLY, DOTENV_WINS, ENV_WINS] {
+            std::env::remove_var(name);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

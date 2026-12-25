@@ -11,6 +11,7 @@ use dive_core::logging::init_logging_with_counter;
 use dive_core::metrics::MetricsRegistry;
 use dive_core::secret::LogRedactor;
 use dive_core::telemetry::TelemetryWriter;
+use dive_mcp::{McpServersFile, McpToolRouter, DEFAULT_MAX_PINNED_TOOLS};
 use dive_providers::grounding::GroundingProvider;
 use dive_providers::realtime::{
     RealtimeModality, RealtimeProvider, RealtimeSessionConfig, WireTraceSink,
@@ -38,10 +39,49 @@ pub struct RunCliOptions {
     pub trace_wire: bool,
 }
 
+/// Result of loading the application configuration from disk.
+pub struct LoadedAppConfig {
+    pub path: PathBuf,
+    pub dotenv_path: Option<PathBuf>,
+    pub config: AppConfig,
+}
+
+/// Load the app configuration, resolving `${VAR}` placeholders from process
+/// environment > `.env` > Windows DPAPI secret vault (as a quiet fallback).
+///
+/// The DPAPI vault is only consulted for variables neither the process
+/// environment nor `.env` defines; a missing or unreadable vault quietly
+/// falls back to `None`. Shared by the CLI and the Phase 3C desktop UI.
+pub fn load_app_config_with_dpapi(
+    config_path: Option<&str>,
+    provider_override: Option<&str>,
+) -> Result<LoadedAppConfig> {
+    let path = match config_path {
+        Some(path) => PathBuf::from(path),
+        None => AppConfig::discover_config_path().ok_or_else(|| {
+            anyhow!(
+                "no configuration file found (looked for ./config.local.toml, %APPDATA%\\ClawerDive\\config.toml, ./config.example.toml)"
+            )
+        })?,
+    };
+    #[cfg(target_os = "windows")]
+    let fallback = crate::runtime::win_adapter::dpapi_secret_lookup();
+    #[cfg(not(target_os = "windows"))]
+    let fallback = |_: &str| -> Option<String> { None };
+    let (config, dotenv_path) =
+        AppConfig::load_from_file_with_secret_lookup(&path, provider_override, fallback)
+            .with_context(|| format!("failed to load config `{}`", path.display()))?;
+    Ok(LoadedAppConfig {
+        path,
+        dotenv_path,
+        config,
+    })
+}
+
 fn build_system_prompt(confirm_high_risk: bool) -> String {
     let mut prompt = String::from(
         "\
-你是 ClawerDive，一个运行在 Windows 桌面上的实时多模态助手。你可以看到当前屏幕画面，并可使用 9 个桌面工具：desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、desktop_focus_window、system_open_app、system_clipboard、system_shell。\
+你是 ClawerDive，一个运行在 Windows 桌面上的实时多模态助手。你可以看到当前屏幕画面，并可使用 10 个桌面工具：desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、desktop_focus_window、system_open_app、system_clipboard、system_shell、discover_mcp_tools。\
 工作原则：\
 1. 截图消息会附带当前图片的真实像素尺寸（如 1280x800）；使用 desktop_click 坐标点击时直接填写截图上的像素坐标 image_xy: [x, y]，不要自行换算成 [0, 1000]。\
 2. 点击重要控件（尤其是“发送”、联系人、确认/删除按钮）时，同时提供语义 target 和精确 image_xy，以发挥精准定位与安全确认。\
@@ -151,29 +191,11 @@ fn parse_mode(raw: &str) -> Option<ExecutionMode> {
 
 #[cfg(target_os = "windows")]
 async fn run_async(options: RunCliOptions) -> Result<()> {
-    let (config_path, dotenv_loaded, config) = match &options.config_path {
-        Some(path) => {
-            let (config, dotenv) = AppConfig::load_from_file_with_dotenv_and_provider(
-                path,
-                options.provider.as_deref(),
-            )
-            .with_context(|| format!("failed to load config `{path}`"))?;
-            (PathBuf::from(path), dotenv, config)
-        }
-        None => {
-            let path = AppConfig::discover_config_path().ok_or_else(|| {
-                anyhow!(
-                    "no configuration file found (looked for ./config.local.toml, %APPDATA%\\ClawerDive\\config.toml, ./config.example.toml)"
-                )
-            })?;
-            let (config, dotenv) = AppConfig::load_from_file_with_dotenv_and_provider(
-                &path,
-                options.provider.as_deref(),
-            )
-            .with_context(|| format!("failed to load config `{}`", path.display()))?;
-            (path, dotenv, config)
-        }
-    };
+    let loaded =
+        load_app_config_with_dpapi(options.config_path.as_deref(), options.provider.as_deref())?;
+    let config_path = loaded.path;
+    let dotenv_loaded = loaded.dotenv_path;
+    let config = loaded.config;
     let provider_name = options
         .provider
         .clone()
@@ -271,6 +293,34 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         PrivacyFilter::from_patterns(&config.safety.privacy_window_patterns)
             .context("invalid privacy_window_patterns in configuration")?,
     );
+    // Optional external MCP servers: auto-discovered, failures tolerated per
+    // server by the router, and skipped entirely when no config file exists.
+    let (mcp_router, mcp_summary) = match McpServersFile::discover_config_path() {
+        Some(path) => match McpServersFile::load_from_file(&path) {
+            Ok(file) => {
+                let router = McpToolRouter::connect_all(&file, DEFAULT_MAX_PINNED_TOOLS).await;
+                let statuses = router.statuses();
+                let connected = statuses.iter().filter(|status| status.connected).count();
+                let total = statuses.len();
+                let active = router.active_tools().len();
+                (
+                    Some(Arc::new(tokio::sync::Mutex::new(router))),
+                    Some(format!(
+                        "  mcp_servers: {connected}/{total} (active_tools={active})"
+                    )),
+                )
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "failed to load MCP server config; MCP servers disabled"
+                );
+                (None, None)
+            }
+        },
+        None => (None, None),
+    };
 
     out_line("ClawerDive CLI starting");
     out_line(&format!("  config: {}", config_path.display()));
@@ -308,6 +358,9 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
             "text+audio"
         }
     ));
+    if let Some(summary) = &mcp_summary {
+        out_line(summary);
+    }
 
     let parts = crate::runtime::win_adapter::build_runtime_parts(
         &config,
@@ -357,6 +410,8 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         privacy_filter: Some(privacy_filter),
         capture_signals: parts.capture_signals,
         stream_max_width: config.capture.stream_max_width,
+        mcp_router,
+        overlay: parts.overlay,
     };
     let engine_options = EngineOptions {
         mode: config.general.mode,
@@ -381,6 +436,10 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
     .context("failed to start session engine")?;
 
     out_line(&format!("  session_id: {}", engine.session_id()));
+    out_line(&format!(
+        "  overlay_capture_excluded: {}",
+        engine.overlay_capture_excluded()
+    ));
     out_line(&format!(
         "  log_file: {}",
         logging_guard.log_path().display()
@@ -604,6 +663,7 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
 
     event_shutdown.cancel();
     let _ = event_task.await;
+    let engine_metrics = engine.metrics();
     let shutdown_result = engine.shutdown().await;
     if let Some(guard) = capture_guard.as_mut() {
         if let Err(error) = guard.stop() {
@@ -613,7 +673,7 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
     stdin_handle.abort();
     shutdown_result.context("failed to shut down session engine")?;
     telemetry.flush();
-    let summary = metrics.snapshot();
+    let summary = engine_metrics.snapshot();
     out_line("");
     out_line(&summary.format_exit_summary());
     out_line(&format!("log_file: {}", logging_guard.log_path().display()));

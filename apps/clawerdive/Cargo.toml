@@ -16,6 +16,10 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "signal"] }
 tracing.workspace = true
 tokio-util.workspace = true
+eframe.workspace = true
+global-hotkey.workspace = true
+muda.workspace = true
+tray-icon.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

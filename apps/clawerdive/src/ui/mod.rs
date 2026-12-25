@@ -1,0 +1,319 @@
+//! Pure-Rust desktop UI shell: tray icon, global hotkey, floating status
+//! capsule and settings panel. All runtime coupling goes through bounded
+//! channels defined in [`bridge`].
+
+pub mod bridge;
+pub mod capsule;
+pub mod fonts;
+pub mod hotkey;
+pub mod settings;
+pub mod tray;
+
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use eframe::egui;
+
+use crate::ui::bridge::{
+    preview_launch_config, MockUiBackend, UiCommand, UiLaunchConfig, UiUpdate,
+};
+use crate::ui::capsule::{desired_height, show_capsule, UiAppState};
+use crate::ui::fonts::configure_cjk_fonts;
+use crate::ui::hotkey::GlobalHotkeyHandle;
+use crate::ui::settings::clear_secret_input_buffer;
+use crate::ui::tray::{TrayAction, TrayHandle};
+
+const WINDOW_WIDTH: f32 = 540.0;
+const BASE_HEIGHT: f32 = 58.0;
+const MAX_HEIGHT: f32 = 900.0;
+
+/// Native eframe application hosting the capsule, settings and tray/hotkey
+/// event polling.
+pub struct DesktopUiApp {
+    state: UiAppState,
+    cmd_tx: SyncSender<UiCommand>,
+    update_rx: Receiver<UiUpdate>,
+    hotkey: Option<GlobalHotkeyHandle>,
+    tray: Option<TrayHandle>,
+    ctx: egui::Context,
+    animated_height: f32,
+    shutdown_sent: bool,
+}
+
+impl DesktopUiApp {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        config: UiLaunchConfig,
+        cmd_tx: SyncSender<UiCommand>,
+        update_rx: Receiver<UiUpdate>,
+    ) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let font_loaded = configure_cjk_fonts(&ctx);
+        tracing::info!(font_loaded, "desktop UI fonts configured");
+        let mut visuals = egui::Visuals::dark();
+        visuals.override_text_color = Some(egui::Color32::from_rgb(232, 237, 246));
+        visuals.panel_fill = egui::Color32::TRANSPARENT;
+        visuals.window_fill = egui::Color32::TRANSPARENT;
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgba_unmultiplied(90, 150, 255, 55);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgba_unmultiplied(90, 150, 255, 90);
+        visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(70, 140, 240, 110);
+        ctx.set_visuals(visuals);
+
+        let hotkey_spec = config.hotkey_toggle.clone();
+        let mut state = UiAppState::new(config);
+        let hotkey = GlobalHotkeyHandle::register(&hotkey_spec);
+        state.hotkey_status = hotkey.status().to_owned();
+        if let Some(parsed) = hotkey.parsed() {
+            state.hotkey_status = format!("{} · {}", state.hotkey_status, parsed.to_spec_string());
+        }
+        state.hotkey_registered = hotkey.is_registered();
+        if !hotkey.is_registered() {
+            tracing::warn!(status = %hotkey.status(), "global hotkey unavailable; continuing without it");
+        }
+        let tray = match TrayHandle::new() {
+            Ok(tray) => {
+                tracing::info!(
+                    toggle_item = %tray.menu_ids().toggle_capsule.0,
+                    "system tray initialized"
+                );
+                Some(tray)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "system tray unavailable; continuing without it");
+                None
+            }
+        };
+        Self {
+            state,
+            cmd_tx,
+            update_rx,
+            hotkey: Some(hotkey),
+            tray,
+            ctx,
+            animated_height: BASE_HEIGHT,
+            shutdown_sent: false,
+        }
+    }
+
+    fn set_capsule_visible(&mut self, visible: bool, ctx: &egui::Context) {
+        self.state.capsule_visible = visible;
+        if !visible {
+            clear_secret_input_buffer(ctx);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+        if visible {
+            ctx.request_repaint();
+        }
+    }
+
+    fn toggle_capsule(&mut self, ctx: &egui::Context) {
+        let next = !self.state.capsule_visible;
+        self.set_capsule_visible(next, ctx);
+    }
+
+    fn request_exit(&mut self, ctx: &egui::Context) {
+        if !self.shutdown_sent {
+            self.state.send_shutdown(&self.cmd_tx);
+            self.shutdown_sent = true;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn handle_tray_action(&mut self, action: TrayAction, ctx: &egui::Context) {
+        match action {
+            TrayAction::ToggleCapsule => self.toggle_capsule(ctx),
+            TrayAction::OpenSettings => {
+                self.state.show_settings = true;
+                self.set_capsule_visible(true, ctx);
+            }
+            TrayAction::SetMode(mode) => {
+                let _ = self.state.switch_mode(mode, &self.cmd_tx);
+            }
+            TrayAction::EmergencyStop => {
+                let _ = self.state.request_abort(&self.cmd_tx);
+            }
+            TrayAction::Quit => self.request_exit(ctx),
+        }
+    }
+
+    fn poll_external_events(&mut self, ctx: &egui::Context) {
+        let mut show_for_confirmation = false;
+        for _ in 0..128 {
+            match self.update_rx.try_recv() {
+                Ok(update) => {
+                    if matches!(update, UiUpdate::ConfirmationRequested { .. }) {
+                        show_for_confirmation = true;
+                    }
+                    self.state.apply_update(update);
+                }
+                Err(_) => break,
+            }
+        }
+        if show_for_confirmation && !self.state.capsule_visible {
+            self.set_capsule_visible(true, ctx);
+        }
+        if self
+            .hotkey
+            .as_ref()
+            .map(|hotkey| hotkey.poll_pressed())
+            .unwrap_or(false)
+        {
+            self.toggle_capsule(ctx);
+        }
+        let mut tray_actions = Vec::new();
+        if let Some(tray) = self.tray.as_ref() {
+            while let Some(action) = tray.poll_tray_action() {
+                tray_actions.push(action);
+                if tray_actions.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        for action in tray_actions {
+            self.handle_tray_action(action, ctx);
+        }
+    }
+
+    fn update_animated_height(&mut self, ctx: &egui::Context) -> bool {
+        let target = desired_height(&self.state).clamp(BASE_HEIGHT, MAX_HEIGHT);
+        let delta = target - self.animated_height;
+        if delta.abs() <= 0.5 {
+            if (self.animated_height - target).abs() > 0.01 {
+                self.animated_height = target;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    WINDOW_WIDTH,
+                    self.animated_height,
+                )));
+            }
+            return false;
+        }
+        self.animated_height += delta * 0.35;
+        if (target - self.animated_height).abs() < 0.5 {
+            self.animated_height = target;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            WINDOW_WIDTH,
+            self.animated_height.max(BASE_HEIGHT),
+        )));
+        true
+    }
+}
+
+impl eframe::App for DesktopUiApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_external_events(ctx);
+        if !self.state.capsule_visible {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            return;
+        }
+
+        let panel = egui::Frame::new()
+            .fill(egui::Color32::from_rgba_unmultiplied(15, 17, 26, 242))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgba_unmultiplied(120, 180, 255, 72),
+            ))
+            .corner_radius(18.0)
+            .inner_margin(egui::Margin::symmetric(10, 4))
+            .outer_margin(egui::Margin::symmetric(4, 4));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                panel.show(ui, |ui| {
+                    show_capsule(&mut self.state, ui, &self.cmd_tx);
+                });
+            });
+
+        let animating = self.update_animated_height(ctx);
+        let active = animating
+            || self.state.is_busy()
+            || self.state.privacy_paused
+            || self.state.pending_confirmation.is_some()
+            || !self.state.streaming_reply.is_empty();
+        ctx.request_repaint_after(Duration::from_millis(if active { 40 } else { 120 }));
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+impl Drop for DesktopUiApp {
+    fn drop(&mut self) {
+        if !self.shutdown_sent {
+            self.state.send_shutdown(&self.cmd_tx);
+            self.shutdown_sent = true;
+        }
+        if let Some(hotkey) = self.hotkey.as_mut() {
+            hotkey.unregister();
+        }
+        clear_secret_input_buffer(&self.ctx);
+    }
+}
+
+/// Launch the desktop UI against bounded runtime channels. This entry point
+/// stays decoupled from `SessionEngine` so Phase 3C can wire a real backend.
+pub fn run_desktop_ui(
+    config: UiLaunchConfig,
+    cmd_tx: SyncSender<UiCommand>,
+    update_rx: Receiver<UiUpdate>,
+) -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([WINDOW_WIDTH, BASE_HEIGHT])
+            .with_min_inner_size([520.0, BASE_HEIGHT])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_title("ClawerDive"),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "ClawerDive",
+        options,
+        Box::new(move |cc| Ok(Box::new(DesktopUiApp::new(cc, config, cmd_tx, update_rx)))),
+    )
+    .map_err(|error| anyhow!("desktop UI failed to start: {error}"))
+}
+
+/// Offline visual preview entry for `--ui-preview` (zero API/desktop actions).
+pub fn run_preview_ui() -> Result<()> {
+    let config = preview_launch_config();
+    let (backend, channels) = MockUiBackend::new();
+    let worker = backend
+        .spawn_preview()
+        .map_err(|error| anyhow!("failed to spawn preview backend: {error}"))?;
+    let result = run_desktop_ui(config, channels.command_tx, channels.update_rx);
+    // The UI drops its command sender on exit, causing the bounded preview
+    // worker to disconnect and exit promptly.
+    let _ = worker.join();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_entry_configuration_is_offline_and_bounded() {
+        let config = preview_launch_config();
+        let (backend, channels) = MockUiBackend::new();
+        assert!(channels
+            .command_tx
+            .try_send(UiCommand::RefreshStats)
+            .is_ok());
+        assert_eq!(backend.try_recv_command(), Some(UiCommand::RefreshStats));
+        assert!(config.overlay_capture_excluded);
+        assert_eq!(config.active_realtime, "opencode_go");
+    }
+
+    #[test]
+    fn base_dimensions_match_compact_capsule_spec() {
+        assert!((WINDOW_WIDTH - 540.0).abs() < f32::EPSILON);
+        assert!((BASE_HEIGHT - 58.0).abs() < f32::EPSILON);
+    }
+}

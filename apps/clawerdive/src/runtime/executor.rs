@@ -13,8 +13,9 @@ use dive_providers::BoxFuture;
 use dive_windows::coords::normalized_to_physical;
 use dive_windows::{
     clamp_point_to_monitor, match_uia_control, ClipboardProvider, InputController, MonitorRect,
-    MouseButton, NormalizedPoint, PhysicalPoint, UiaControlSnapshot, UiaMatchKind, UiaProvider,
-    VirtualKey, WindowInfo, WindowManager, WindowsError, DEFAULT_UIA_CONFIDENCE_THRESHOLD,
+    MouseButton, NormalizedPoint, OverlayColor, OverlayCommand, OverlayController, PhysicalPoint,
+    UiaControlSnapshot, UiaMatchKind, UiaProvider, VirtualKey, WindowInfo, WindowManager,
+    WindowsError, DEFAULT_UIA_CONFIDENCE_THRESHOLD,
 };
 use serde_json::{json, Value};
 
@@ -23,6 +24,8 @@ use super::tools::{ClipboardAction, DesktopToolCall, WindowFocusAction};
 const UIA_TARGET_LOOKUP_LIMIT: usize = 150;
 const APPROX_COORD_SCALE: f64 = 1000.0;
 const MAX_SHELL_OUTPUT_CHARS: usize = 4000;
+/// Duration of one click ripple shown by the overlay.
+const CLICK_RIPPLE_DURATION_MS: u64 = 450;
 
 /// Output of a synchronous system tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +139,7 @@ pub struct DesktopToolExecutor {
     clipboard: Arc<dyn ClipboardProvider + Send + Sync>,
     system: Arc<dyn SystemToolRunner + Send + Sync>,
     window_manager: Arc<dyn WindowManager>,
+    overlay: Option<Arc<dyn OverlayController>>,
     monitor: MonitorRect,
     dry_run: bool,
 }
@@ -155,6 +159,7 @@ impl DesktopToolExecutor {
             clipboard,
             system,
             window_manager: Arc::new(UnsupportedWindowManager),
+            overlay: None,
             monitor,
             dry_run,
         }
@@ -164,6 +169,28 @@ impl DesktopToolExecutor {
     pub fn with_window_manager(mut self, window_manager: Arc<dyn WindowManager>) -> Self {
         self.window_manager = window_manager;
         self
+    }
+
+    /// Inject an optional Direct2D overlay controller for click ripples.
+    pub fn with_overlay(mut self, overlay: Arc<dyn OverlayController>) -> Self {
+        self.overlay = Some(overlay);
+        self
+    }
+
+    /// Send a non-blocking click ripple to the overlay; failures are logged at
+    /// debug level and must never interrupt the desktop action.
+    fn emit_click_ripple(&self, point: PhysicalPoint) {
+        let Some(overlay) = &self.overlay else {
+            return;
+        };
+        let command = OverlayCommand::ShowClickRipple {
+            point,
+            duration_ms: CLICK_RIPPLE_DURATION_MS,
+            color: OverlayColor::CLICK_RIPPLE_CYAN,
+        };
+        if let Err(error) = overlay.send(command) {
+            tracing::debug!(%error, "overlay click ripple command failed");
+        }
     }
 
     /// Physical monitor rectangle used for coordinate conversion.
@@ -454,6 +481,7 @@ impl DesktopToolExecutor {
                     )
                     .await?;
                 let button = *button;
+                self.emit_click_ripple(point);
                 self.run_input(move |input| input.click(point, button))
                     .await
                     .map_err(|error| map_windows_error("desktop_click failed", error))?;
@@ -485,6 +513,9 @@ impl DesktopToolExecutor {
                 } else {
                     None
                 };
+                if let Some(point) = point {
+                    self.emit_click_ripple(point);
+                }
                 let text_owned = text.clone();
                 let press_enter = *press_enter;
                 let clear_first = *clear_first;
@@ -543,6 +574,9 @@ impl DesktopToolExecutor {
                 };
                 let direction = *direction;
                 let amount = *amount;
+                if let Some(point) = point {
+                    self.emit_click_ripple(point);
+                }
                 self.run_input(move |input| input.scroll(direction, amount, point))
                     .await
                     .map_err(|error| map_windows_error("desktop_scroll failed", error))?;
@@ -651,6 +685,11 @@ impl DesktopToolExecutor {
                 })?;
                 result.map_err(|error| map_windows_error("desktop_focus_window failed", error))
             }
+            DesktopToolCall::DiscoverMcpTools { .. } => Err((
+                "unsupported".to_owned(),
+                "discover_mcp_tools is handled by the session engine, not the desktop executor"
+                    .to_owned(),
+            )),
             DesktopToolCall::SystemShell { command, cwd } => {
                 let system = Arc::clone(&self.system);
                 let command_owned = command.clone();
@@ -825,9 +864,9 @@ pub fn is_write_like(call: &DesktopToolCall) -> bool {
         | DesktopToolCall::SystemOpenApp { .. }
         | DesktopToolCall::SystemShell { .. } => true,
         DesktopToolCall::SystemClipboard { action, .. } => *action == ClipboardAction::Write,
-        DesktopToolCall::DesktopInspectUi { .. } | DesktopToolCall::DesktopFocusWindow { .. } => {
-            false
-        }
+        DesktopToolCall::DesktopInspectUi { .. }
+        | DesktopToolCall::DesktopFocusWindow { .. }
+        | DesktopToolCall::DiscoverMcpTools { .. } => false,
     }
 }
 

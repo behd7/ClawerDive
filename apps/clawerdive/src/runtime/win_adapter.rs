@@ -25,7 +25,9 @@ use dive_windows::win32::hook::Win32KillSwitch;
 use dive_windows::win32::input::Win32InputController;
 use dive_windows::win32::uia::Win32UiaProvider;
 use dive_windows::win32::window::Win32WindowManager;
-use dive_windows::{MonitorRect, WindowsError};
+use dive_windows::{
+    MonitorRect, NoopOverlayController, OverlayController, Win32Overlay, WindowsError,
+};
 use tokio_util::sync::CancellationToken;
 use windows::core::PCWSTR;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -416,6 +418,51 @@ pub struct WindowsRuntimeParts {
     pub force_encode: Option<Arc<AtomicBool>>,
     pub capture_signals: Option<CaptureSignals>,
     pub high_res_frame: Option<Arc<dyn HighResFrameSource>>,
+    /// Overlay controller (Direct2D overlay when available, otherwise a no-op).
+    pub overlay: Option<Arc<dyn OverlayController>>,
+}
+
+/// Try to start the Direct2D overlay; fall back to a no-op controller when no
+/// desktop session is available or capture exclusion cannot be guaranteed.
+fn start_overlay_controller() -> Arc<dyn OverlayController> {
+    match Win32Overlay::start() {
+        Ok(overlay) => {
+            if overlay.is_capture_excluded() {
+                Arc::new(overlay)
+            } else {
+                tracing::warn!(
+                    "Direct2D overlay is not capture-excluded; falling back to no-op overlay"
+                );
+                overlay.shutdown();
+                Arc::new(NoopOverlayController)
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Direct2D overlay unavailable; falling back to no-op overlay");
+            Arc::new(NoopOverlayController)
+        }
+    }
+}
+
+/// Fallback secret lookup backed by the Windows DPAPI vault at
+/// `%APPDATA%\ClawerDive\secrets.json`. Missing vault files or unreadable
+/// entries quietly resolve to `None` so `.env` loading keeps working.
+pub fn dpapi_secret_lookup() -> impl Fn(&str) -> Option<String> + Send + Sync {
+    use dive_windows::dpapi::EncryptedSecretVault;
+    use dive_windows::Win32DpapiProtector;
+    let vault = EncryptedSecretVault::default_vault_path()
+        .filter(|path| path.is_file())
+        .map(|path| EncryptedSecretVault::new(path, Arc::new(Win32DpapiProtector::new())));
+    move |name: &str| match vault.as_ref() {
+        Some(vault) => match vault.get(name) {
+            Ok(secret) => secret,
+            Err(error) => {
+                tracing::debug!(%error, "DPAPI secret lookup failed; ignoring entry");
+                None
+            }
+        },
+        None => None,
+    }
 }
 
 type CapturePipelineParts = (
@@ -513,6 +560,7 @@ pub fn build_runtime_parts(
             }
         }
     };
+    let overlay_controller = start_overlay_controller();
     let executor = Arc::new(
         DesktopToolExecutor::new(
             Box::new(Win32InputController::new()),
@@ -522,7 +570,8 @@ pub fn build_runtime_parts(
             monitor,
             dry_run,
         )
-        .with_window_manager(Arc::new(Win32WindowManager)),
+        .with_window_manager(Arc::new(Win32WindowManager))
+        .with_overlay(Arc::clone(&overlay_controller)),
     );
     let kill_config = KillSwitchConfig {
         mouse_override_px: config.safety.mouse_override_px,
@@ -551,6 +600,7 @@ pub fn build_runtime_parts(
         force_encode,
         capture_signals,
         high_res_frame,
+        overlay: Some(overlay_controller),
     })
 }
 

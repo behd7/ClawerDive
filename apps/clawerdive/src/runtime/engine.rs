@@ -18,6 +18,7 @@ use dive_core::metrics::{LocalizationSource, MetricsRegistry, MetricsSnapshot};
 use dive_core::secret::{format_sensitive_text, LogRedactor};
 use dive_core::state::{SessionState, SessionStateMachine};
 use dive_core::telemetry::{now_epoch_ms, SessionId, TelemetryWriter, TurnId, TurnIdGenerator};
+use dive_mcp::McpError;
 use dive_providers::grounding::{GroundingProvider, GroundingRequest};
 use dive_providers::realtime::{
     FunctionCallOutput, FunctionCallRequest, RealtimeEvent, RealtimeEventStream, RealtimeProvider,
@@ -29,7 +30,8 @@ use dive_safety::{
 };
 use dive_windows::coords::normalized_to_physical;
 use dive_windows::{
-    clamp_point_to_monitor, NormalizedPoint as WindowsNormalizedPoint, PhysicalPoint,
+    clamp_point_to_monitor, MonitorRect, NormalizedPoint as WindowsNormalizedPoint, OverlayCommand,
+    OverlayController, PhysicalPoint,
 };
 use serde_json::json;
 use tokio::task::JoinHandle;
@@ -40,7 +42,10 @@ use super::executor::{
     image_xy_to_normalized, ConfirmationHandler, DesktopToolExecutor, LocalizationAttempt,
     ResolvedTarget, ToolExecutionOutcome, UiaLocalizationTrace,
 };
-use super::tools::{parse_tool_call, DesktopToolCall, WindowFocusAction};
+use super::tools::{
+    core_tool_definitions, mcp_descriptors_to_tool_definitions, parse_tool_call, DesktopToolCall,
+    WindowFocusAction,
+};
 
 /// Structured physical abort metadata from a kill switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +126,10 @@ pub struct EngineDependencies {
     pub capture_signals: Option<CaptureSignals>,
     /// Maximum width used when settling/encoding a fresh verification frame.
     pub stream_max_width: u32,
+    /// Optional MCP tool router for external tool discovery and calls.
+    pub mcp_router: Option<Arc<tokio::sync::Mutex<dive_mcp::McpToolRouter>>>,
+    /// Optional Direct2D overlay controller for visual feedback.
+    pub overlay: Option<Arc<dyn OverlayController>>,
 }
 
 /// Tunable engine options.
@@ -295,16 +304,28 @@ pub struct SessionEngine {
     response_tool_counts: BTreeMap<String, u64>,
     include_sensitive_content: bool,
     redactor: Arc<LogRedactor>,
+    mcp_router: Option<Arc<tokio::sync::Mutex<dive_mcp::McpToolRouter>>>,
+    overlay: Option<Arc<dyn OverlayController>>,
+    session_config: RealtimeSessionConfig,
 }
 
 impl SessionEngine {
     /// Connect the provider, start optional frame pushing and enter Listening.
     pub async fn start(
         provider: &dyn RealtimeProvider,
-        session: RealtimeSessionConfig,
+        mut session: RealtimeSessionConfig,
         deps: EngineDependencies,
         options: EngineOptions,
     ) -> Result<Self, EngineError> {
+        if let Some(router) = &deps.mcp_router {
+            let active = router.lock().await.active_tools();
+            if !active.is_empty() {
+                session
+                    .tools
+                    .extend(mcp_descriptors_to_tool_definitions(&active));
+            }
+        }
+        let session_config = session.clone();
         let connection = provider
             .connect(session)
             .await
@@ -388,6 +409,9 @@ impl SessionEngine {
             response_tool_counts: BTreeMap::new(),
             include_sensitive_content: options.include_sensitive_content,
             redactor,
+            mcp_router: deps.mcp_router,
+            overlay: deps.overlay,
+            session_config,
         };
 
         if let Some(frames) = deps.frames {
@@ -501,6 +525,28 @@ impl SessionEngine {
     /// Update execution mode between turns.
     pub fn set_mode(&mut self, mode: ExecutionMode) {
         self.mode = mode;
+    }
+
+    /// Shared metrics registry used by this engine (for desktop UI reuse).
+    pub fn metrics(&self) -> Arc<MetricsRegistry> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Whether the injected overlay is excluded from screen capture. With no
+    /// overlay nothing is overlaid, so capture remains clean.
+    pub fn overlay_capture_excluded(&self) -> bool {
+        self.overlay
+            .as_ref()
+            .map(|overlay| overlay.is_capture_excluded())
+            .unwrap_or(true)
+    }
+
+    fn send_overlay(&self, command: OverlayCommand) {
+        if let Some(overlay) = &self.overlay {
+            if let Err(error) = overlay.send(command) {
+                tracing::debug!(%error, "overlay command failed");
+            }
+        }
     }
 
     /// Current session state.
@@ -1092,47 +1138,38 @@ impl SessionEngine {
         }
 
         let action_id = self.action_ids.next_id();
+
+        // External MCP tools (`mcp__<server>__<tool>`) bypass the built-in
+        // parser and are routed through the shared MCP tool router.
+        let is_registered_mcp_tool = if request.name.starts_with("mcp__") {
+            true
+        } else if let Some(router) = &self.mcp_router {
+            router.lock().await.is_mcp_tool(&request.name)
+        } else {
+            false
+        };
+        if is_registered_mcp_tool {
+            return self
+                .handle_mcp_tool_call(action_id, request, kill_token)
+                .await;
+        }
+
         let parsed = match parse_tool_call(request) {
             Ok(call) => call,
             Err(message) => {
-                self.metrics
-                    .record_tool_exec(&request.name, false, 0, false, false);
-                if let Some(writer) = &self.telemetry {
-                    if let Some(turn_id) = self.current_turn_id {
-                        writer.write_tool_exec(
-                            &self.session_id,
-                            turn_id,
-                            Some(action_id.get()),
-                            &request.name,
-                            &request.call_id,
-                            false,
-                            0,
-                            Some("invalid_arguments"),
-                            None,
-                        );
-                    }
-                }
-                let output = json!({
-                    "ok": false,
-                    "code": "invalid_arguments",
-                    "message": message,
-                });
-                self.transition_to(SessionState::Acting)?;
-                self.sender
-                    .send_function_call_output(
-                        FunctionCallOutput {
-                            call_id: request.call_id.clone(),
-                            output: output.to_string(),
-                        },
-                        true,
-                    )
-                    .await
-                    .map_err(|error| EngineError::Provider(error.to_string()))?;
-                self.transition_to(SessionState::Verifying)?;
-                self.transition_to(SessionState::Thinking)?;
-                return Ok(ToolOutcome::Continue);
+                return self
+                    .report_invalid_tool_arguments(action_id, request, &message)
+                    .await;
             }
         };
+
+        // `discover_mcp_tools` only reads the in-memory MCP catalog, so it is
+        // handled as a read-only L0 action without touching dive-safety.
+        if matches!(parsed, DesktopToolCall::DiscoverMcpTools { .. }) {
+            return self
+                .handle_discover_mcp_tools(action_id, request, &parsed)
+                .await;
+        }
 
         let foreground = self.executor.foreground_window_context().await;
         let action_context = ActionContext {
@@ -1202,6 +1239,11 @@ impl SessionEngine {
                 self.transition_to(SessionState::Confirming)?;
                 if let Some(switch) = self.kill_switch.as_ref() {
                     switch.disarm();
+                }
+                if let Some(bounds) =
+                    self.confirmation_highlight_bounds(&parsed, foreground.as_ref())
+                {
+                    self.emit_confirmation_highlight(bounds);
                 }
                 let summary = parsed.summary();
                 self.event_bus.publish(RuntimeEvent::ConfirmationRequested {
@@ -1338,6 +1380,516 @@ impl SessionEngine {
             ((packed >> 32) & 0xFFFF_FFFF) as u32,
             (packed & 0xFFFF_FFFF) as u32,
         )
+    }
+
+    /// Record a tool-argument parse failure for a built-in or MCP tool.
+    async fn report_invalid_tool_arguments(
+        &mut self,
+        action_id: dive_core::ActionId,
+        request: &FunctionCallRequest,
+        message: &str,
+    ) -> Result<ToolOutcome, EngineError> {
+        self.metrics
+            .record_tool_exec(&request.name, false, 0, false, false);
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_tool_exec(
+                    &self.session_id,
+                    turn_id,
+                    Some(action_id.get()),
+                    &request.name,
+                    &request.call_id,
+                    false,
+                    0,
+                    Some("invalid_arguments"),
+                    None,
+                );
+            }
+        }
+        let output = json!({
+            "ok": false,
+            "code": "invalid_arguments",
+            "message": message,
+        });
+        self.transition_to(SessionState::Acting)?;
+        self.sender
+            .send_function_call_output(
+                FunctionCallOutput {
+                    call_id: request.call_id.clone(),
+                    output: output.to_string(),
+                },
+                true,
+            )
+            .await
+            .map_err(|error| EngineError::Provider(error.to_string()))?;
+        self.transition_to(SessionState::Verifying)?;
+        self.transition_to(SessionState::Thinking)?;
+        Ok(ToolOutcome::Continue)
+    }
+
+    /// Compute the high-risk confirmation highlight rectangle for a built-in
+    /// tool call: point-derived boxes when coordinates exist, otherwise the
+    /// monitor when a target or foreground context is available.
+    fn confirmation_highlight_bounds(
+        &self,
+        call: &DesktopToolCall,
+        foreground: Option<&(String, String)>,
+    ) -> Option<MonitorRect> {
+        let monitor = self.executor.monitor();
+        let point = match call {
+            DesktopToolCall::DesktopClick {
+                image_xy: Some(point),
+                ..
+            } => {
+                let dims = self.current_image_dims();
+                self.executor.resolve_image_point(*point, dims).ok()
+            }
+            DesktopToolCall::DesktopClick {
+                approx_xy: Some(point),
+                ..
+            } => self.executor.resolve_approx_point(*point).ok(),
+            _ => None,
+        };
+        if let Some(point) = point {
+            let width = 140u32.min(monitor.width.max(1));
+            let height = 64u32.min(monitor.height.max(1));
+            let half_w = (width / 2) as i32;
+            let half_h = (height / 2) as i32;
+            return Some(MonitorRect {
+                origin_x: point.x.saturating_sub(half_w),
+                origin_y: point.y.saturating_sub(half_h),
+                width,
+                height,
+            });
+        }
+        if foreground.is_some() || call.classification_target().is_some() {
+            return Some(monitor);
+        }
+        None
+    }
+
+    fn emit_confirmation_highlight(&self, bounds: MonitorRect) {
+        self.send_overlay(OverlayCommand::ShowTargetHighlight {
+            bounds,
+            is_high_risk: true,
+            duration_ms: CONFIRM_HIGHLIGHT_DURATION_MS,
+        });
+    }
+
+    /// Handle the read-only `discover_mcp_tools` tool: search and activate
+    /// MCP tools, refresh the realtime session tool list and report matches.
+    async fn handle_discover_mcp_tools(
+        &mut self,
+        action_id: dive_core::ActionId,
+        request: &FunctionCallRequest,
+        parsed: &DesktopToolCall,
+    ) -> Result<ToolOutcome, EngineError> {
+        let started = Instant::now();
+        let (query, limit) = match parsed {
+            DesktopToolCall::DiscoverMcpTools { query, limit } => (query.as_str(), *limit),
+            _ => ("", 8),
+        };
+        // Discovery never touches the desktop; treat it as read-only L0
+        // without modifying dive-safety's unknown-tool default.
+        let risk = RiskLevel::L0ReadOnly;
+        let decision = evaluate(self.mode, risk, self.confirm_high_risk);
+        self.metrics.record_safety_risk(Self::risk_label(risk));
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_safety_decision(
+                    &self.session_id,
+                    turn_id,
+                    parsed.tool_name(),
+                    "L0",
+                    decision_label(decision),
+                );
+            }
+        }
+        if decision == GateDecision::GuideOnly {
+            let guide = json!({
+                "ok": false,
+                "guide_only": true,
+                "message": "Guide mode never executes actions; provide step-by-step guidance to the user.",
+            });
+            self.transition_to(SessionState::Acting)?;
+            self.sender
+                .send_function_call_output(
+                    FunctionCallOutput {
+                        call_id: request.call_id.clone(),
+                        output: guide.to_string(),
+                    },
+                    true,
+                )
+                .await
+                .map_err(|error| EngineError::Provider(error.to_string()))?;
+            self.transition_to(SessionState::Verifying)?;
+            self.transition_to(SessionState::Thinking)?;
+            return Ok(ToolOutcome::Continue);
+        }
+        self.event_bus.publish(RuntimeEvent::ToolStarted {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: parsed.tool_name().to_owned(),
+        });
+
+        let empty_output = || {
+            json!({
+                "ok": true,
+                "tools": [],
+                "active_count": 0,
+                "message": "No external MCP servers configured.",
+            })
+        };
+        let mut session_update: Option<RealtimeSessionConfig> = None;
+        let output = match self.mcp_router.clone() {
+            None => empty_output(),
+            Some(router) => {
+                let mut guard = router.lock().await;
+                if guard.catalog_tools().is_empty() {
+                    empty_output()
+                } else {
+                    let discovered = guard.discover_tools(query, limit);
+                    let active = guard.active_tools();
+                    drop(guard);
+                    let tools_json: Vec<serde_json::Value> = discovered
+                        .iter()
+                        .map(|descriptor| {
+                            json!({
+                                "wire_name": descriptor.wire_name,
+                                "server_name": descriptor.server_name,
+                                "tool_name": descriptor.tool_name,
+                                "description": descriptor.description,
+                            })
+                        })
+                        .collect();
+                    let active_count = active.len();
+                    let mut updated = self.session_config.clone();
+                    updated.tools = core_tool_definitions();
+                    updated
+                        .tools
+                        .extend(mcp_descriptors_to_tool_definitions(&active));
+                    if updated.tools != self.session_config.tools {
+                        session_update = Some(updated);
+                    }
+                    let message = if discovered.is_empty() {
+                        format!("No MCP tools matched `{query}`.")
+                    } else {
+                        format!(
+                            "Activated {} MCP tool(s) for query `{query}`; call them by wire_name.",
+                            discovered.len()
+                        )
+                    };
+                    json!({
+                        "ok": true,
+                        "tools": tools_json,
+                        "active_count": active_count,
+                        "message": message,
+                    })
+                }
+            }
+        };
+        if let Some(updated) = session_update {
+            match self.sender.update_session(updated.clone()).await {
+                Ok(()) => self.session_config = updated,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to update realtime session tools after MCP discovery");
+                }
+            }
+        }
+        let elapsed = elapsed_ms(started);
+        self.metrics
+            .record_tool_exec(parsed.tool_name(), true, elapsed, false, false);
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_tool_exec(
+                    &self.session_id,
+                    turn_id,
+                    Some(action_id.get()),
+                    parsed.tool_name(),
+                    &request.call_id,
+                    true,
+                    elapsed,
+                    None,
+                    None,
+                );
+            }
+        }
+        self.event_bus.publish(RuntimeEvent::ToolFinished {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: parsed.tool_name().to_owned(),
+            success: true,
+            elapsed_ms: elapsed,
+        });
+        self.transition_to(SessionState::Acting)?;
+        self.sender
+            .send_function_call_output(
+                FunctionCallOutput {
+                    call_id: request.call_id.clone(),
+                    output: output.to_string(),
+                },
+                true,
+            )
+            .await
+            .map_err(|error| EngineError::Provider(error.to_string()))?;
+        self.transition_to(SessionState::Verifying)?;
+        self.transition_to(SessionState::Thinking)?;
+        Ok(ToolOutcome::Continue)
+    }
+
+    /// Handle an external MCP tool call routed through the shared router with
+    /// the standard safety gate, confirmation flow, abort handling, metrics
+    /// and JSONL telemetry.
+    async fn handle_mcp_tool_call(
+        &mut self,
+        action_id: dive_core::ActionId,
+        request: &FunctionCallRequest,
+        kill_token: &mut CancellationToken,
+    ) -> Result<ToolOutcome, EngineError> {
+        let arguments = match parse_mcp_arguments(&request.arguments_json) {
+            Ok(arguments) => arguments,
+            Err(message) => {
+                return self
+                    .report_invalid_tool_arguments(action_id, request, &message)
+                    .await;
+            }
+        };
+        let foreground = self.executor.foreground_window_context().await;
+        let action_context = ActionContext {
+            window_title: foreground.as_ref().map(|(title, _)| title.as_str()),
+            process_name: foreground.as_ref().map(|(_, process)| process.as_str()),
+            press_enter: false,
+        };
+        let risk = classify_tool_action_with_context(
+            &request.name,
+            Some(request.arguments_json.as_str()),
+            &action_context,
+        );
+        let decision = evaluate(self.mode, risk, self.confirm_high_risk);
+        let risk_level = Self::risk_label(risk);
+        self.metrics.record_safety_risk(risk_level);
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_safety_decision(
+                    &self.session_id,
+                    turn_id,
+                    &request.name,
+                    &format!("L{risk_level}"),
+                    decision_label(decision),
+                );
+            }
+        }
+        match decision {
+            GateDecision::GuideOnly => {
+                let guide = json!({
+                    "ok": false,
+                    "guide_only": true,
+                    "message": "Guide mode never executes actions; provide step-by-step guidance to the user.",
+                });
+                self.transition_to(SessionState::Acting)?;
+                self.sender
+                    .send_function_call_output(
+                        FunctionCallOutput {
+                            call_id: request.call_id.clone(),
+                            output: guide.to_string(),
+                        },
+                        true,
+                    )
+                    .await
+                    .map_err(|error| EngineError::Provider(error.to_string()))?;
+                self.transition_to(SessionState::Verifying)?;
+                self.transition_to(SessionState::Thinking)?;
+                return Ok(ToolOutcome::Continue);
+            }
+            GateDecision::RequireConfirmation => {
+                self.transition_to(SessionState::Confirming)?;
+                if let Some(switch) = self.kill_switch.as_ref() {
+                    switch.disarm();
+                }
+                let arguments_preview: String = request.arguments_json.chars().take(200).collect();
+                let summary = format!("mcp tool `{}` arguments={arguments_preview}", request.name);
+                self.event_bus.publish(RuntimeEvent::ConfirmationRequested {
+                    action_id,
+                    tool_name: request.name.clone(),
+                    summary: summary.clone(),
+                });
+                let summary_preview = format_sensitive_text(
+                    &summary,
+                    self.include_sensitive_content,
+                    160,
+                    &self.redactor,
+                );
+                tracing::info!(
+                    tool = %request.name,
+                    summary = %summary_preview,
+                    "high-risk confirmation requested"
+                );
+                if foreground.is_some() {
+                    self.emit_confirmation_highlight(self.executor.monitor());
+                }
+                let confirmation = Arc::clone(&self.confirmation);
+                let tool_name = request.name.clone();
+                let confirm_future = confirmation.confirm(&tool_name, &summary);
+                tokio::pin!(confirm_future);
+                let confirmed = {
+                    let user_abort = self.abort_signal.clone();
+                    tokio::select! {
+                        biased;
+                        _ = user_abort.cancelled() => None,
+                        approved = &mut confirm_future => Some(approved),
+                    }
+                };
+                let Some(approved) = confirmed else {
+                    self.handle_abort("user_abort_during_confirmation").await?;
+                    return Ok(ToolOutcome::Aborted);
+                };
+                if !approved {
+                    self.metrics.record_confirmation(false);
+                    if let Some(writer) = &self.telemetry {
+                        if let Some(turn_id) = self.current_turn_id {
+                            writer.write_safety_decision(
+                                &self.session_id,
+                                turn_id,
+                                &request.name,
+                                &format!("L{risk_level}"),
+                                "rejected",
+                            );
+                        }
+                    }
+                    let refusal = json!({
+                        "ok": false,
+                        "code": "user_rejected",
+                        "message": "User rejected this high-risk operation.",
+                    });
+                    self.sender
+                        .send_function_call_output(
+                            FunctionCallOutput {
+                                call_id: request.call_id.clone(),
+                                output: refusal.to_string(),
+                            },
+                            false,
+                        )
+                        .await
+                        .map_err(|error| EngineError::Provider(error.to_string()))?;
+                    self.transition_to(SessionState::Listening)?;
+                    return Ok(ToolOutcome::TurnEnded);
+                }
+                self.metrics.record_confirmation(true);
+                if let Some(writer) = &self.telemetry {
+                    if let Some(turn_id) = self.current_turn_id {
+                        writer.write_safety_decision(
+                            &self.session_id,
+                            turn_id,
+                            &request.name,
+                            &format!("L{risk_level}"),
+                            "approved",
+                        );
+                    }
+                }
+                *kill_token = self.arm_round()?;
+            }
+            GateDecision::Allow => {}
+        }
+
+        self.event_bus.publish(RuntimeEvent::ToolStarted {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: request.name.clone(),
+        });
+        self.transition_to(SessionState::Acting)?;
+        let started = Instant::now();
+        let router = self.mcp_router.clone();
+        let tool_name = request.name.clone();
+        let kill = kill_token.clone();
+        let user_abort = self.abort_signal.clone();
+        let execution = async move {
+            let Some(router) = router else {
+                return Err(McpError::ServerNotFound(
+                    "no MCP router is configured".to_owned(),
+                ));
+            };
+            let guard = router.lock().await;
+            guard.call_tool(&tool_name, arguments).await
+        };
+        tokio::pin!(execution);
+        let result = tokio::select! {
+            biased;
+            _ = kill.cancelled() => None,
+            _ = user_abort.cancelled() => None,
+            result = &mut execution => Some(result),
+        };
+        let elapsed = elapsed_ms(started);
+        let Some(result) = result else {
+            self.handle_abort("kill_switch_during_mcp_tool").await?;
+            return Ok(ToolOutcome::Aborted);
+        };
+        let (output, success, error_code) = match result {
+            Ok(call_result) => {
+                let ok = !call_result.is_error;
+                let summary = call_result.text_summary();
+                let output = json!({
+                    "ok": ok,
+                    "tool": request.name,
+                    "is_error": call_result.is_error,
+                    "summary": summary,
+                    "content": call_result.content,
+                    "structured_content": call_result.structured_content,
+                });
+                let error_code = if call_result.is_error {
+                    Some("mcp_tool_error")
+                } else {
+                    None
+                };
+                (output, ok, error_code)
+            }
+            Err(error) => {
+                let code = mcp_error_code(&error);
+                let output = json!({
+                    "ok": false,
+                    "tool": request.name,
+                    "code": code,
+                    "message": error.to_string(),
+                });
+                (output, false, Some(code))
+            }
+        };
+        self.metrics
+            .record_tool_exec(&request.name, success, elapsed, false, false);
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_tool_exec(
+                    &self.session_id,
+                    turn_id,
+                    Some(action_id.get()),
+                    &request.name,
+                    &request.call_id,
+                    success,
+                    elapsed,
+                    error_code,
+                    None,
+                );
+            }
+        }
+        self.event_bus.publish(RuntimeEvent::ToolFinished {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: request.name.clone(),
+            success,
+            elapsed_ms: elapsed,
+        });
+        self.sender
+            .send_function_call_output(
+                FunctionCallOutput {
+                    call_id: request.call_id.clone(),
+                    output: output.to_string(),
+                },
+                true,
+            )
+            .await
+            .map_err(|error| EngineError::Provider(error.to_string()))?;
+        self.transition_to(SessionState::Verifying)?;
+        self.transition_to(SessionState::Thinking)?;
+        Ok(ToolOutcome::Continue)
     }
 
     async fn localize_call(
@@ -1936,6 +2488,7 @@ impl SessionEngine {
     }
 
     async fn handle_abort(&mut self, reason: &str) -> Result<(), EngineError> {
+        self.send_overlay(OverlayCommand::Clear);
         if let Some(paused) = &self.frame_paused {
             paused.store(true, Ordering::Release);
         }
@@ -1995,6 +2548,10 @@ impl SessionEngine {
             let _ = self.transition_to(SessionState::Idle);
         }
         self.event_bus.publish(RuntimeEvent::SessionStopped);
+        self.send_overlay(OverlayCommand::Clear);
+        if let Some(overlay) = self.overlay.take() {
+            overlay.shutdown();
+        }
         let _ = self.sender.close().await;
         if let Some(switch) = self.kill_switch.take() {
             switch.disarm();
@@ -2020,6 +2577,10 @@ impl Drop for SessionEngine {
         if let Some(switch) = self.kill_switch.take() {
             switch.disarm();
             switch.stop();
+        }
+        if let Some(overlay) = self.overlay.take() {
+            let _ = overlay.send(OverlayCommand::Clear);
+            overlay.shutdown();
         }
     }
 }
@@ -2406,4 +2967,43 @@ fn modifies_screen(call: &DesktopToolCall) -> bool {
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Duration of the high-risk confirmation highlight sent to the overlay.
+const CONFIRM_HIGHLIGHT_DURATION_MS: u64 = 1_500;
+
+fn decision_label(decision: GateDecision) -> &'static str {
+    match decision {
+        GateDecision::Allow => "allow",
+        GateDecision::RequireConfirmation => "require_confirmation",
+        GateDecision::GuideOnly => "guide_only",
+    }
+}
+
+/// Parse MCP `arguments_json` into a JSON object (empty input means `{}`).
+fn parse_mcp_arguments(arguments_json: &str) -> Result<serde_json::Value, String> {
+    let trimmed = arguments_json.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({}));
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|error| format!("invalid arguments JSON: {error}"))?;
+    match value {
+        serde_json::Value::Object(_) => Ok(value),
+        serde_json::Value::Null => Ok(json!({})),
+        _ => Err("arguments must be a JSON object".to_owned()),
+    }
+}
+
+fn mcp_error_code(error: &McpError) -> &'static str {
+    match error {
+        McpError::ToolNotFound(_) => "mcp_tool_not_found",
+        McpError::ServerNotFound(_) => "mcp_server_not_found",
+        McpError::Timeout(_) => "mcp_timeout",
+        McpError::Unsupported(_) | McpError::UnsupportedTransport(_) => "mcp_unsupported",
+        McpError::Protocol(_) => "mcp_protocol_error",
+        McpError::Transport(_) | McpError::Io(_) => "mcp_transport_error",
+        McpError::ToolExecution(_) => "mcp_tool_error",
+        McpError::ConfigParse(_) | McpError::InvalidConfig(_) => "mcp_config_error",
+    }
 }
