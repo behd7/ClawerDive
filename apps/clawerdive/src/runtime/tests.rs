@@ -2,6 +2,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use dive_capture::{
+    CapturedFrame, FrameFormat, LatestFrameChannel, LatestFrameReceiver, MonitorBounds,
+};
 use dive_core::config::{ExecutionMode, LoggingConfig, VadMode};
 use dive_core::events::RuntimeEvent;
 use dive_core::logging::init_logging_with_counter;
@@ -478,12 +481,40 @@ async fn start_engine_with(
     metrics: Option<Arc<MetricsRegistry>>,
     telemetry: Option<Arc<TelemetryWriter>>,
 ) -> SessionEngine {
+    start_engine_with_media(
+        provider,
+        executor,
+        confirmation,
+        factory,
+        mode,
+        metrics,
+        telemetry,
+        None,
+        None,
+        0,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_engine_with_media(
+    provider: &Arc<MockProvider>,
+    executor: Arc<DesktopToolExecutor>,
+    confirmation: Arc<dyn ConfirmationHandler>,
+    factory: Arc<MockKillSwitchFactory>,
+    mode: ExecutionMode,
+    metrics: Option<Arc<MetricsRegistry>>,
+    telemetry: Option<Arc<TelemetryWriter>>,
+    frames: Option<LatestFrameReceiver>,
+    force_encode: Option<Arc<AtomicBool>>,
+    verify_delay_ms: u64,
+) -> SessionEngine {
     let dependencies = EngineDependencies {
         executor,
         confirmation,
         kill_switch_factory: factory,
-        frames: None,
-        force_encode: None,
+        frames,
+        force_encode,
         metrics,
         telemetry,
         redactor: None,
@@ -493,6 +524,7 @@ async fn start_engine_with(
         confirm_high_risk: true,
         idle_fps: 0.5,
         include_sensitive_content: false,
+        verify_delay_ms,
     };
     let session = RealtimeSessionConfig {
         modalities: vec![RealtimeModality::Text, RealtimeModality::Audio],
@@ -1548,4 +1580,461 @@ async fn turn_span_and_sensitive_log_policy_apply_to_text_logs() {
     assert!(!log_text.contains("输出秘密"));
     drop(guard);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn test_jpeg_frame(data: &[u8]) -> CapturedFrame {
+    CapturedFrame {
+        bounds: MonitorBounds {
+            origin_x: 0,
+            origin_y: 0,
+            width: 100,
+            height: 100,
+        },
+        format: FrameFormat::Jpeg,
+        captured_at_ms: now_epoch_ms(),
+        data: data.to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn write_tool_waits_for_verified_frame_before_function_output() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(saved_controls(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let (frame_tx, frame_rx) = LatestFrameChannel::new();
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let metrics = Arc::new(MetricsRegistry::new());
+    let mut engine = start_engine_with_media(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        Some(frame_rx),
+        Some(Arc::clone(&force_encode)),
+        0,
+    )
+    .await;
+
+    let force_watch = Arc::clone(&force_encode);
+    let frame_tx_watch = frame_tx.clone();
+    let publisher = tokio::spawn(async move {
+        let mut count = 0usize;
+        loop {
+            if force_watch.swap(false, Ordering::AcqRel) {
+                count += 1;
+                if count == 1 {
+                    frame_tx_watch.publish(test_jpeg_frame(b"TURN_START_FRAME"));
+                } else {
+                    frame_tx_watch.publish(test_jpeg_frame(b"POST_ACTION_FRAME"));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        count
+    });
+
+    let server = tokio::spawn(async move {
+        let mut saw_start_frame = false;
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(bytes) => {
+                    if bytes == b"TURN_START_FRAME" {
+                        saw_start_frame = true;
+                    }
+                }
+                RealtimeCommand::SendText {
+                    text,
+                    trigger_response,
+                } => {
+                    assert_eq!(text, "点击保存");
+                    assert!(trigger_response);
+                    break;
+                }
+                other => panic!("unexpected command before SendText: {other:?}"),
+            }
+        }
+        assert!(
+            saw_start_frame,
+            "turn start refresh must send before SendText"
+        );
+
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_verify_click",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("resp_tool"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_tool")).await;
+
+        let mut saw_post_frame = false;
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(bytes) => {
+                    if bytes == b"POST_ACTION_FRAME" {
+                        saw_post_frame = true;
+                    }
+                }
+                RealtimeCommand::SendFunctionCallOutput {
+                    output,
+                    trigger_response,
+                } => {
+                    assert!(
+                        saw_post_frame,
+                        "post-action frame must arrive before FunctionCallOutput"
+                    );
+                    assert_eq!(output.call_id, "call_verify_click");
+                    assert!(trigger_response);
+                    break;
+                }
+                other => panic!("unexpected command while verifying: {other:?}"),
+            }
+        }
+        send_event(
+            &event_tx,
+            RealtimeEvent::TextDelta {
+                delta: "完成".to_owned(),
+                response_id: Some("resp_final".to_owned()),
+            },
+        )
+        .await;
+        send_event(
+            &event_tx,
+            RealtimeEvent::TextDone {
+                text: "完成".to_owned(),
+                response_id: Some("resp_final".to_owned()),
+            },
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_final")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("点击保存"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    let published = tokio::time::timeout(Duration::from_secs(2), publisher)
+        .await
+        .expect("publisher timed out")
+        .expect("publisher panicked");
+    assert_eq!(published, 2);
+    assert!(!force_encode.swap(false, Ordering::AcqRel));
+    assert!(metrics.snapshot().capture.pushed_frames >= 2);
+}
+
+#[tokio::test]
+async fn verifying_frame_wait_can_be_aborted_without_function_output() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, tools) = make_executor(saved_controls(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let (frame_tx, frame_rx) = LatestFrameChannel::new();
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let metrics = Arc::new(MetricsRegistry::new());
+    let mut engine = start_engine_with_media(
+        &provider,
+        executor,
+        confirmation,
+        Arc::clone(&factory),
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        Some(frame_rx),
+        Some(Arc::clone(&force_encode)),
+        0,
+    )
+    .await;
+    let token = factory.current_token();
+    let force_watch = Arc::clone(&force_encode);
+    let frame_tx_watch = frame_tx.clone();
+    let watcher = tokio::spawn(async move {
+        let mut count = 0usize;
+        loop {
+            if force_watch.swap(false, Ordering::AcqRel) {
+                count += 1;
+                if count == 1 {
+                    frame_tx_watch.publish(test_jpeg_frame(b"TURN_START_FRAME"));
+                } else {
+                    token.cancel();
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+
+    let server = tokio::spawn(async move {
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) => {}
+                RealtimeCommand::SendText { text, .. } => {
+                    assert_eq!(text, "点击保存");
+                    break;
+                }
+                other => panic!("unexpected command before SendText: {other:?}"),
+            }
+        }
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_abort_verify",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("resp_tool"),
+            ),
+        )
+        .await;
+        let mut saw_cancel = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), cmd_rx.recv()).await {
+                Ok(Some(RealtimeCommand::CancelResponse)) => {
+                    saw_cancel = true;
+                    break;
+                }
+                Ok(Some(RealtimeCommand::SendFunctionCallOutput { .. })) => {
+                    panic!("aborted verification must not send function output");
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        assert!(saw_cancel);
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("点击保存"))
+        .await
+        .expect("turn timed out")
+        .expect("aborted turn should finish cleanly");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    tokio::time::timeout(Duration::from_secs(2), watcher)
+        .await
+        .expect("watcher timed out")
+        .expect("watcher panicked");
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    assert_eq!(
+        metrics.snapshot().safety.abort_mouse + metrics.snapshot().safety.abort_double_esc,
+        0
+    );
+    assert!(!tools.input_calls.lock().expect("input calls").is_empty());
+}
+
+struct ControlledConfirmationHandler {
+    started_tx: mpsc::Sender<()>,
+    decision_rx: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<bool>>>>,
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl ConfirmationHandler for ControlledConfirmationHandler {
+    fn confirm<'a>(&'a self, tool_name: &'a str, summary: &'a str) -> BoxFuture<'a, bool> {
+        let tool_name = tool_name.to_owned();
+        let summary = summary.to_owned();
+        let started = self.started_tx.clone();
+        let rx = Arc::clone(&self.decision_rx);
+        let calls = Arc::clone(&self.calls);
+        Box::pin(async move {
+            if let Ok(mut guard) = calls.lock() {
+                guard.push((tool_name, summary));
+            }
+            let _ = started.send(()).await;
+            let receiver = {
+                let mut guard = rx.lock().await;
+                guard.take()
+            };
+            let Some(mut receiver) = receiver else {
+                return false;
+            };
+            receiver.recv().await.unwrap_or(false)
+        })
+    }
+}
+
+#[tokio::test]
+async fn confirming_disarms_and_rearms_kill_switch_before_acting() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let (started_tx, mut started_rx) = mpsc::channel::<()>(4);
+    let (decision_tx, decision_rx) = mpsc::channel::<bool>(1);
+    let confirmation = Arc::new(ControlledConfirmationHandler {
+        started_tx,
+        decision_rx: Arc::new(tokio::sync::Mutex::new(Some(decision_rx))),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let mut engine = start_engine_with(
+        &provider,
+        executor,
+        confirmation,
+        Arc::clone(&factory),
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+    )
+    .await;
+    let mut events_rx = engine.subscribe_events();
+
+    let server_factory = Arc::clone(&factory);
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "清理临时目录").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_shell_allow",
+                "system_shell",
+                r#"{"command":"Remove-Item -Recurse C:\\tmp"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_shell_allow");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert!(
+            server_factory.arm_count() >= 2,
+            "kill switch must be re-armed before executing approved tool"
+        );
+        send_event(
+            &event_tx,
+            RealtimeEvent::TextDone {
+                text: "清理完成".to_owned(),
+                response_id: Some("resp_2".to_owned()),
+            },
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    let mut turn = Box::pin(engine.handle_user_text("清理临时目录"));
+    tokio::select! {
+        result = &mut turn => panic!("turn ended before confirmation: {result:?}"),
+        started = started_rx.recv() => assert!(started.is_some()),
+    }
+    assert!(factory.disarm_count() >= 1);
+    assert!(!factory.armed.load(Ordering::SeqCst));
+    // Simulate a physical abort arriving while Confirming: it must be ignored
+    // because the kill switch is disarmed; approval rebuilds/rearms a fresh one.
+    factory.current_token().cancel();
+    decision_tx.send(true).await.expect("send approval");
+    tokio::time::timeout(Duration::from_secs(5), &mut turn)
+        .await
+        .expect("approved turn timed out")
+        .expect("approved turn failed");
+    drop(turn);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert!(factory.created() >= 2);
+    assert!(factory.arm_count() >= 2);
+    assert_eq!(tools.system_calls.lock().expect("system calls").len(), 1);
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    let events = drain_events(&mut events_rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RuntimeEvent::AssistantTextDone { text } if text == "清理完成"
+    )));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, RuntimeEvent::Aborted { .. })));
+    assert_eq!(metrics.snapshot().provider.cancel_count, 0);
+}
+
+#[tokio::test]
+async fn confirming_can_be_aborted_by_user_abort() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let (started_tx, mut started_rx) = mpsc::channel::<()>(4);
+    let (decision_tx, decision_rx) = mpsc::channel::<bool>(1);
+    let confirmation = Arc::new(ControlledConfirmationHandler {
+        started_tx,
+        decision_rx: Arc::new(tokio::sync::Mutex::new(Some(decision_rx))),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        Arc::clone(&factory),
+        ExecutionMode::Drive,
+    )
+    .await;
+    let abort_handle = engine.abort_handle();
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "清理临时目录").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_shell_abort",
+                "system_shell",
+                r#"{"command":"Remove-Item -Recurse C:\\tmp"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        let mut saw_cancel = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), cmd_rx.recv()).await {
+                Ok(Some(RealtimeCommand::CancelResponse)) => {
+                    saw_cancel = true;
+                    break;
+                }
+                Ok(Some(RealtimeCommand::SendFunctionCallOutput { .. })) => {
+                    panic!("aborted confirmation must not send function output");
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        assert!(saw_cancel);
+    });
+
+    let mut turn = Box::pin(engine.handle_user_text("清理临时目录"));
+    tokio::select! {
+        result = &mut turn => panic!("turn ended before confirmation: {result:?}"),
+        started = started_rx.recv() => assert!(started.is_some()),
+    }
+    assert!(factory.disarm_count() >= 1);
+    assert!(!factory.armed.load(Ordering::SeqCst));
+    abort_handle.cancel();
+    tokio::time::timeout(Duration::from_secs(5), &mut turn)
+        .await
+        .expect("aborted confirmation timed out")
+        .expect("aborted confirmation should finish cleanly");
+    drop(turn);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert!(tools.system_calls.lock().expect("system calls").is_empty());
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    drop(decision_tx);
 }

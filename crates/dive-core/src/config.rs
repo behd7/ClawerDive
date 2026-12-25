@@ -76,6 +76,8 @@ pub struct RealtimeProviderConfig {
     pub vad_mode: Option<VadMode>,
     #[serde(default)]
     pub voice: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<String>,
 }
 
 /// Voice activity detection mode for realtime sessions.
@@ -374,6 +376,16 @@ impl AppConfig {
             return Err(CoreError::ConfigValidation(
                 "capture.grounding_max_width must be greater than 0".to_owned(),
             ));
+        }
+
+        for (name, provider) in &self.realtime.providers {
+            if let Some(thinking) = &provider.thinking {
+                if !matches!(thinking.as_str(), "disabled" | "enabled") {
+                    return Err(CoreError::ConfigValidation(format!(
+                        "realtime.providers.{name}.thinking must be \"disabled\" or \"enabled\", got `{thinking}`"
+                    )));
+                }
+            }
         }
 
         for (name, provider) in &self.grounding.providers {
@@ -916,5 +928,32 @@ privacy_window_patterns = []
             bad.validate(),
             Err(CoreError::ConfigValidation(_))
         ));
+    }
+    #[test]
+    fn validates_thinking_mode_configuration() {
+        let input = sample_config().replace(
+            "voice = \"Cherry\"",
+            "voice = \"Cherry\"\nthinking = \"disabled\"",
+        );
+        let config = AppConfig::from_toml_str_with_env(&input, |_| None)
+            .expect("thinking disabled must parse");
+        assert_eq!(
+            config.realtime.providers["dashscope"].thinking.as_deref(),
+            Some("disabled")
+        );
+        let enabled = input.replace("thinking = \"disabled\"", "thinking = \"enabled\"");
+        let config = AppConfig::from_toml_str_with_env(&enabled, |_| None)
+            .expect("thinking enabled must parse");
+        assert_eq!(
+            config.realtime.providers["dashscope"].thinking.as_deref(),
+            Some("enabled")
+        );
+        let legacy = AppConfig::from_toml_str_with_env(sample_config(), |_| None)
+            .expect("old config without thinking must parse");
+        assert_eq!(legacy.realtime.providers["dashscope"].thinking, None);
+        let invalid = input.replace("thinking = \"disabled\"", "thinking = \"auto\"");
+        let error = AppConfig::from_toml_str_with_env(&invalid, |_| None)
+            .expect_err("invalid thinking must be rejected");
+        assert!(matches!(error, CoreError::ConfigValidation(_)));
     }
 }

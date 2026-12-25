@@ -20,6 +20,7 @@ kind = "openai_compat_vlm"
 endpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 api_key = "${DASHSCOPE_API_KEY}"
 model = "deepseek-v4.1-flash-1214"
+# thinking = "disabled"  # 可选："disabled" | "enabled"（关闭深度思考可显著降低桌面操控单步延迟）
 
 [grounding]
 active_provider = "dashscope_gui"

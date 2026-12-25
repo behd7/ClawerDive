@@ -21,8 +21,8 @@ use crate::realtime::{
 
 use super::protocol::{
     assistant_message, build_chat_request, parse_sse_data, sanitize_wire_value,
-    summarize_error_body, tool_message, user_message, CompletedToolCall, SseAccumulator,
-    SsePayload,
+    summarize_error_body, tool_message, trim_history_if_needed, user_message, CompletedToolCall,
+    SseAccumulator, SsePayload,
 };
 
 /// Bounded capacity of the command channel.
@@ -50,6 +50,7 @@ pub struct OpenAiCompatVlmProvider {
     api_key: SecretString,
     endpoint: String,
     model: String,
+    thinking: Option<String>,
     wire_sink: Option<WireTraceSink>,
 }
 
@@ -62,6 +63,7 @@ impl fmt::Debug for OpenAiCompatVlmProvider {
             .field("api_key", &"[REDACTED]")
             .field("endpoint", &self.redact_text(&self.endpoint))
             .field("model", &self.model)
+            .field("thinking", &self.thinking)
             .finish()
     }
 }
@@ -75,6 +77,7 @@ impl OpenAiCompatVlmProvider {
             api_key: config.api_key,
             endpoint: config.endpoint,
             model: config.model,
+            thinking: config.thinking,
             wire_sink: None,
         }
     }
@@ -202,6 +205,7 @@ impl RealtimeProvider for OpenAiCompatVlmProvider {
                 url,
                 api_key,
                 model,
+                provider.thinking.clone(),
                 redactor,
                 session,
                 event_tx,
@@ -286,6 +290,7 @@ struct SessionState {
     event_tx: mpsc::Sender<RealtimeEvent>,
     next_response_id: u64,
     wire_sink: Option<WireTraceSink>,
+    thinking: Option<String>,
 }
 
 impl SessionState {
@@ -317,11 +322,13 @@ impl SessionState {
         }
         self.next_response_id += 1;
         let response_id = format!("resp_{}", self.next_response_id);
+        trim_history_if_needed(&mut self.history);
         let body = build_chat_request(
             &self.model,
             self.instructions.as_deref(),
             &self.history,
             &self.tools,
+            self.thinking.as_deref(),
         );
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let cancel = CancellationToken::new();
@@ -463,6 +470,7 @@ async fn run_client_task(
     url: String,
     api_key: String,
     model: String,
+    thinking: Option<String>,
     redactor: Redactor,
     session: RealtimeSessionConfig,
     event_tx: mpsc::Sender<RealtimeEvent>,
@@ -484,6 +492,7 @@ async fn run_client_task(
         event_tx,
         next_response_id: 0,
         wire_sink,
+        thinking,
     };
     loop {
         let event = if let Some(flight) = state.in_flight.as_mut() {

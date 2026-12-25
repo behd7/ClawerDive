@@ -358,6 +358,7 @@ mod tests {
                 model: "test-model".to_owned(),
                 vad_mode: Some(VadMode::SemanticVad),
                 voice: Some("Cherry".to_owned()),
+                thinking: None,
             },
         );
         let session = RealtimeSessionConfig {

@@ -226,6 +226,7 @@ fn provider_for(port: u16) -> OpenAiCompatVlmProvider {
             model: "deepseek-v4.1-flash-test".to_owned(),
             vad_mode: None,
             voice: None,
+            thinking: Some("disabled".to_owned()),
         },
     )
 }
@@ -274,6 +275,7 @@ async fn openai_compat_vlm_parallel_tools_cancel_and_recovery() {
     assert_eq!(body1["model"], "deepseek-v4.1-flash-test");
     assert_eq!(body1["stream"], true);
     assert_eq!(body1["stream_options"]["include_usage"], true);
+    assert_eq!(body1["thinking"]["type"], "disabled");
     assert_eq!(body1["messages"][0]["role"], "system");
     assert_eq!(body1["tools"][0]["function"]["name"], "desktop_click");
     assert!(body1.to_string().contains("data:image/jpeg;base64,"));

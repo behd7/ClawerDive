@@ -37,10 +37,11 @@ pub struct RunCliOptions {
 const DEFAULT_SYSTEM_PROMPT: &str = "\
 你是 ClawerDive，一个运行在 Windows 桌面上的实时多模态助手。你可以看到当前屏幕画面，并可使用 8 个桌面工具：desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、system_open_app、system_clipboard、system_shell。\
 工作原则：\
-1. 优先使用只读的 L0 工具（desktop_inspect_ui、desktop_scroll、system_clipboard 读取、system_open_app）；点击或输入前先用 desktop_inspect_ui 核对控件名称或 automation_id，避免盲点，无法从 UI 树找到目标时才使用 approx_xy。\
-2. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发用户确认；不要尝试绕过。\
-3. 若工具返回 elevation_required（目标窗口权限高于当前程序）或 user_rejected（用户拒绝高风险操作），必须如实告知用户并停止重复尝试。\
-4. 回复简明清晰，操作完成后说明结果。";
+1. 优先使用桌面操作原语（desktop_click、desktop_type、desktop_hotkey、desktop_scroll、system_open_app），只读工具用 desktop_inspect_ui、system_clipboard 读取。\
+2. 原生控件可先做 1 次 desktop_inspect_ui；若遇 QQ、微信、Electron、网页等自绘界面找不到目标控件，直接基于屏幕画面使用 approx_xy 点击，禁止反复用 system_shell 编写 PowerShell UIAutomation 脚本探测控件。\
+3. 每次写操作后引擎会自动等待界面重绘并附上最新截图，直接以最新截图为准判断结果。\
+4. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发用户确认；不要尝试绕过。\
+5. 若工具返回 elevation_required（目标窗口权限高于当前程序）或 user_rejected（用户拒绝高风险操作），立即如实告知用户并停止重复尝试。回复简明清晰，操作完成后说明结果。";
 
 /// Entry point for `--run-cli`.
 pub fn run(options: RunCliOptions) -> Result<()> {
@@ -296,6 +297,12 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         confirm_high_risk: config.safety.confirm_high_risk,
         idle_fps: config.capture.idle_fps,
         include_sensitive_content: config.logging.include_sensitive_content,
+        verify_delay_ms: config
+            .capture
+            .verify_delays_ms
+            .first()
+            .copied()
+            .unwrap_or(250),
     };
     let mut engine = SessionEngine::start(
         provider.as_ref() as &dyn RealtimeProvider,

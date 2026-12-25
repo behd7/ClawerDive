@@ -84,6 +84,7 @@ pub struct EngineOptions {
     pub confirm_high_risk: bool,
     pub idle_fps: f64,
     pub include_sensitive_content: bool,
+    pub verify_delay_ms: u64,
 }
 
 impl Default for EngineOptions {
@@ -93,6 +94,7 @@ impl Default for EngineOptions {
             confirm_high_risk: true,
             idle_fps: 0.5,
             include_sensitive_content: false,
+            verify_delay_ms: 250,
         }
     }
 }
@@ -132,6 +134,12 @@ enum ToolOutcome {
     TurnEnded,
 }
 
+struct FrameRefreshRequest {
+    wait_for_fresh: bool,
+    timeout: Duration,
+    reply: tokio::sync::oneshot::Sender<()>,
+}
+
 /// End-to-end realtime orchestration engine.
 pub struct SessionEngine {
     sender: RealtimeSender,
@@ -147,10 +155,11 @@ pub struct SessionEngine {
     action_ids: ActionIdGenerator,
     abort_signal: CancellationToken,
     shutdown_token: CancellationToken,
-    frame_notify: Option<Arc<tokio::sync::Notify>>,
+    frame_refresh: Option<tokio::sync::mpsc::Sender<FrameRefreshRequest>>,
     frame_paused: Option<Arc<AtomicBool>>,
     frame_task: Option<JoinHandle<()>>,
     force_encode: Option<Arc<AtomicBool>>,
+    verify_delay_ms: u64,
     ignored_response_ids: HashSet<String>,
     metrics: Arc<MetricsRegistry>,
     telemetry: Option<Arc<TelemetryWriter>>,
@@ -226,10 +235,11 @@ impl SessionEngine {
             action_ids: ActionIdGenerator::new(),
             abort_signal: CancellationToken::new(),
             shutdown_token,
-            frame_notify: None,
+            frame_refresh: None,
             frame_paused: None,
             frame_task: None,
             force_encode: deps.force_encode,
+            verify_delay_ms: options.verify_delay_ms,
             ignored_response_ids: HashSet::new(),
             metrics,
             telemetry,
@@ -262,11 +272,10 @@ impl SessionEngine {
     }
 
     fn spawn_frame_task(&mut self, frames: LatestFrameReceiver, idle_fps: f64) {
-        let notify = Arc::new(tokio::sync::Notify::new());
+        let (refresh_tx, refresh_rx) = tokio::sync::mpsc::channel::<FrameRefreshRequest>(4);
         let paused = Arc::new(AtomicBool::new(false));
         let sender = self.sender.clone();
         let shutdown = self.shutdown_token.clone();
-        let notify_task = Arc::clone(&notify);
         let paused_task = Arc::clone(&paused);
         let metrics = Arc::clone(&self.metrics);
         let fps = if idle_fps.is_finite() && idle_fps > 0.0 {
@@ -280,16 +289,81 @@ impl SessionEngine {
                 frames,
                 sender,
                 shutdown,
-                notify_task,
+                refresh_rx,
                 paused_task,
                 period,
                 metrics,
             )
             .await;
         });
-        self.frame_notify = Some(notify);
+        self.frame_refresh = Some(refresh_tx);
         self.frame_paused = Some(paused);
         self.frame_task = Some(handle);
+    }
+
+    async fn wait_verify_delay(
+        &mut self,
+        kill_token: &CancellationToken,
+    ) -> Result<bool, EngineError> {
+        if self.verify_delay_ms == 0 {
+            return Ok(true);
+        }
+        let kill = kill_token.clone();
+        let user_abort = self.abort_signal.clone();
+        tokio::select! {
+            biased;
+            _ = kill.cancelled() => {
+                self.handle_abort("kill_switch_during_verification").await?;
+                Ok(false)
+            }
+            _ = user_abort.cancelled() => {
+                self.handle_abort("user_abort_during_verification").await?;
+                Ok(false)
+            }
+            _ = tokio::time::sleep(Duration::from_millis(self.verify_delay_ms)) => Ok(true),
+        }
+    }
+
+    async fn request_frame_refresh(
+        &mut self,
+        wait_for_fresh: bool,
+        timeout_ms: u64,
+        kill_token: &CancellationToken,
+    ) -> Result<bool, EngineError> {
+        let Some(refresh_tx) = self.frame_refresh.clone() else {
+            return Ok(true);
+        };
+        if wait_for_fresh {
+            if let Some(force) = &self.force_encode {
+                force.store(true, Ordering::Release);
+            }
+        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if refresh_tx
+            .send(FrameRefreshRequest {
+                wait_for_fresh,
+                timeout: Duration::from_millis(timeout_ms),
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return Ok(true);
+        }
+        let kill = kill_token.clone();
+        let user_abort = self.abort_signal.clone();
+        tokio::select! {
+            biased;
+            _ = kill.cancelled() => {
+                self.handle_abort("kill_switch_during_frame_refresh").await?;
+                Ok(false)
+            }
+            _ = user_abort.cancelled() => {
+                self.handle_abort("user_abort_during_frame_refresh").await?;
+                Ok(false)
+            }
+            _ = reply_rx => Ok(true),
+        }
     }
 
     /// Current execution mode.
@@ -470,7 +544,7 @@ impl SessionEngine {
             chars = text.chars().count(),
             "user input received"
         );
-        let kill_token = self.arm_round()?;
+        let mut kill_token = self.arm_round()?;
         self.current_turn_id = Some(turn_id);
         self.current_turn_started = Some(Instant::now());
         self.turn_tool_rounds = 0;
@@ -479,6 +553,15 @@ impl SessionEngine {
         self.turn_last_total_tokens = None;
         self.turn_total_tokens = 0;
         self.response_tool_counts.clear();
+        if self.frame_refresh.is_some()
+            && !self.request_frame_refresh(true, 150, &kill_token).await?
+        {
+            self.end_round();
+            let elapsed_ms = self.current_turn_started.map(elapsed_ms).unwrap_or(0);
+            self.finalize_turn(turn_id, elapsed_ms, Some("aborted_before_send"));
+            self.abort_signal = CancellationToken::new();
+            return Ok(());
+        }
         self.transition_to(SessionState::Thinking)?;
         if let Err(error) = self.sender.send_text(text.to_owned(), true).await {
             self.event_bus.publish(RuntimeEvent::ProviderError {
@@ -493,7 +576,7 @@ impl SessionEngine {
         }
         self.begin_llm_request();
 
-        let result = self.process_turn(&kill_token).await;
+        let result = self.process_turn(&mut kill_token).await;
         self.end_round();
         if result.is_err() && self.state.state().is_active() {
             let _ = self.transition_to(SessionState::Aborted);
@@ -534,7 +617,10 @@ impl SessionEngine {
         self.response_tool_counts.clear();
     }
 
-    async fn process_turn(&mut self, kill_token: &CancellationToken) -> Result<(), EngineError> {
+    async fn process_turn(
+        &mut self,
+        kill_token: &mut CancellationToken,
+    ) -> Result<(), EngineError> {
         let mut tool_response_ids: HashSet<String> = HashSet::new();
         let mut tool_without_response_id: usize = 0;
 
@@ -789,7 +875,7 @@ impl SessionEngine {
     async fn handle_function_call(
         &mut self,
         request: &FunctionCallRequest,
-        kill_token: &CancellationToken,
+        kill_token: &mut CancellationToken,
     ) -> Result<ToolOutcome, EngineError> {
         match self.state.state() {
             SessionState::Thinking | SessionState::Listening => {
@@ -859,18 +945,18 @@ impl SessionEngine {
             GateDecision::Allow => {
                 self.transition_to(SessionState::Acting)?;
                 match self
-                    .execute_and_report(action_id, request, &parsed, kill_token)
+                    .execute_and_report(action_id, request, &parsed, &*kill_token)
                     .await?
                 {
-                    Some(_outcome) => {
-                        self.finish_action_cycle(true)?;
-                        Ok(ToolOutcome::Continue)
-                    }
+                    Some(_outcome) => Ok(ToolOutcome::Continue),
                     None => Ok(ToolOutcome::Aborted),
                 }
             }
             GateDecision::RequireConfirmation => {
                 self.transition_to(SessionState::Confirming)?;
+                if let Some(switch) = self.kill_switch.as_ref() {
+                    switch.disarm();
+                }
                 let summary = parsed.summary();
                 self.event_bus.publish(RuntimeEvent::ConfirmationRequested {
                     action_id,
@@ -893,17 +979,15 @@ impl SessionEngine {
                 let confirm_future = confirmation.confirm(&tool_name, &summary);
                 tokio::pin!(confirm_future);
                 let decision = {
-                    let kill = kill_token.clone();
                     let user_abort = self.abort_signal.clone();
                     tokio::select! {
                         biased;
-                        _ = kill.cancelled() => None,
                         _ = user_abort.cancelled() => None,
                         approved = &mut confirm_future => Some(approved),
                     }
                 };
                 let Some(approved) = decision else {
-                    self.handle_abort("kill_switch_during_confirmation").await?;
+                    self.handle_abort("user_abort_during_confirmation").await?;
                     return Ok(ToolOutcome::Aborted);
                 };
                 if !approved {
@@ -949,15 +1033,13 @@ impl SessionEngine {
                         );
                     }
                 }
+                *kill_token = self.arm_round()?;
                 self.transition_to(SessionState::Acting)?;
                 match self
-                    .execute_and_report(action_id, request, &parsed, kill_token)
+                    .execute_and_report(action_id, request, &parsed, &*kill_token)
                     .await?
                 {
-                    Some(_outcome) => {
-                        self.finish_action_cycle(true)?;
-                        Ok(ToolOutcome::Continue)
-                    }
+                    Some(_outcome) => Ok(ToolOutcome::Continue),
                     None => Ok(ToolOutcome::Aborted),
                 }
             }
@@ -978,7 +1060,8 @@ impl SessionEngine {
                     )
                     .await
                     .map_err(|error| EngineError::Provider(error.to_string()))?;
-                self.finish_action_cycle(false)?;
+                self.transition_to(SessionState::Verifying)?;
+                self.transition_to(SessionState::Thinking)?;
                 Ok(ToolOutcome::Continue)
             }
         }
@@ -1061,31 +1144,43 @@ impl SessionEngine {
             success: outcome.success,
             elapsed_ms: outcome.elapsed_ms,
         });
-        self.sender
-            .send_function_call_output(
-                FunctionCallOutput {
-                    call_id: request.call_id.clone(),
-                    output: outcome.output.to_string(),
-                },
-                true,
-            )
-            .await
-            .map_err(|error| EngineError::Provider(error.to_string()))?;
-        Ok(Some(outcome))
-    }
-
-    fn finish_action_cycle(&mut self, notify_verification: bool) -> Result<(), EngineError> {
-        self.transition_to(SessionState::Verifying)?;
-        if notify_verification {
-            if let Some(force) = &self.force_encode {
-                force.store(true, Ordering::Release);
+        let modifies_screen = modifies_screen(call);
+        if modifies_screen {
+            self.transition_to(SessionState::Verifying)?;
+            if self.frame_refresh.is_some() {
+                if !self.wait_verify_delay(kill_token).await? {
+                    return Ok(None);
+                }
+                if !self.request_frame_refresh(true, 200, kill_token).await? {
+                    return Ok(None);
+                }
             }
-            if let Some(notify) = &self.frame_notify {
-                notify.notify_one();
-            }
+            self.sender
+                .send_function_call_output(
+                    FunctionCallOutput {
+                        call_id: request.call_id.clone(),
+                        output: outcome.output.to_string(),
+                    },
+                    true,
+                )
+                .await
+                .map_err(|error| EngineError::Provider(error.to_string()))?;
+            self.transition_to(SessionState::Thinking)?;
+        } else {
+            self.sender
+                .send_function_call_output(
+                    FunctionCallOutput {
+                        call_id: request.call_id.clone(),
+                        output: outcome.output.to_string(),
+                    },
+                    true,
+                )
+                .await
+                .map_err(|error| EngineError::Provider(error.to_string()))?;
+            self.transition_to(SessionState::Verifying)?;
+            self.transition_to(SessionState::Thinking)?;
         }
-        self.transition_to(SessionState::Thinking)?;
-        Ok(())
+        Ok(Some(outcome))
     }
 
     async fn handle_abort(&mut self, reason: &str) -> Result<(), EngineError> {
@@ -1182,7 +1277,7 @@ async fn run_frame_push_task(
     mut frames: LatestFrameReceiver,
     sender: RealtimeSender,
     shutdown: CancellationToken,
-    notify: Arc<tokio::sync::Notify>,
+    mut refresh_rx: tokio::sync::mpsc::Receiver<FrameRefreshRequest>,
     paused: Arc<AtomicBool>,
     period: Duration,
     metrics: Arc<MetricsRegistry>,
@@ -1205,7 +1300,34 @@ async fn run_frame_push_task(
                     None => break,
                 }
             }
-            _ = ticker.tick() => {
+            request = refresh_rx.recv() => {
+                let Some(FrameRefreshRequest { wait_for_fresh, timeout, reply }) = request else {
+                    break;
+                };
+                if wait_for_fresh {
+                    let deadline = tokio::time::sleep(timeout);
+                    tokio::pin!(deadline);
+                    loop {
+                        tokio::select! {
+                            _ = shutdown.cancelled() => {
+                                let _ = reply.send(());
+                                return;
+                            }
+                            _ = &mut deadline => break,
+                            latest = frames.recv_latest() => {
+                                match latest {
+                                    Some(frame) => {
+                                        if frame.format == FrameFormat::Jpeg {
+                                            cached = Some(frame.data.clone());
+                                            break;
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                }
                 if !paused.load(Ordering::Acquire) {
                     if let Some(data) = cached.as_ref() {
                         if sender.send_image_jpeg(data.clone()).await.is_ok() {
@@ -1214,8 +1336,9 @@ async fn run_frame_push_task(
                         }
                     }
                 }
+                let _ = reply.send(());
             }
-            _ = notify.notified() => {
+            _ = ticker.tick() => {
                 if !paused.load(Ordering::Acquire) {
                     if let Some(data) = cached.as_ref() {
                         if sender.send_image_jpeg(data.clone()).await.is_ok() {
@@ -1227,6 +1350,18 @@ async fn run_frame_push_task(
             }
         }
     }
+}
+
+fn modifies_screen(call: &DesktopToolCall) -> bool {
+    matches!(
+        call,
+        DesktopToolCall::DesktopClick { .. }
+            | DesktopToolCall::DesktopType { .. }
+            | DesktopToolCall::DesktopHotkey { .. }
+            | DesktopToolCall::DesktopScroll { .. }
+            | DesktopToolCall::SystemOpenApp { .. }
+            | DesktopToolCall::SystemShell { .. }
+    )
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

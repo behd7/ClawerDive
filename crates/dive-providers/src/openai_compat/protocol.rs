@@ -8,8 +8,12 @@ use serde_json::{json, Map, Value};
 
 use crate::realtime::{TokenUsage, ToolDefinition};
 
-/// Maximum number of non-system history messages retained for a request.
-pub(crate) const MAX_HISTORY_MESSAGES: usize = 40;
+/// Hysteresis watermark: trigger one block trim only above 64 messages.
+pub(crate) const HISTORY_HIGH_WATERMARK: usize = 64;
+/// Block trim target: after trimming keep at most 32 recent messages.
+pub(crate) const HISTORY_LOW_WATERMARK: usize = 32;
+/// Defensive maximum number of non-system history messages retained.
+pub(crate) const MAX_HISTORY_MESSAGES: usize = HISTORY_HIGH_WATERMARK;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompletedToolCall {
@@ -356,11 +360,26 @@ pub(crate) fn compress_old_images(messages: &[Value]) -> Vec<Value> {
     result
 }
 
+/// Block-level history trim with hysteresis to preserve KV prefix cache.
+pub(crate) fn trim_history_if_needed(history: &mut Vec<Value>) {
+    if history.len() <= HISTORY_HIGH_WATERMARK {
+        return;
+    }
+    let mut drain_count = history.len().saturating_sub(HISTORY_LOW_WATERMARK);
+    while drain_count < history.len()
+        && history[drain_count].get("role").and_then(Value::as_str) == Some("tool")
+    {
+        drain_count += 1;
+    }
+    history.drain(..drain_count);
+}
+
 pub(crate) fn build_chat_request(
     model: &str,
     instructions: Option<&str>,
     messages: &[Value],
     tools: &[ToolDefinition],
+    thinking: Option<&str>,
 ) -> Value {
     let mut start = messages.len().saturating_sub(MAX_HISTORY_MESSAGES);
     while start < messages.len()
@@ -381,6 +400,11 @@ pub(crate) fn build_chat_request(
         "stream_options": {"include_usage": true},
         "messages": wire_messages,
     });
+    if let Some(thinking) = thinking {
+        if let Some(object) = body.as_object_mut() {
+            object.insert("thinking".to_owned(), json!({"type": thinking}));
+        }
+    }
     if !tools.is_empty() {
         let wire_tools: Vec<Value> = tools
             .iter()
@@ -474,6 +498,7 @@ mod tests {
                 model: "test-vlm".to_owned(),
                 vad_mode: None,
                 voice: None,
+                thinking: None,
             },
         )
     }
@@ -506,6 +531,7 @@ mod tests {
                 model: "m".to_owned(),
                 vad_mode: None,
                 voice: None,
+                thinking: None,
             },
         );
         assert_eq!(
@@ -528,6 +554,7 @@ mod tests {
                 model: "m".to_owned(),
                 vad_mode: None,
                 voice: None,
+                thinking: None,
             },
         );
         assert!(matches!(
@@ -602,7 +629,7 @@ mod tests {
             parse_sse_data(r#"{"choices":[{"delta":{"content":"x"}}]}"#),
             SsePayload::Chunk(_)
         ));
-        let body = build_chat_request("test-vlm", None, &[], &[]);
+        let body = build_chat_request("test-vlm", None, &[], &[], None);
         assert_eq!(body["stream_options"]["include_usage"], true);
         let debug = format!("{:?}", parse_sse_data(tail));
         assert!(!debug.is_empty());
@@ -615,15 +642,61 @@ mod tests {
             json!({"role": "assistant", "content": "b"}),
             json!({"role": "tool", "tool_call_id": "call_1", "content": "{}"}),
         ];
-        for index in 0..39 {
+        for index in 0..63 {
             messages.push(json!({"role": "user", "content": format!("m{index}")}));
         }
-        assert_eq!(messages.len(), 42);
-        let body = build_chat_request("test-vlm", None, &messages, &[]);
+        assert_eq!(messages.len(), 66);
+        let body = build_chat_request("test-vlm", None, &messages, &[], None);
         let wire = body["messages"].as_array().expect("messages");
-        assert_eq!(wire.len(), 39);
+        assert_eq!(wire.len(), 63);
         assert_eq!(wire[0]["role"], "user");
         assert!(!wire.iter().any(|message| message["role"] == "tool"));
+    }
+
+    #[test]
+    fn thinking_mode_is_emitted_only_when_configured() {
+        let disabled = build_chat_request("test-vlm", None, &[], &[], Some("disabled"));
+        assert_eq!(disabled["thinking"]["type"], "disabled");
+        let none = build_chat_request("test-vlm", None, &[], &[], None);
+        assert!(none.get("thinking").is_none());
+    }
+
+    #[test]
+    fn block_trim_preserves_prefix_until_high_watermark() {
+        let mut history: Vec<Value> = (0..64)
+            .map(|index| json!({"role": "user", "content": format!("m{index}")}))
+            .collect();
+        let first_before = history[0].clone();
+        trim_history_if_needed(&mut history);
+        assert_eq!(history.len(), 64);
+        assert_eq!(history[0], first_before);
+
+        history.push(json!({"role": "assistant", "content": "extra"}));
+        assert_eq!(history.len(), 65);
+        trim_history_if_needed(&mut history);
+        assert!(history.len() <= HISTORY_LOW_WATERMARK);
+        assert_ne!(history[0]["role"], "tool");
+        let stable_prefix = history[0].clone();
+        while history.len() < 64 {
+            history.push(json!({"role": "user", "content": "steady"}));
+        }
+        trim_history_if_needed(&mut history);
+        assert_eq!(history.len(), 64);
+        assert_eq!(history[0], stable_prefix);
+
+        // Boundary whose low-watermark head is a tool message skips it.
+        let mut boundary: Vec<Value> = (0..65)
+            .map(|index| {
+                if index == 33 {
+                    json!({"role": "tool", "tool_call_id": "c1", "content": "{}"})
+                } else {
+                    json!({"role": "user", "content": format!("u{index}")})
+                }
+            })
+            .collect();
+        trim_history_if_needed(&mut boundary);
+        assert!(boundary.len() <= HISTORY_LOW_WATERMARK);
+        assert_ne!(boundary[0]["role"], "tool");
     }
 
     #[test]
@@ -649,7 +722,7 @@ mod tests {
             json!({"role": "assistant", "content": "ok"}),
             user_message("second", Some(&[4, 5, 6])),
         ];
-        for index in 0..45 {
+        for index in 0..67 {
             messages.push(json!({"role": "user", "content": format!("msg {index}")}));
         }
         let messages_a = vec![
@@ -669,11 +742,11 @@ mod tests {
             description: "click".to_owned(),
             parameters: json!({"type": "object"}),
         }];
-        let body = build_chat_request("test-vlm", Some("be helpful"), &messages, &tools);
+        let body = build_chat_request("test-vlm", Some("be helpful"), &messages, &tools, None);
         assert_eq!(body["model"], "test-vlm");
         assert_eq!(body["stream"], true);
         let wire = body["messages"].as_array().expect("messages");
-        assert_eq!(wire.len(), 41);
+        assert_eq!(wire.len(), 65);
         assert_eq!(wire[0]["role"], "system");
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["name"], "desktop_click");

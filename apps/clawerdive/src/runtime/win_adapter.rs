@@ -31,6 +31,12 @@ use super::executor::{DesktopToolExecutor, ShellOutput, SystemToolRunner};
 
 const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
 const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const POWERSHELL_UTF8_PREFIX: &str = "try { [Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; $OutputEncoding = [System.Text.Encoding]::UTF8; ";
+
+/// Wrap a PowerShell command with UTF-8 console/output encoding setup.
+pub(crate) fn wrap_powershell_utf8_command(command: &str) -> String {
+    format!("{POWERSHELL_UTF8_PREFIX}{command}")
+}
 
 /// Windows-only real `SystemToolRunner` using `Command` and PowerShell.
 #[derive(Debug, Default)]
@@ -93,9 +99,15 @@ impl SystemToolRunner for Win32SystemRunner {
     }
 
     fn run_shell(&self, command: &str, cwd: Option<&str>) -> Result<ShellOutput, WindowsError> {
+        let wrapped_command = wrap_powershell_utf8_command(command);
         let mut child_command = Command::new("powershell.exe");
         child_command
-            .args(["-NoProfile", "-NonInteractive", "-Command", command])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &wrapped_command,
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -417,4 +429,21 @@ pub fn build_runtime_parts(
         capture_guard,
         force_encode,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powershell_command_wrapper_sets_utf8_and_preserves_original() {
+        let command = "Get-ChildItem | Select-Object -ExpandProperty Name";
+        let wrapped = wrap_powershell_utf8_command(command);
+        assert!(wrapped.starts_with(POWERSHELL_UTF8_PREFIX));
+        assert!(wrapped.contains("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"));
+        assert!(wrapped.contains("[Console]::InputEncoding = [System.Text.Encoding]::UTF8"));
+        assert!(wrapped.contains("$OutputEncoding = [System.Text.Encoding]::UTF8"));
+        assert!(wrapped.ends_with(command));
+        assert_eq!(wrap_powershell_utf8_command(""), POWERSHELL_UTF8_PREFIX);
+    }
 }
