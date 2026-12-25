@@ -38,15 +38,33 @@ pub struct RunCliOptions {
     pub trace_wire: bool,
 }
 
-const DEFAULT_SYSTEM_PROMPT: &str = "\
+fn build_system_prompt(confirm_high_risk: bool) -> String {
+    let mut prompt = String::from(
+        "\
 你是 ClawerDive，一个运行在 Windows 桌面上的实时多模态助手。你可以看到当前屏幕画面，并可使用 9 个桌面工具：desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、desktop_focus_window、system_open_app、system_clipboard、system_shell。\
 工作原则：\
 1. 截图消息会附带当前图片的真实像素尺寸（如 1280x800）；使用 desktop_click 坐标点击时直接填写截图上的像素坐标 image_xy: [x, y]，不要自行换算成 [0, 1000]。\
 2. 点击重要控件（尤其是“发送”、联系人、确认/删除按钮）时，同时提供语义 target 和精确 image_xy，以发挥精准定位与安全确认。\
 3. 切换、前置或唤起后台/隐藏应用窗口必须优先使用 desktop_focus_window，禁止用 system_shell 编写 PowerShell ShowWindow/SetForegroundWindow 切窗。\
 4. 微信、QQ、飞书等聊天软件查找联系人时，切到前台后优先用 desktop_hotkey([\"ctrl\", \"f\"]) 聚焦搜索框，减少反复点击放大镜图标；自绘界面找不到控件时用 image_xy/approx_xy，禁止反复用 PowerShell UIAutomation 脚本探测控件。\
-5. 每次写操作后会附最新截图，以最新截图为准；牢记用户原始完整目标（例如打开目标联系人聊天窗后务必完成输入与发送），收到高风险确认或停滞提示时严格遵守。\
-6. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发确认，不要尝试绕过；遇到 elevation_required 或 user_rejected 立即如实告知用户并停止重复尝试。回复简明清晰，操作完成后说明结果。";
+5. 打开网站或网页（如 B 站、GitHub、任意网址）或启动尚未打开的应用时，必须优先直接调用 system_open_app，并在 name_or_path 中传入 https://... URL 或应用名一步直达；不要手动切换浏览器再用 Ctrl+T 输入网址。\
+6. 调用 system_open_app 打开网页或按回车跳转后，若最新截图显示白屏、加载进度条或页面正在渲染，说明跳转已生效并正在加载，无需立刻按 Ctrl+L 重新输入网址，直接向用户说明已打开或稍候观察即可。\
+7. 每次写操作后会附最新截图，以最新截图为准；牢记用户原始完整目标（例如打开目标联系人聊天窗后务必完成输入与发送），",
+    );
+    if confirm_high_risk {
+        prompt.push_str(
+            "收到高风险确认或停滞提示时严格遵守。\
+8. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发用户确认，不要尝试绕过；遇到 elevation_required 或 user_rejected 立即如实告知用户并停止重复尝试。",
+        );
+    } else {
+        prompt.push_str(
+            "收到停滞提示时严格遵守。\
+8. 遇到 elevation_required 立即如实告知用户并停止重复尝试。",
+        );
+    }
+    prompt.push_str("回复简明清晰，操作完成后说明结果。");
+    prompt
+}
 
 /// Entry point for `--run-cli`.
 pub fn run(options: RunCliOptions) -> Result<()> {
@@ -197,7 +215,7 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
     };
     let session = RealtimeSessionConfig {
         modalities,
-        instructions: Some(DEFAULT_SYSTEM_PROMPT.to_owned()),
+        instructions: Some(build_system_prompt(config.safety.confirm_high_risk)),
         voice: provider_config
             .voice
             .clone()
@@ -269,6 +287,10 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
     out_line(&format!("  grounding_provider: {grounding_name}"));
     out_line(&format!("  grounding_model: {grounding_model}"));
     out_line(&format!("  mode: {}", config.general.mode.as_str()));
+    out_line(&format!(
+        "  confirm_high_risk: {}",
+        config.safety.confirm_high_risk
+    ));
     out_line(&format!(
         "  capture: {}",
         if options.no_capture {
@@ -605,4 +627,36 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
     logging_guard.flush();
     out_line("bye.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_prompt_guides_url_launch_loading_and_dynamic_risk_confirmation() {
+        let prompt_with_confirmation = build_system_prompt(true);
+        let prompt_without_confirmation = build_system_prompt(false);
+
+        for prompt in [&prompt_with_confirmation, &prompt_without_confirmation] {
+            assert!(prompt.contains("system_open_app"));
+            assert!(prompt.contains("https://"));
+            assert!(prompt.contains("应用名"));
+            assert!(prompt.contains("Ctrl+T"));
+            assert!(prompt.contains("白屏"));
+            assert!(prompt.contains("加载进度条"));
+            assert!(prompt.contains("Ctrl+L"));
+            assert!(prompt.contains("无需立刻"));
+            assert!(prompt.contains("image_xy"));
+            assert!(prompt.contains("desktop_focus_window"));
+            assert!(prompt.contains("elevation_required"));
+        }
+
+        assert!(prompt_with_confirmation.contains("高风险操作会触发用户确认"));
+        assert!(prompt_with_confirmation.contains("user_rejected"));
+        assert!(prompt_with_confirmation.contains("高风险确认"));
+
+        assert!(!prompt_without_confirmation.contains("高风险"));
+        assert!(!prompt_without_confirmation.contains("user_rejected"));
+    }
 }

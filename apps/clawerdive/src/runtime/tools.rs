@@ -335,12 +335,15 @@ pub fn core_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "system_open_app".to_owned(),
-            description: "Open an application or document by executable name or path."
+            description: "Open a web page or launch an application/document. 可直接传入 http:// 或 https:// 网址（如 https://www.bilibili.com），用系统默认浏览器一步打开网页；也可传入应用名、可执行文件名或应用路径直接启动应用。"
                 .to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "name_or_path": {"type": "string"},
+                    "name_or_path": {
+                        "type": "string",
+                        "description": "可直接传入 http:// 或 https:// 网址（如 https://www.bilibili.com），用系统默认浏览器一步打开网页；也可传入应用名（如 notepad.exe）、可执行文件名或应用路径直接启动应用。"
+                    },
                     "args": {"type": "array", "items": {"type": "string"}}
                 },
                 "required": ["name_or_path"]
@@ -711,6 +714,29 @@ mod tests {
         assert!(definitions
             .iter()
             .all(|tool| tool.parameters["type"] == "object"));
+    }
+
+    #[test]
+    fn system_open_app_description_guides_url_and_app_launch() {
+        let definitions = core_tool_definitions();
+        let definition = definitions
+            .iter()
+            .find(|tool| tool.name == "system_open_app")
+            .expect("system_open_app definition");
+        assert!(definition.description.contains("http://"));
+        assert!(definition.description.contains("https://"));
+        assert!(definition.description.contains("https://www.bilibili.com"));
+        assert!(definition.description.contains("默认浏览器"));
+        assert!(definition.description.contains("应用名"));
+        let name_or_path = &definition.parameters["properties"]["name_or_path"];
+        let param_description = name_or_path["description"]
+            .as_str()
+            .expect("name_or_path description");
+        assert!(param_description.contains("http://"));
+        assert!(param_description.contains("https://"));
+        assert!(param_description.contains("默认浏览器"));
+        assert!(param_description.contains("应用名"));
+        assert!(param_description.contains("路径"));
     }
 
     #[test]
