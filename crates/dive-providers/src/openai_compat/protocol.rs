@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
-use crate::realtime::ToolDefinition;
+use crate::realtime::{TokenUsage, ToolDefinition};
 
 /// Maximum number of non-system history messages retained for a request.
 pub(crate) const MAX_HISTORY_MESSAGES: usize = 40;
@@ -30,6 +30,7 @@ pub(crate) struct ToolCallDelta {
 pub(crate) struct SseChunk {
     pub text_delta: Option<String>,
     pub tool_call_deltas: Vec<ToolCallDelta>,
+    pub usage: Option<TokenUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +57,7 @@ pub(crate) struct SseAccumulator {
     text: String,
     saw_text: bool,
     tool_calls: BTreeMap<usize, PartialToolCall>,
+    usage: Option<TokenUsage>,
 }
 
 impl SseAccumulator {
@@ -64,6 +66,9 @@ impl SseAccumulator {
         if let Some(text) = &delta {
             self.saw_text = true;
             self.text.push_str(text);
+        }
+        if chunk.usage.is_some() {
+            self.usage = chunk.usage;
         }
         for tool in chunk.tool_call_deltas {
             let entry = self.tool_calls.entry(tool.index).or_default();
@@ -86,6 +91,10 @@ impl SseAccumulator {
 
     pub(crate) fn saw_text(&self) -> bool {
         self.saw_text
+    }
+
+    pub(crate) fn usage(&self) -> Option<&TokenUsage> {
+        self.usage.as_ref()
     }
 
     pub(crate) fn finish(self) -> Vec<CompletedToolCall> {
@@ -147,13 +156,21 @@ pub(crate) fn parse_sse_data(payload: &str) -> SsePayload {
         }
         return SsePayload::Ignored;
     }
+    let usage = parse_usage(&value);
     let delta = value
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|choices| choices.first())
         .and_then(|choice| choice.get("delta"));
     let Some(delta) = delta else {
-        return SsePayload::Ignored;
+        return match usage {
+            Some(usage) => SsePayload::Chunk(SseChunk {
+                text_delta: None,
+                tool_call_deltas: Vec::new(),
+                usage: Some(usage),
+            }),
+            None => SsePayload::Ignored,
+        };
     };
     let text_delta = delta
         .get("content")
@@ -189,13 +206,90 @@ pub(crate) fn parse_sse_data(payload: &str) -> SsePayload {
             }
         }
     }
-    if text_delta.is_none() && tool_call_deltas.is_empty() {
+    if text_delta.is_none() && tool_call_deltas.is_empty() && usage.is_none() {
         SsePayload::Ignored
     } else {
         SsePayload::Chunk(SseChunk {
             text_delta,
             tool_call_deltas,
+            usage,
         })
+    }
+}
+
+fn parse_usage(value: &Value) -> Option<TokenUsage> {
+    let usage = value.get("usage")?;
+    if !usage.is_object() {
+        return None;
+    }
+    let cached_tokens = usage
+        .get("prompt_tokens_details")
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+        .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64));
+    Some(TokenUsage {
+        prompt_tokens: usage.get("prompt_tokens").and_then(Value::as_u64),
+        completion_tokens: usage.get("completion_tokens").and_then(Value::as_u64),
+        total_tokens: usage.get("total_tokens").and_then(Value::as_u64),
+        cached_tokens,
+    })
+}
+
+/// Sanitize a wire JSON value for optional `--trace-wire` output.
+pub(crate) fn sanitize_wire_value(value: &Value, secrets: &[&str]) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sanitized = Map::new();
+            for (key, item) in map {
+                let lower = key.to_ascii_lowercase();
+                if matches!(lower.as_str(), "api_key" | "authorization" | "workspace_id") {
+                    sanitized.insert(key.clone(), json!("[REDACTED]"));
+                    continue;
+                }
+                if matches!(lower.as_str(), "image" | "audio" | "screenshot") {
+                    if let Some(text) = item.as_str() {
+                        sanitized.insert(
+                            key.clone(),
+                            json!(format!("[REDACTED_MEDIA:{}_chars]", text.chars().count())),
+                        );
+                        continue;
+                    }
+                }
+                if lower == "url" {
+                    if let Some(text) = item.as_str() {
+                        if text.starts_with("data:") {
+                            sanitized.insert(
+                                key.clone(),
+                                json!(format!("[REDACTED_MEDIA:{}_chars]", text.chars().count())),
+                            );
+                            continue;
+                        }
+                    }
+                }
+                sanitized.insert(key.clone(), sanitize_wire_value(item, secrets));
+            }
+            Value::Object(sanitized)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| sanitize_wire_value(item, secrets))
+                .collect(),
+        ),
+        Value::String(text) => {
+            let mut redacted = text.clone();
+            for secret in secrets {
+                if !secret.is_empty() {
+                    redacted = redacted.replace(secret, "[REDACTED]");
+                }
+            }
+            if redacted.starts_with("data:") {
+                redacted = format!("[REDACTED_MEDIA:{}_chars]", redacted.chars().count());
+            }
+            Value::String(redacted)
+        }
+        other => other.clone(),
     }
 }
 
@@ -284,6 +378,7 @@ pub(crate) fn build_chat_request(
     let mut body = json!({
         "model": model,
         "stream": true,
+        "stream_options": {"include_usage": true},
         "messages": wire_messages,
     });
     if !tools.is_empty() {
@@ -475,6 +570,42 @@ mod tests {
         assert_eq!(calls[1].name, "click");
         assert_eq!(calls[1].arguments_json, "{\"b\":2}");
         assert!(matches!(parse_sse_data("[DONE]"), SsePayload::Done));
+    }
+
+    #[test]
+    fn parses_usage_only_tail_chunk_and_usage_variants() {
+        let tail = r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":30}}}"#;
+        let mut acc = SseAccumulator::default();
+        match parse_sse_data(tail) {
+            SsePayload::Chunk(chunk) => {
+                assert!(chunk.text_delta.is_none());
+                assert!(chunk.tool_call_deltas.is_empty());
+                assert!(chunk.usage.is_some());
+                acc.apply(chunk);
+            }
+            other => panic!("expected usage chunk, got {other:?}"),
+        }
+        let usage = acc.usage().expect("usage captured").clone();
+        assert_eq!(usage.prompt_tokens, Some(100));
+        assert_eq!(usage.completion_tokens, Some(20));
+        assert_eq!(usage.total_tokens, Some(120));
+        assert_eq!(usage.cached_tokens, Some(30));
+
+        let deepseek = r#"{"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":5,"total_tokens":55,"prompt_cache_hit_tokens":12}}"#;
+        match parse_sse_data(deepseek) {
+            SsePayload::Chunk(chunk) => {
+                assert_eq!(chunk.usage.expect("deepseek usage").cached_tokens, Some(12));
+            }
+            other => panic!("expected deepseek usage chunk, got {other:?}"),
+        }
+        assert!(matches!(
+            parse_sse_data(r#"{"choices":[{"delta":{"content":"x"}}]}"#),
+            SsePayload::Chunk(_)
+        ));
+        let body = build_chat_request("test-vlm", None, &[], &[]);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        let debug = format!("{:?}", parse_sse_data(tail));
+        assert!(!debug.is_empty());
     }
 
     #[test]

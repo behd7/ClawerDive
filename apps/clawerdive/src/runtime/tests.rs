@@ -2,11 +2,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dive_core::config::{ExecutionMode, VadMode};
+use dive_core::config::{ExecutionMode, LoggingConfig, VadMode};
 use dive_core::events::RuntimeEvent;
+use dive_core::logging::init_logging_with_counter;
+use dive_core::metrics::MetricsRegistry;
+use dive_core::telemetry::{now_epoch_ms, TelemetryWriter};
 use dive_providers::realtime::{
     BoxFuture, FunctionCallRequest, RealtimeCommand, RealtimeConnection, RealtimeEvent,
-    RealtimeModality, RealtimeProvider, RealtimeSessionConfig,
+    RealtimeModality, RealtimeProvider, RealtimeSessionConfig, TokenUsage,
 };
 use dive_providers::ProviderError;
 use dive_windows::{
@@ -18,7 +21,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::engine::{
-    EngineDependencies, EngineError, EngineOptions, KillSwitch, KillSwitchFactory, SessionEngine,
+    EngineDependencies, EngineError, EngineOptions, KillSwitch, KillSwitchAbortInfo,
+    KillSwitchFactory, SessionEngine,
 };
 use super::executor::{ConfirmationHandler, DesktopToolExecutor, ShellOutput, SystemToolRunner};
 use super::tools::core_tool_definitions;
@@ -156,6 +160,7 @@ fn response_done(id: &str) -> RealtimeEvent {
     RealtimeEvent::ResponseDone {
         response_id: Some(id.to_owned()),
         status: Some("completed".to_owned()),
+        usage: None,
     }
 }
 
@@ -310,6 +315,7 @@ struct MockKillSwitch {
     arm_count: Arc<AtomicUsize>,
     disarm_count: Arc<AtomicUsize>,
     stop_count: Arc<AtomicUsize>,
+    abort_info: Arc<Mutex<Option<KillSwitchAbortInfo>>>,
 }
 
 impl KillSwitch for MockKillSwitch {
@@ -330,6 +336,10 @@ impl KillSwitch for MockKillSwitch {
     fn stop(&self) {
         self.stop_count.fetch_add(1, Ordering::SeqCst);
     }
+
+    fn abort_info(&self) -> Option<KillSwitchAbortInfo> {
+        self.abort_info.lock().ok().and_then(|slot| slot.clone())
+    }
 }
 
 struct MockKillSwitchFactory {
@@ -339,6 +349,7 @@ struct MockKillSwitchFactory {
     disarm_count: Arc<AtomicUsize>,
     stop_count: Arc<AtomicUsize>,
     armed: Arc<AtomicBool>,
+    abort_info: Arc<Mutex<Option<KillSwitchAbortInfo>>>,
 }
 
 impl MockKillSwitchFactory {
@@ -350,6 +361,13 @@ impl MockKillSwitchFactory {
             disarm_count: Arc::new(AtomicUsize::new(0)),
             stop_count: Arc::new(AtomicUsize::new(0)),
             armed: Arc::new(AtomicBool::new(false)),
+            abort_info: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn set_abort_info(&self, info: Option<KillSwitchAbortInfo>) {
+        if let Ok(mut slot) = self.abort_info.lock() {
+            *slot = info;
         }
     }
 
@@ -386,6 +404,7 @@ impl KillSwitchFactory for MockKillSwitchFactory {
             arm_count: Arc::clone(&self.arm_count),
             disarm_count: Arc::clone(&self.disarm_count),
             stop_count: Arc::clone(&self.stop_count),
+            abort_info: Arc::clone(&self.abort_info),
         }))
     }
 }
@@ -447,17 +466,33 @@ async fn start_engine(
     factory: Arc<MockKillSwitchFactory>,
     mode: ExecutionMode,
 ) -> SessionEngine {
+    start_engine_with(provider, executor, confirmation, factory, mode, None, None).await
+}
+
+async fn start_engine_with(
+    provider: &Arc<MockProvider>,
+    executor: Arc<DesktopToolExecutor>,
+    confirmation: Arc<dyn ConfirmationHandler>,
+    factory: Arc<MockKillSwitchFactory>,
+    mode: ExecutionMode,
+    metrics: Option<Arc<MetricsRegistry>>,
+    telemetry: Option<Arc<TelemetryWriter>>,
+) -> SessionEngine {
     let dependencies = EngineDependencies {
         executor,
         confirmation,
         kill_switch_factory: factory,
         frames: None,
         force_encode: None,
+        metrics,
+        telemetry,
+        redactor: None,
     };
     let options = EngineOptions {
         mode,
         confirm_high_risk: true,
         idle_fps: 0.5,
+        include_sensitive_content: false,
     };
     let session = RealtimeSessionConfig {
         modalities: vec![RealtimeModality::Text, RealtimeModality::Audio],
@@ -1186,4 +1221,331 @@ async fn late_response_done_after_rejection_does_not_end_next_turn() {
         dive_core::SessionState::Thinking,
         dive_core::SessionState::Listening
     ));
+}
+
+fn response_done_with_usage(id: &str, usage: Option<TokenUsage>) -> RealtimeEvent {
+    RealtimeEvent::ResponseDone {
+        response_id: Some(id.to_owned()),
+        status: Some("completed".to_owned()),
+        usage,
+    }
+}
+
+#[tokio::test]
+async fn metrics_and_jsonl_cover_full_tool_turn() {
+    let dir = std::env::temp_dir().join(format!(
+        "clawerdive-telemetry-test-{}-{}",
+        std::process::id(),
+        now_epoch_ms()
+    ));
+    let logging_config = LoggingConfig {
+        dir: dir.to_string_lossy().into_owned(),
+        enable_metrics_jsonl: true,
+        trace_wire: false,
+        ..LoggingConfig::default()
+    };
+    let metrics = Arc::new(MetricsRegistry::new());
+    let telemetry = Arc::new(
+        TelemetryWriter::open(
+            &logging_config,
+            &["sk-e2e-secret-value".to_owned()],
+            Arc::clone(&metrics),
+        )
+        .expect("open telemetry"),
+    );
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(saved_controls(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_with(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        Some(Arc::clone(&telemetry)),
+    )
+    .await;
+    let session_id = engine.session_id().to_string();
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "点击保存并完成").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_metric_click",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("resp_tool"),
+            ),
+        )
+        .await;
+        send_event(
+            &event_tx,
+            response_done_with_usage(
+                "resp_tool",
+                Some(TokenUsage {
+                    prompt_tokens: Some(12),
+                    completion_tokens: Some(8),
+                    total_tokens: Some(20),
+                    cached_tokens: Some(4),
+                }),
+            ),
+        )
+        .await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_metric_click");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        send_event(
+            &event_tx,
+            RealtimeEvent::TextDelta {
+                delta: "完成".to_owned(),
+                response_id: Some("resp_final".to_owned()),
+            },
+        )
+        .await;
+        send_event(
+            &event_tx,
+            RealtimeEvent::TextDone {
+                text: "完成".to_owned(),
+                response_id: Some("resp_final".to_owned()),
+            },
+        )
+        .await;
+        send_event(
+            &event_tx,
+            response_done_with_usage(
+                "resp_final",
+                Some(TokenUsage {
+                    prompt_tokens: Some(20),
+                    completion_tokens: Some(5),
+                    total_tokens: Some(25),
+                    cached_tokens: Some(0),
+                }),
+            ),
+        )
+        .await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("点击保存并完成"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server task timed out")
+        .expect("server task failed");
+
+    let snapshot = engine.metrics_snapshot();
+    assert_eq!(snapshot.session.turns_total, 1);
+    assert_eq!(snapshot.session.tool_rounds_total, 1);
+    assert!(snapshot.session.state_durations_ms.contains_key("Thinking"));
+    assert!(snapshot
+        .session
+        .state_durations_ms
+        .contains_key("Verifying"));
+    assert!(snapshot.provider.requests_total >= 2);
+    assert!(snapshot.provider.ttft_ms.count >= 1);
+    assert_eq!(snapshot.provider.prompt_tokens, 32);
+    assert_eq!(snapshot.provider.completion_tokens, 13);
+    assert_eq!(snapshot.provider.total_tokens, 45);
+    assert_eq!(snapshot.provider.cached_tokens, 4);
+    assert_eq!(snapshot.provider.tool_calls_total, 1);
+    assert_eq!(snapshot.localization_uia.uia_exact, 1);
+    assert!(snapshot.localization_uia.uia_calls >= 1);
+    assert_eq!(snapshot.tool.tools["desktop_click"].calls, 1);
+    assert_eq!(snapshot.tool.tools["desktop_click"].successes, 1);
+    assert!(snapshot.safety.risk_l1 >= 1 || snapshot.safety.risk_l2 >= 1);
+
+    engine.shutdown().await.expect("shutdown");
+    telemetry.flush();
+    let metrics_path = telemetry
+        .metrics_path()
+        .expect("metrics path")
+        .to_path_buf();
+    let contents = std::fs::read_to_string(&metrics_path).expect("read jsonl");
+    assert!(!contents.contains("sk-e2e-secret-value"));
+    let mut events = Vec::new();
+    for line in contents.lines().filter(|line| !line.trim().is_empty()) {
+        let parsed: Value = serde_json::from_str(line).expect("each JSONL line must be valid JSON");
+        assert_eq!(parsed["session_id"], session_id);
+        assert!(parsed["ts_ms"].is_u64());
+        events.push(parsed);
+    }
+    for expected in [
+        "session_start",
+        "llm_call",
+        "tool_exec",
+        "safety_decision",
+        "turn_summary",
+        "session_summary",
+    ] {
+        assert!(
+            events.iter().any(|event| event["event"] == expected),
+            "missing JSONL event {expected}"
+        );
+    }
+    assert!(events
+        .iter()
+        .any(|event| event["event"] == "tool_exec" && event["action_id"].is_u64()));
+    assert!(events
+        .iter()
+        .any(|event| event["event"] == "turn_summary" && event["turn_id"].is_u64()));
+    telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn kill_switch_abort_metrics_record_source_and_latency() {
+    let metrics = Arc::new(MetricsRegistry::new());
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_with(
+        &provider,
+        executor,
+        confirmation,
+        Arc::clone(&factory),
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+    )
+    .await;
+    let token = factory.current_token();
+    let triggered = now_epoch_ms().saturating_sub(25);
+    factory.set_abort_info(Some(KillSwitchAbortInfo {
+        source: "physical_mouse_move".to_owned(),
+        triggered_at_ms: Some(triggered),
+    }));
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "急停测试").await;
+        token.cancel();
+        let mut saw_cancel = false;
+        while let Some(command) = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+            .await
+            .ok()
+            .flatten()
+        {
+            if matches!(command, RealtimeCommand::CancelResponse) {
+                saw_cancel = true;
+                break;
+            }
+        }
+        assert!(saw_cancel);
+        drop(event_tx);
+    });
+
+    let turn = tokio::spawn(async move { engine.handle_user_text("急停测试").await });
+    let result = tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("abort turn timed out")
+        .expect("turn task panicked");
+    result.expect("abort should complete cleanly");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.safety.abort_mouse, 1);
+    assert_eq!(snapshot.safety.abort_latency_ms.count, 1);
+    assert!(snapshot.safety.abort_latency_ms.avg >= 20.0);
+    assert_eq!(snapshot.provider.cancel_count, 1);
+}
+
+#[tokio::test]
+async fn turn_span_and_sensitive_log_policy_apply_to_text_logs() {
+    let dir = std::env::temp_dir().join(format!(
+        "clawerdive-log-policy-test-{}-{}",
+        std::process::id(),
+        now_epoch_ms()
+    ));
+    let logging_config = LoggingConfig {
+        dir: dir.to_string_lossy().into_owned(),
+        console_level: "warn".to_owned(),
+        file_level: "info".to_owned(),
+        ..LoggingConfig::default()
+    };
+    let metrics = Arc::new(MetricsRegistry::new());
+    let guard = init_logging_with_counter(
+        &logging_config,
+        &["sk-log-secret".to_owned()],
+        metrics.dropped_log_counter(),
+    )
+    .expect("initialize file logging");
+    let log_path = guard.log_path().to_path_buf();
+
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_with(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "输入秘密sk-log-secret").await;
+        send_event(
+            &event_tx,
+            RealtimeEvent::TextDelta {
+                delta: "输出秘密sk-log-secret".to_owned(),
+                response_id: Some("resp_log".to_owned()),
+            },
+        )
+        .await;
+        send_event(
+            &event_tx,
+            RealtimeEvent::TextDone {
+                text: "输出秘密sk-log-secret".to_owned(),
+                response_id: Some("resp_log".to_owned()),
+            },
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_log")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("输入秘密sk-log-secret"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert!(guard.flush());
+    let log_text = std::fs::read_to_string(&log_path).expect("read log file");
+    assert!(log_text.contains("session_id=sess-"));
+    assert!(log_text.contains("turn_id=1"));
+    assert!(log_text.contains("input=[omitted len="));
+    assert!(log_text.contains("text=[omitted len="));
+    assert!(!log_text.contains("sk-log-secret"));
+    assert!(!log_text.contains("输入秘密"));
+    assert!(!log_text.contains("输出秘密"));
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
 }

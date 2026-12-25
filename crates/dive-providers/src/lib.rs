@@ -19,5 +19,5 @@ pub use openai_compat::{
 pub use realtime::{
     BoxFuture, FunctionCallOutput, FunctionCallRequest, RealtimeCommand, RealtimeConnection,
     RealtimeEvent, RealtimeEventStream, RealtimeModality, RealtimeProvider, RealtimeSender,
-    RealtimeSessionConfig, ToolDefinition, VadMode,
+    RealtimeSessionConfig, TokenUsage, ToolDefinition, VadMode, WireTraceSink,
 };

@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dive_core::config::{RealtimeProviderConfig, VadMode};
@@ -7,7 +7,7 @@ use dive_core::secret::SecretString;
 use dive_providers::openai_compat::OpenAiCompatVlmProvider;
 use dive_providers::realtime::{
     FunctionCallOutput, RealtimeEvent, RealtimeModality, RealtimeProvider, RealtimeSender,
-    RealtimeSessionConfig, ToolDefinition,
+    RealtimeSessionConfig, TokenUsage, ToolDefinition,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,10 +42,19 @@ fn parallel_tools_sse() -> String {
 }
 
 fn text_sse(parts: &[&str]) -> String {
-    let chunks: Vec<Value> = parts
+    let mut chunks: Vec<Value> = parts
         .iter()
         .map(|part| json!({"choices":[{"delta":{"content":part}}]}))
         .collect();
+    chunks.push(json!({
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18,
+            "prompt_tokens_details": {"cached_tokens": 3}
+        }
+    }));
     sse_body(&chunks)
 }
 
@@ -177,6 +186,7 @@ async fn collect_until_response_done(
     Vec<dive_providers::FunctionCallRequest>,
     String,
     String,
+    Option<TokenUsage>,
 ) {
     let mut deltas = Vec::new();
     let mut calls = Vec::new();
@@ -186,8 +196,16 @@ async fn collect_until_response_done(
             RealtimeEvent::TextDelta { delta, .. } => deltas.push(delta),
             RealtimeEvent::TextDone { text, .. } => done_text = text,
             RealtimeEvent::FunctionCallDone(call) => calls.push(call),
-            RealtimeEvent::ResponseDone { response_id, .. } => {
-                return (deltas, calls, done_text, response_id.unwrap_or_default());
+            RealtimeEvent::ResponseDone {
+                response_id, usage, ..
+            } => {
+                return (
+                    deltas,
+                    calls,
+                    done_text,
+                    response_id.unwrap_or_default(),
+                    usage,
+                );
             }
             RealtimeEvent::Unknown { event_type, raw } => {
                 panic!("unexpected event {event_type}: {raw}");
@@ -215,7 +233,13 @@ fn provider_for(port: u16) -> OpenAiCompatVlmProvider {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn openai_compat_vlm_parallel_tools_cancel_and_recovery() {
     let (port, mut requests) = spawn_mock_server().await;
-    let provider = provider_for(port);
+    let wire_events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let wire_capture = Arc::clone(&wire_events);
+    let provider = provider_for(port).with_wire_sink(Arc::new(move |direction, value| {
+        if let Ok(mut guard) = wire_capture.lock() {
+            guard.push((direction.to_owned(), value.clone()));
+        }
+    }));
     let session = RealtimeSessionConfig {
         modalities: vec![RealtimeModality::Text],
         instructions: Some("You are a test desktop assistant.".to_owned()),
@@ -249,11 +273,14 @@ async fn openai_compat_vlm_parallel_tools_cancel_and_recovery() {
     let body1: Value = serde_json::from_str(&request1.body).expect("request body json");
     assert_eq!(body1["model"], "deepseek-v4.1-flash-test");
     assert_eq!(body1["stream"], true);
+    assert_eq!(body1["stream_options"]["include_usage"], true);
     assert_eq!(body1["messages"][0]["role"], "system");
     assert_eq!(body1["tools"][0]["function"]["name"], "desktop_click");
     assert!(body1.to_string().contains("data:image/jpeg;base64,"));
 
-    let (deltas, calls, done_text, response_id) = collect_until_response_done(&mut events).await;
+    let (deltas, calls, done_text, response_id, usage1) =
+        collect_until_response_done(&mut events).await;
+    assert!(usage1.is_none());
     assert!(done_text.is_empty());
     assert!(deltas.is_empty());
     assert_eq!(calls.len(), 2);
@@ -309,12 +336,35 @@ async fn openai_compat_vlm_parallel_tools_cancel_and_recovery() {
                 .is_some_and(|calls| calls.len() == 2)
     }));
 
-    let (deltas2, calls2, done_text2, response_id2) =
+    let (deltas2, calls2, done_text2, response_id2, usage2) =
         collect_until_response_done(&mut events).await;
     assert_eq!(deltas2, vec!["你".to_owned(), "好".to_owned()]);
     assert_eq!(done_text2, "你好");
     assert!(calls2.is_empty());
     assert_eq!(response_id2, "resp_2");
+    let usage2 = usage2.expect("usage parsed from tail chunk");
+    assert_eq!(usage2.prompt_tokens, Some(11));
+    assert_eq!(usage2.completion_tokens, Some(7));
+    assert_eq!(usage2.total_tokens, Some(18));
+    assert_eq!(usage2.cached_tokens, Some(3));
+    {
+        let wire_entries = wire_events.lock().expect("wire events lock");
+        assert!(!wire_entries.is_empty());
+        let has_request = wire_entries.iter().any(|(direction, value)| {
+            direction == "request"
+                && value["stream_options"]["include_usage"] == true
+                && !value.to_string().contains("data:image")
+        });
+        assert!(
+            has_request,
+            "wire trace must include sanitized request metadata"
+        );
+        for (_, value) in wire_entries.iter() {
+            let text = value.to_string();
+            assert!(!text.contains(FAKE_API_KEY));
+            assert!(!text.contains("data:image/jpeg;base64"));
+        }
+    }
 
     // Cancel a slow streaming response, then verify the next turn still works.
     sender

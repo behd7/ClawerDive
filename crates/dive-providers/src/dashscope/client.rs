@@ -11,13 +11,13 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use crate::error::ProviderError;
 use crate::realtime::{
     BoxFuture, RealtimeCommand, RealtimeConnection, RealtimeEvent, RealtimeProvider,
-    RealtimeSessionConfig,
+    RealtimeSessionConfig, WireTraceSink,
 };
 
 use super::protocol::{
     encode_audio_append, encode_function_call_output, encode_image_append, encode_response_cancel,
     encode_response_create, encode_session_update, encode_text_item, parse_server_event,
-    DashScopeRealtimeProvider,
+    sanitize_wire_json, DashScopeRealtimeProvider,
 };
 
 /// Bounded capacity of the upstream command channel.
@@ -98,8 +98,12 @@ async fn send_wire_messages(
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     messages: Vec<serde_json::Value>,
     redactor: &SecretRedactor,
+    wire_sink: Option<&WireTraceSink>,
 ) -> Result<(), ProviderError> {
     for message in messages {
+        if let Some(sink) = wire_sink {
+            sink("send", &sanitize_wire_json(&message));
+        }
         ws.send(Message::text(message.to_string()))
             .await
             .map_err(|error| {
@@ -111,6 +115,7 @@ async fn send_wire_messages(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_connection_task(
     mut ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     mut command_rx: mpsc::Receiver<RealtimeCommand>,
@@ -119,6 +124,7 @@ async fn run_connection_task(
     provider_name: String,
     model: String,
     redacted_url: String,
+    wire_sink: Option<WireTraceSink>,
 ) {
     loop {
         tokio::select! {
@@ -138,7 +144,14 @@ async fn run_connection_task(
                     }
                     Some(command) => {
                         let messages = encode_command(command);
-                        if let Err(error) = send_wire_messages(&mut ws, messages, &redactor).await {
+                        if let Err(error) = send_wire_messages(
+                            &mut ws,
+                            messages,
+                            &redactor,
+                            wire_sink.as_ref(),
+                        )
+                        .await
+                        {
                             let message = redactor.redact(&error.to_string());
                             tracing::warn!(
                                 provider = %provider_name,
@@ -162,6 +175,11 @@ async fn run_connection_task(
             message = ws.next() => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
+                        if let Some(sink) = wire_sink.as_ref() {
+                            if let Ok(raw_value) = serde_json::from_str::<serde_json::Value>(text.as_str()) {
+                                sink("recv", &sanitize_wire_json(&raw_value));
+                            }
+                        }
                         match parse_server_event(text.as_str()) {
                             Ok(event) => {
                                 if event_tx.send(event).await.is_err() {
@@ -271,7 +289,11 @@ impl DashScopeRealtimeProvider {
             )
         })?;
 
-        let initial_update = encode_session_update(&session).to_string();
+        let initial_value = encode_session_update(&session);
+        if let Some(sink) = self.wire_sink.as_ref() {
+            sink("send", &sanitize_wire_json(&initial_value));
+        }
+        let initial_update = initial_value.to_string();
         ws.send(Message::text(initial_update))
             .await
             .map_err(|error| {
@@ -292,6 +314,7 @@ impl DashScopeRealtimeProvider {
             provider_name,
             model,
             redacted_url,
+            self.wire_sink.clone(),
         ));
 
         Ok(RealtimeConnection::from_channels(command_tx, event_rx))

@@ -13,6 +13,7 @@ use dive_capture::windows_backend::{
 };
 use dive_capture::{FrameSource, LatestFrameReceiver, LatestFrameSender};
 use dive_core::config::AppConfig;
+use dive_core::metrics::MetricsRegistry;
 use dive_windows::kill_switch::KillSwitchConfig;
 use dive_windows::win32::clipboard::Win32Clipboard;
 use dive_windows::win32::dpi::{try_enable_per_monitor_v2_dpi, virtual_desktop_rect};
@@ -25,7 +26,7 @@ use windows::core::PCWSTR;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use super::engine::{KillSwitch, KillSwitchFactory};
+use super::engine::{KillSwitch, KillSwitchAbortInfo, KillSwitchFactory};
 use super::executor::{DesktopToolExecutor, ShellOutput, SystemToolRunner};
 
 const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -200,6 +201,16 @@ impl KillSwitch for Win32KillSwitchHandle {
             }
         }
     }
+
+    fn abort_info(&self) -> Option<KillSwitchAbortInfo> {
+        let guard = self.switch.lock().ok()?;
+        let switch = guard.as_ref()?;
+        let reason = switch.abort_reason()?;
+        Some(KillSwitchAbortInfo {
+            source: reason.as_str().to_owned(),
+            triggered_at_ms: switch.triggered_at_ms(),
+        })
+    }
 }
 
 impl Drop for Win32KillSwitchHandle {
@@ -257,10 +268,12 @@ struct CaptureEncodeHandler {
     min_encode_interval: Duration,
     last_encoded_at: Option<Instant>,
     force_encode: Arc<AtomicBool>,
+    metrics: Arc<MetricsRegistry>,
 }
 
 impl CaptureEventHandler for CaptureEncodeHandler {
     fn on_capture_event(&mut self, event: CaptureEvent<'_>) {
+        self.metrics.record_capture_raw();
         let force = self.force_encode.swap(false, Ordering::AcqRel);
         if !force {
             if let Some(last) = self.last_encoded_at {
@@ -270,9 +283,25 @@ impl CaptureEventHandler for CaptureEncodeHandler {
             }
         }
         self.last_encoded_at = Some(Instant::now());
+        let copy_us = u64::try_from(event.copy_time.as_micros()).unwrap_or(u64::MAX);
         match self.processor.process_to_jpeg(event.frame, self.options) {
-            Ok(encoded) => self.sender.publish(encoded.frame),
+            Ok(encoded) => {
+                let total_us = copy_us
+                    .saturating_add(encoded.resize_us)
+                    .saturating_add(encoded.encode_us);
+                self.metrics.record_capture_encoded(
+                    encoded.resize_us,
+                    encoded.encode_us,
+                    total_us,
+                    u64::try_from(encoded.frame.data.len()).unwrap_or(u64::MAX),
+                    force,
+                );
+                self.sender.publish(encoded.frame);
+                self.metrics
+                    .set_capture_channel_dropped(self.sender.dropped_frames());
+            }
             Err(error) => {
+                self.metrics.record_capture_dropped();
                 tracing::warn!(%error, "capture frame encode failed");
             }
         }
@@ -290,6 +319,7 @@ pub struct WindowsRuntimeParts {
 
 fn start_capture_pipeline(
     config: &AppConfig,
+    metrics: &Arc<MetricsRegistry>,
 ) -> Result<(LatestFrameReceiver, WindowsCaptureGuard, Arc<AtomicBool>), String> {
     let (sender, receiver) = LatestFrameChannel::new();
     let options = EncodeOptions {
@@ -306,6 +336,7 @@ fn start_capture_pipeline(
         min_encode_interval,
         last_encoded_at: None,
         force_encode: Arc::clone(&force_encode),
+        metrics: Arc::clone(metrics),
     };
     let stream_options = CaptureStreamOptions {
         warmup_frames: 2,
@@ -315,6 +346,11 @@ fn start_capture_pipeline(
     };
     let session = CaptureSession::start(0, stream_options, handler)
         .map_err(|error| format!("failed to start screen capture: {error}"))?;
+    let selection = session.backend();
+    metrics.set_capture_backend(
+        selection.active.as_str(),
+        selection.fallback_reason.as_deref(),
+    );
     Ok((
         receiver,
         WindowsCaptureGuard {
@@ -329,6 +365,7 @@ pub fn build_runtime_parts(
     config: &AppConfig,
     dry_run: bool,
     no_capture: bool,
+    metrics: Arc<MetricsRegistry>,
 ) -> Result<WindowsRuntimeParts, String> {
     try_enable_per_monitor_v2_dpi().map_err(|error| error.to_string())?;
     let source = WindowsFrameSource::new();
@@ -370,7 +407,7 @@ pub fn build_runtime_parts(
     let (frames, capture_guard, force_encode) = if no_capture {
         (None, None, None)
     } else {
-        let (receiver, guard, force) = start_capture_pipeline(config)?;
+        let (receiver, guard, force) = start_capture_pipeline(config, &metrics)?;
         (Some(receiver), Some(guard), Some(force))
     };
     Ok(WindowsRuntimeParts {

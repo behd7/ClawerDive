@@ -15,6 +15,8 @@ pub struct AppConfig {
     pub grounding: GroundingConfig,
     pub capture: CaptureConfig,
     pub safety: SafetyConfig,
+    #[serde(default)]
+    pub logging: LoggingConfig,
 }
 
 /// General application behavior.
@@ -111,6 +113,33 @@ pub struct CaptureConfig {
     pub stream_max_width: u32,
     pub grounding_max_width: u32,
     pub jpeg_quality: u8,
+}
+
+/// Local runtime logging and telemetry output settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LoggingConfig {
+    pub dir: String,
+    pub console_level: String,
+    pub file_level: String,
+    pub retention_days: u32,
+    pub enable_metrics_jsonl: bool,
+    pub include_sensitive_content: bool,
+    pub trace_wire: bool,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            dir: "./logs".to_owned(),
+            console_level: "warn".to_owned(),
+            file_level: "info".to_owned(),
+            retention_days: 7,
+            enable_metrics_jsonl: true,
+            include_sensitive_content: false,
+            trace_wire: false,
+        }
+    }
 }
 
 /// Safety and human-in-the-loop settings.
@@ -271,6 +300,25 @@ impl AppConfig {
         Ok(config)
     }
 
+    /// Collect all non-empty configured secret values for centralized
+    /// redaction. Values are returned only for in-memory replacement.
+    pub fn collect_secret_values(&self) -> Vec<String> {
+        let mut values = Vec::new();
+        for provider in self.realtime.providers.values() {
+            values.push(provider.api_key.expose().to_owned());
+            if let Some(workspace_id) = &provider.workspace_id {
+                values.push(workspace_id.expose().to_owned());
+            }
+        }
+        for provider in self.grounding.providers.values() {
+            values.push(provider.api_key.expose().to_owned());
+        }
+        values.retain(|value| !value.trim().is_empty());
+        values.sort();
+        values.dedup();
+        values
+    }
+
     /// Validate semantic constraints that TOML deserialization cannot catch.
     pub fn validate(&self) -> Result<(), CoreError> {
         if !self
@@ -332,6 +380,27 @@ impl AppConfig {
             if provider.coord_scale == 0 {
                 return Err(CoreError::ConfigValidation(format!(
                     "grounding.providers.{name}.coord_scale must be greater than 0"
+                )));
+            }
+        }
+
+        if self.logging.dir.trim().is_empty() {
+            return Err(CoreError::ConfigValidation(
+                "logging.dir must not be empty".to_owned(),
+            ));
+        }
+        if self.logging.retention_days == 0 {
+            return Err(CoreError::ConfigValidation(
+                "logging.retention_days must be at least 1".to_owned(),
+            ));
+        }
+        for (field, value) in [
+            ("logging.console_level", &self.logging.console_level),
+            ("logging.file_level", &self.logging.file_level),
+        ] {
+            if tracing_subscriber::EnvFilter::try_new(value).is_err() {
+                return Err(CoreError::ConfigValidation(format!(
+                    "{field} is not a valid tracing filter: `{value}`"
                 )));
             }
         }
@@ -801,5 +870,51 @@ privacy_window_patterns = []
                 .map(SecretString::expose),
             None
         );
+    }
+    #[test]
+    fn logging_config_defaults_backcompat_and_validation() {
+        let config = AppConfig::from_toml_str_with_env(sample_config(), |_| None)
+            .expect("old config without [logging] must stay compatible");
+        assert_eq!(config.logging.dir, "./logs");
+        assert_eq!(config.logging.console_level, "warn");
+        assert_eq!(config.logging.file_level, "info");
+        assert_eq!(config.logging.retention_days, 7);
+        assert!(config.logging.enable_metrics_jsonl);
+        assert!(!config.logging.include_sensitive_content);
+        assert!(!config.logging.trace_wire);
+        let secrets = config.collect_secret_values();
+        assert!(secrets.iter().any(|value| value == "sk-123"));
+        assert!(secrets.iter().any(|value| value == "ws-123"));
+        assert!(secrets.iter().any(|value| value == "sk-456"));
+
+        let with_logging = format!(
+            "{}\n[logging]\ndir = \"./custom-logs\"\nconsole_level = \"info\"\nfile_level = \"debug\"\nretention_days = 3\nenable_metrics_jsonl = false\ninclude_sensitive_content = true\ntrace_wire = true\n",
+            sample_config()
+        );
+        let parsed = AppConfig::from_toml_str_with_env(&with_logging, |_| None)
+            .expect("custom logging config");
+        assert_eq!(parsed.logging.dir, "./custom-logs");
+        assert_eq!(parsed.logging.retention_days, 3);
+        assert!(parsed.logging.include_sensitive_content);
+        assert!(parsed.logging.trace_wire);
+
+        let mut bad = config.clone();
+        bad.logging.retention_days = 0;
+        assert!(matches!(
+            bad.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
+        bad = config.clone();
+        bad.logging.dir = "   ".to_owned();
+        assert!(matches!(
+            bad.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
+        bad = config.clone();
+        bad.logging.file_level = "[[[".to_owned();
+        assert!(matches!(
+            bad.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
     }
 }

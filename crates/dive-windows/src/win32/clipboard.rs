@@ -1,5 +1,6 @@
 //! Win32 clipboard text access with RAII cleanup and bounded retry.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
@@ -17,6 +18,12 @@ use crate::input::ClipboardProvider;
 
 const OPEN_CLIPBOARD_ATTEMPTS: u32 = 10;
 const OPEN_CLIPBOARD_RETRY_DELAY_MS: u64 = 10;
+static CLIPBOARD_RETRY_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative count of clipboard lock retries since process start.
+pub fn clipboard_retry_count() -> u64 {
+    CLIPBOARD_RETRY_COUNT.load(Ordering::Relaxed)
+}
 
 fn clipboard_format() -> u32 {
     u32::from(CF_UNICODETEXT.0)
@@ -34,6 +41,7 @@ impl ClipboardGuard {
                 Err(error) => {
                     last_error = error.to_string();
                     if attempt + 1 < OPEN_CLIPBOARD_ATTEMPTS {
+                        CLIPBOARD_RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
                         std::thread::sleep(Duration::from_millis(OPEN_CLIPBOARD_RETRY_DELAY_MS));
                     }
                 }

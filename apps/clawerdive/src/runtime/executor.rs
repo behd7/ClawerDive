@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use dive_core::metrics::LocalizationSource;
 use dive_core::ActionId;
 use dive_providers::BoxFuture;
 use dive_windows::coords::normalized_to_physical;
@@ -47,6 +48,22 @@ pub struct ToolExecutionOutcome {
     pub success: bool,
     pub output: Value,
     pub elapsed_ms: u64,
+    pub localization_source: Option<LocalizationSource>,
+    pub uia_elapsed_ms: Option<u64>,
+    pub uia_visited_nodes: Option<usize>,
+    pub uia_truncated: bool,
+    pub uia_timed_out: bool,
+    pub error_code: Option<String>,
+}
+
+#[derive(Default)]
+struct ToolTrace {
+    localization_source: Option<LocalizationSource>,
+    uia_elapsed_ms: Option<u64>,
+    uia_visited_nodes: Option<usize>,
+    uia_truncated: bool,
+    uia_timed_out: bool,
+    error_code: Option<String>,
 }
 
 /// Executes `DesktopToolCall` values through injected trait implementations.
@@ -85,17 +102,24 @@ impl DesktopToolExecutor {
         call: &DesktopToolCall,
     ) -> ToolExecutionOutcome {
         let started = Instant::now();
-        let result = self.execute_inner(call).await;
+        let mut trace = ToolTrace::default();
+        let result = self.execute_inner(call, &mut trace).await;
         let (success, output) = match result {
             Ok(value) => (true, value),
-            Err((code, message)) => (
-                false,
-                json!({
-                    "ok": false,
-                    "code": code,
-                    "message": message,
-                }),
-            ),
+            Err((mut code, message)) => {
+                if call.tool_name() == "system_shell" && message.contains("timed out") {
+                    code = "shell_timeout".to_owned();
+                }
+                trace.error_code = Some(code.clone());
+                (
+                    false,
+                    json!({
+                        "ok": false,
+                        "code": code,
+                        "message": message,
+                    }),
+                )
+            }
         };
         let elapsed_ms = elapsed_ms(started);
         tracing::info!(
@@ -109,10 +133,20 @@ impl DesktopToolExecutor {
             success,
             output,
             elapsed_ms,
+            localization_source: trace.localization_source,
+            uia_elapsed_ms: trace.uia_elapsed_ms,
+            uia_visited_nodes: trace.uia_visited_nodes,
+            uia_truncated: trace.uia_truncated,
+            uia_timed_out: trace.uia_timed_out,
+            error_code: trace.error_code,
         }
     }
 
-    async fn execute_inner(&self, call: &DesktopToolCall) -> Result<Value, (String, String)> {
+    async fn execute_inner(
+        &self,
+        call: &DesktopToolCall,
+        trace: &mut ToolTrace,
+    ) -> Result<Value, (String, String)> {
         if self.dry_run && is_write_like(call) {
             return Ok(json!({
                 "ok": true,
@@ -127,6 +161,10 @@ impl DesktopToolExecutor {
                     .inspect_ui(*limit)
                     .await
                     .map_err(|error| map_windows_error("UIA snapshot failed", error))?;
+                trace.uia_elapsed_ms = Some(elapsed_f64_ms(snapshot.elapsed_ms));
+                trace.uia_visited_nodes = Some(snapshot.visited_nodes);
+                trace.uia_truncated = snapshot.truncated;
+                trace.uia_timed_out = snapshot.timed_out;
                 let controls: Vec<Value> = snapshot.controls.iter().map(control_to_json).collect();
                 Ok(json!({
                     "ok": true,
@@ -142,7 +180,9 @@ impl DesktopToolExecutor {
                 button,
                 approx_xy,
             } => {
-                let point = self.resolve_point(target.as_deref(), *approx_xy).await?;
+                let point = self
+                    .resolve_point(target.as_deref(), *approx_xy, trace)
+                    .await?;
                 let button = *button;
                 self.run_input(move |input| input.click(point, button))
                     .await
@@ -161,7 +201,7 @@ impl DesktopToolExecutor {
                 clear_first,
             } => {
                 let point = if target.is_some() {
-                    Some(self.resolve_point(target.as_deref(), None).await?)
+                    Some(self.resolve_point(target.as_deref(), None, trace).await?)
                 } else {
                     None
                 };
@@ -207,7 +247,7 @@ impl DesktopToolExecutor {
                 target,
             } => {
                 let point = if target.is_some() {
-                    Some(self.resolve_point(target.as_deref(), None).await?)
+                    Some(self.resolve_point(target.as_deref(), None, trace).await?)
                 } else {
                     None
                 };
@@ -348,13 +388,27 @@ impl DesktopToolExecutor {
         &self,
         target: Option<&str>,
         approx_xy: Option<NormalizedPoint>,
+        trace: &mut ToolTrace,
     ) -> Result<PhysicalPoint, (String, String)> {
         if let Some(target_text) = target.map(str::trim).filter(|value| !value.is_empty()) {
             match self.inspect_ui(UIA_TARGET_LOOKUP_LIMIT).await {
                 Ok(snapshot) => {
+                    trace.uia_elapsed_ms = Some(elapsed_f64_ms(snapshot.elapsed_ms));
+                    trace.uia_visited_nodes = Some(snapshot.visited_nodes);
+                    trace.uia_truncated = snapshot.truncated;
+                    trace.uia_timed_out = snapshot.timed_out;
                     if let Some(point) =
                         find_matching_control_point(&snapshot.controls, target_text, self.monitor)
                     {
+                        let exact = snapshot.controls.iter().any(|control| {
+                            control.name.eq_ignore_ascii_case(target_text)
+                                || control.automation_id.eq_ignore_ascii_case(target_text)
+                        });
+                        trace.localization_source = Some(if exact {
+                            LocalizationSource::UiaExact
+                        } else {
+                            LocalizationSource::UiaContains
+                        });
                         return Ok(point);
                     }
                 }
@@ -368,8 +422,10 @@ impl DesktopToolExecutor {
                 Err(_) => {}
             }
             if let Some(point) = approx_xy {
+                trace.localization_source = Some(LocalizationSource::ApproxXyFallback);
                 return self.approx_to_point(point);
             }
+            trace.localization_source = Some(LocalizationSource::TargetNotFound);
             return Err((
                 "target_not_found".to_owned(),
                 format!(
@@ -378,6 +434,7 @@ impl DesktopToolExecutor {
             ));
         }
         if let Some(point) = approx_xy {
+            trace.localization_source = Some(LocalizationSource::ApproxXyFallback);
             return self.approx_to_point(point);
         }
         Err((
@@ -423,6 +480,10 @@ fn control_to_json(control: &UiaControlSnapshot) -> Value {
         "is_enabled": control.is_enabled,
         "is_offscreen": control.is_offscreen,
     })
+}
+
+fn elapsed_f64_ms(value: f64) -> u64 {
+    u64::try_from(value.max(0.0).round() as u128).unwrap_or(u64::MAX)
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

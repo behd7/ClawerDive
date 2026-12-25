@@ -7,8 +7,13 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context, Result};
 use dive_core::config::{AppConfig, ExecutionMode, VadMode};
 use dive_core::events::RuntimeEvent;
-use dive_core::logging::init_tracing;
-use dive_providers::realtime::{RealtimeModality, RealtimeProvider, RealtimeSessionConfig};
+use dive_core::logging::init_logging_with_counter;
+use dive_core::metrics::MetricsRegistry;
+use dive_core::secret::LogRedactor;
+use dive_core::telemetry::TelemetryWriter;
+use dive_providers::realtime::{
+    RealtimeModality, RealtimeProvider, RealtimeSessionConfig, WireTraceSink,
+};
 use dive_providers::{BoxFuture, DashScopeRealtimeProvider, OpenAiCompatVlmProvider};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
@@ -26,6 +31,7 @@ pub struct RunCliOptions {
     pub text_only: bool,
     pub dry_run: bool,
     pub no_capture: bool,
+    pub trace_wire: bool,
 }
 
 const DEFAULT_SYSTEM_PROMPT: &str = "\
@@ -121,7 +127,6 @@ fn parse_mode(raw: &str) -> Option<ExecutionMode> {
 
 #[cfg(target_os = "windows")]
 async fn run_async(options: RunCliOptions) -> Result<()> {
-    init_tracing("info").context("failed to initialize tracing")?;
     let (config_path, dotenv_loaded, config) = match &options.config_path {
         Some(path) => {
             let (config, dotenv) = AppConfig::load_from_file_with_dotenv_and_provider(
@@ -156,6 +161,29 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         .cloned()
         .ok_or_else(|| anyhow!("realtime provider `{provider_name}` is not configured"))?;
     let kind = provider_config.kind.clone();
+    let mut logging_config = config.logging.clone();
+    if options.trace_wire {
+        logging_config.trace_wire = true;
+    }
+    let secrets = config.collect_secret_values();
+    let metrics = Arc::new(MetricsRegistry::new());
+    let logging_guard =
+        init_logging_with_counter(&logging_config, &secrets, metrics.dropped_log_counter())
+            .context("failed to initialize logging")?;
+    let telemetry = Arc::new(
+        TelemetryWriter::open(&logging_config, &secrets, Arc::clone(&metrics))
+            .context("failed to initialize telemetry writer")?,
+    );
+    let wire_sink: Option<WireTraceSink> = if logging_config.trace_wire {
+        let writer = Arc::clone(&telemetry);
+        Some(Arc::new(
+            move |direction: &str, value: &serde_json::Value| {
+                writer.write_wire(direction, value);
+            },
+        ))
+    } else {
+        None
+    };
     let modalities = if options.text_only {
         vec![RealtimeModality::Text]
     } else {
@@ -173,14 +201,20 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         tools: core_tool_definitions(),
     };
     let provider: Arc<dyn RealtimeProvider> = match kind.as_str() {
-        "qwen_omni_realtime" => Arc::new(DashScopeRealtimeProvider::new(
-            provider_name.clone(),
-            provider_config,
-        )),
-        "openai_compat_vlm" => Arc::new(OpenAiCompatVlmProvider::new(
-            provider_name.clone(),
-            provider_config,
-        )),
+        "qwen_omni_realtime" => {
+            let mut built = DashScopeRealtimeProvider::new(provider_name.clone(), provider_config);
+            if let Some(sink) = wire_sink.clone() {
+                built = built.with_wire_sink(sink);
+            }
+            Arc::new(built)
+        }
+        "openai_compat_vlm" => {
+            let mut built = OpenAiCompatVlmProvider::new(provider_name.clone(), provider_config);
+            if let Some(sink) = wire_sink.clone() {
+                built = built.with_wire_sink(sink);
+            }
+            Arc::new(built)
+        }
         other => bail!("unsupported realtime provider kind `{other}`"),
     };
 
@@ -219,6 +253,7 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         &config,
         options.dry_run,
         options.no_capture,
+        Arc::clone(&metrics),
     )
     .map_err(|error| anyhow!("{error}"))
     .context("failed to assemble Windows runtime")?;
@@ -252,11 +287,15 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         kill_switch_factory: parts.kill_switch_factory,
         frames: parts.frames,
         force_encode: parts.force_encode,
+        metrics: Some(Arc::clone(&metrics)),
+        telemetry: Some(Arc::clone(&telemetry)),
+        redactor: Some(Arc::new(LogRedactor::new(secrets.clone()))),
     };
     let engine_options = EngineOptions {
         mode: config.general.mode,
         confirm_high_risk: config.safety.confirm_high_risk,
         idle_fps: config.capture.idle_fps,
+        include_sensitive_content: config.logging.include_sensitive_content,
     };
     let mut engine = SessionEngine::start(
         provider.as_ref() as &dyn RealtimeProvider,
@@ -266,6 +305,22 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
     )
     .await
     .context("failed to start session engine")?;
+
+    out_line(&format!("  session_id: {}", engine.session_id()));
+    out_line(&format!(
+        "  log_file: {}",
+        logging_guard.log_path().display()
+    ));
+    out_line(&format!(
+        "  metrics_file: {}",
+        telemetry
+            .metrics_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "disabled".to_owned())
+    ));
+    if let Some(path) = telemetry.wire_path() {
+        out_line(&format!("  wire_file: {}", path.display()));
+    }
 
     let mut event_rx = engine.subscribe_events();
     let event_shutdown = CancellationToken::new();
@@ -319,7 +374,7 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         }
     });
 
-    out_line("Type text and press Enter. Commands: /quit, /abort, /mode drive|ask|guide");
+    out_line("Type text and press Enter. Commands: /stats, /quit, /abort, /mode drive|ask|guide");
     let mut pending_mode: Option<ExecutionMode> = None;
     let mut shutdown_requested = false;
 
@@ -344,6 +399,7 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         }
         match trimmed {
             "/quit" | "/exit" => break,
+            "/stats" => out_line(&engine.metrics_snapshot().format_cli_report()),
             "/abort" => out_line("(no active turn to abort)"),
             _ if trimmed.starts_with("/mode") => {
                 let arg = trimmed.trim_start_matches("/mode").trim();
@@ -420,6 +476,9 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
                                 continue;
                             }
                             match command {
+                                "/stats" => {
+                                    out_line(&metrics.snapshot().format_cli_report());
+                                }
                                 "/abort" => {
                                     out_line("[abort] cancelling current turn...");
                                     turn_abort.cancel();
@@ -473,6 +532,19 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
     }
     stdin_handle.abort();
     shutdown_result.context("failed to shut down session engine")?;
+    telemetry.flush();
+    let summary = metrics.snapshot();
+    out_line("");
+    out_line(&summary.format_exit_summary());
+    out_line(&format!("log_file: {}", logging_guard.log_path().display()));
+    if let Some(path) = telemetry.metrics_path() {
+        out_line(&format!("metrics_file: {}", path.display()));
+    }
+    if let Some(path) = telemetry.wire_path() {
+        out_line(&format!("wire_file: {}", path.display()));
+    }
+    telemetry.shutdown();
+    logging_guard.flush();
     out_line("bye.");
     Ok(())
 }

@@ -14,7 +14,7 @@ ClawerDive - realtime multimodal desktop assistant (Phase 1 MVP)
 USAGE:
     clawerdive --check-config [path]
     clawerdive --check-windows
-    clawerdive --run-cli [--config <path>] [--provider <name>] [--text-only] [--dry-run] [--no-capture]
+    clawerdive --run-cli [--config <path>] [--provider <name>] [--text-only] [--dry-run] [--no-capture] [--trace-wire]
     clawerdive --bench-capture [frames] [--max-width <u32>] [--quality <u8>]
     clawerdive --help
 
@@ -28,6 +28,7 @@ OPTIONS:
     --text-only              Request text-only realtime modalities for --run-cli
     --dry-run                Do not execute write tools in --run-cli
     --no-capture             Disable screen capture streaming in --run-cli
+    --trace-wire             Enable sanitized wire JSONL capture for --run-cli
     --bench-capture [frames] Windows capture + resize + JPEG benchmark (default frames: 30)
     --max-width <u32>        Maximum benchmark output width (default: 1280)
     --quality <u8>           Benchmark JPEG quality, 1..=100 (default: 70)
@@ -131,6 +132,7 @@ fn parse_run_cli_args(args: &[String]) -> Result<cli::RunCliOptions> {
     let mut text_only = false;
     let mut dry_run = false;
     let mut no_capture = false;
+    let mut trace_wire = false;
     let mut index = 0usize;
 
     while index < args.len() {
@@ -161,6 +163,10 @@ fn parse_run_cli_args(args: &[String]) -> Result<cli::RunCliOptions> {
                 no_capture = true;
                 index += 1;
             }
+            "--trace-wire" => {
+                trace_wire = true;
+                index += 1;
+            }
             other => bail!("unknown --run-cli argument `{other}`\n\n{HELP}"),
         }
     }
@@ -171,6 +177,7 @@ fn parse_run_cli_args(args: &[String]) -> Result<cli::RunCliOptions> {
         text_only,
         dry_run,
         no_capture,
+        trace_wire,
     })
 }
 

@@ -320,6 +320,7 @@ privacy_window_patterns = ["(?i)1password", "(?i)bitwarden", "(?i)keepass"]
 - [x] `dive-providers`：实现 `DashScopeQwenRealtime` WebSocket 客户端（连接、`session.update`、推图片帧、文字/语音输入、接收并回传 Function Calling；已完成协议单测与本地回环 WebSocket 集成测试，真实百炼云端 `wss://` 联调留待 Phase 1D 配真实 Key 实测）
 - [x] `dive-core`：打通状态机与端到端闭环（已实现 `EventBus`/`ActionId`、`dive-safety` 风险分类器、平台无关 `SessionEngine`、8 个核心桌面原语、Windows 运行时适配与 `--run-cli` 交互闭环，通过 7 项离线端到端 Mock 集成测试；真机百炼凭证与 3 场景实测待主人体验验收）
 - [x] Phase 1E 增强（提前落地）：`openai_compat_vlm` 多模态 HTTP 流式适配器（支持 `deepseek-v4.1-flash-1214`、并行工具调用、取消保护与旧图裁剪）、`.env`/`config.local.toml` 自动发现与按激活 Provider 解析环境变量
+- [x] Phase 1F 观测增强：滚动脱敏文件日志、有界 JSONL 指标/协议追踪、`MetricsRegistry` 全链路指标聚合、Provider Token `usage` 解析与 CLI `/stats` 实时面板/退出汇总
 - **验收标准**：能用文字或语音完成 3 个跨应用实测任务（例如「打开记事本写一段内容并保存到桌面」、「打开浏览器搜索指定内容」），全程可随时晃动鼠标 20ms 内打断。
 
 ### Phase 2：精准操控质变 —— L1/L2 混合定位 + 安全门控（4~5 天）

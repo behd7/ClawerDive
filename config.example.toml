@@ -44,3 +44,12 @@ double_esc_abort = true
 mouse_override_px = 15
 confirm_high_risk = true
 privacy_window_patterns = ["(?i)1password", "(?i)bitwarden", "(?i)keepass"]
+
+[logging]
+dir = "./logs"
+console_level = "warn"
+file_level = "info"
+retention_days = 7
+enable_metrics_jsonl = true
+include_sensitive_content = false
+trace_wire = false

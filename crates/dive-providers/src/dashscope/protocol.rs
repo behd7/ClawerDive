@@ -12,7 +12,9 @@ use dive_core::config::{RealtimeProviderConfig, VadMode};
 use dive_core::secret::SecretString;
 
 use crate::error::ProviderError;
-use crate::realtime::{FunctionCallOutput, RealtimeEvent, RealtimeSessionConfig};
+use crate::realtime::{
+    FunctionCallOutput, RealtimeEvent, RealtimeSessionConfig, TokenUsage, WireTraceSink,
+};
 
 /// Alibaba Cloud Bailian (DashScope) realtime provider configuration.
 ///
@@ -28,6 +30,7 @@ pub struct DashScopeRealtimeProvider {
     pub(crate) model: String,
     pub(crate) vad_mode: VadMode,
     pub(crate) voice: Option<String>,
+    pub(crate) wire_sink: Option<WireTraceSink>,
 }
 
 impl fmt::Debug for DashScopeRealtimeProvider {
@@ -57,7 +60,14 @@ impl DashScopeRealtimeProvider {
             model: config.model,
             vad_mode: config.vad_mode.unwrap_or(VadMode::SemanticVad),
             voice: config.voice,
+            wire_sink: None,
         }
+    }
+
+    /// Attach an optional sanitized wire trace callback.
+    pub fn with_wire_sink(mut self, sink: WireTraceSink) -> Self {
+        self.wire_sink = Some(sink);
+        self
     }
 
     /// Provider instance name from configuration.
@@ -273,6 +283,32 @@ pub fn encode_response_cancel() -> Value {
     json!({"type": "response.cancel"})
 }
 
+fn get_u64(value: &Value, path: &[&str]) -> Option<u64> {
+    let mut current = value;
+    for key in path {
+        current = current.get(*key)?;
+    }
+    current.as_u64()
+}
+
+fn parse_response_usage(value: &Value) -> Option<TokenUsage> {
+    let response = value.get("response").unwrap_or(value);
+    let usage = response.get("usage").or_else(|| value.get("usage"))?;
+    if !usage.is_object() {
+        return None;
+    }
+    Some(TokenUsage {
+        prompt_tokens: get_u64(usage, &["input_tokens"])
+            .or_else(|| get_u64(usage, &["prompt_tokens"])),
+        completion_tokens: get_u64(usage, &["output_tokens"])
+            .or_else(|| get_u64(usage, &["completion_tokens"])),
+        total_tokens: get_u64(usage, &["total_tokens"]),
+        cached_tokens: get_u64(usage, &["input_token_details", "cached_tokens"])
+            .or_else(|| get_u64(usage, &["prompt_tokens_details", "cached_tokens"]))
+            .or_else(|| get_u64(usage, &["cached_tokens"])),
+    })
+}
+
 fn get_string(value: &Value, path: &[&str]) -> Option<String> {
     let mut current = value;
     for key in path {
@@ -364,6 +400,7 @@ pub fn parse_server_event(raw: &str) -> Result<RealtimeEvent, ProviderError> {
                 .or_else(|| get_string(&value, &["response", "id"])),
             status: get_string(&value, &["status"])
                 .or_else(|| get_string(&value, &["response", "status"])),
+            usage: parse_response_usage(&value),
         },
         "error" => {
             let code =
@@ -875,7 +912,8 @@ mod tests {
             .expect("response done"),
             RealtimeEvent::ResponseDone {
                 response_id: Some("resp_d".to_owned()),
-                status: Some("completed".to_owned())
+                status: Some("completed".to_owned()),
+                usage: None
             }
         );
         assert_eq!(
@@ -981,5 +1019,37 @@ mod tests {
         assert_eq!(recorder.snapshot()[1]["type"], "session.updated");
         recorder.record("invalid json");
         assert_eq!(recorder.len(), 2);
+    }
+    #[test]
+    fn parses_response_done_token_usage() {
+        let raw = json!({
+            "type": "response.done",
+            "response": {
+                "id": "resp_u",
+                "status": "completed",
+                "usage": {
+                    "input_tokens": 120,
+                    "output_tokens": 35,
+                    "total_tokens": 155,
+                    "input_token_details": {"cached_tokens": 40}
+                }
+            }
+        });
+        match parse_server_event(&raw.to_string()).expect("usage event") {
+            RealtimeEvent::ResponseDone {
+                response_id,
+                status,
+                usage,
+            } => {
+                assert_eq!(response_id.as_deref(), Some("resp_u"));
+                assert_eq!(status.as_deref(), Some("completed"));
+                let usage = usage.expect("usage");
+                assert_eq!(usage.prompt_tokens, Some(120));
+                assert_eq!(usage.completion_tokens, Some(35));
+                assert_eq!(usage.total_tokens, Some(155));
+                assert_eq!(usage.cached_tokens, Some(40));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

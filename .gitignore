@@ -3,6 +3,8 @@
 
 # Logs
 *.log
+*.jsonl
+/logs/
 
 # Local environment / secrets
 .env

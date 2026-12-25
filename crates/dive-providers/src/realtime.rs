@@ -8,13 +8,27 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::error::ProviderError;
 
 pub use dive_core::config::VadMode;
+
+/// Optional sanitized wire event callback: `(direction, payload)`.
+pub type WireTraceSink = Arc<dyn Fn(&str, &Value) + Send + Sync>;
+
+/// Provider-reported token usage for one LLM request/response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+}
 
 /// Boxed, sendable future used to keep [`RealtimeProvider`] object-safe
 /// without proc macros.
@@ -110,6 +124,7 @@ pub enum RealtimeEvent {
     ResponseDone {
         response_id: Option<String>,
         status: Option<String>,
+        usage: Option<TokenUsage>,
     },
     Error {
         code: Option<String>,
@@ -173,10 +188,12 @@ impl fmt::Debug for RealtimeEvent {
             Self::ResponseDone {
                 response_id,
                 status,
+                usage,
             } => f
                 .debug_struct("ResponseDone")
                 .field("response_id", response_id)
                 .field("status", status)
+                .field("usage", usage)
                 .finish(),
             Self::Error { code, message } => f
                 .debug_struct("Error")

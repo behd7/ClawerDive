@@ -27,6 +27,10 @@ pub enum CoreError {
     #[error("missing required environment variable: {0}")]
     MissingEnvVar(String),
 
+    /// Logging or telemetry output could not be initialized.
+    #[error("failed to initialize logging: {0}")]
+    LoggingInit(String),
+
     /// The session state machine rejected a transition.
     #[error("invalid session state transition: {from} -> {to}")]
     InvalidStateTransition {

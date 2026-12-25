@@ -22,6 +22,18 @@ pub use input::{
     MouseButton, ScrollDirection, VirtualKey,
 };
 pub use kill_switch::{AbortReason, KillSwitchConfig, KillSwitchTracker};
+/// Cumulative clipboard lock retries (0 on non-Windows builds).
+#[cfg(target_os = "windows")]
+pub fn clipboard_retry_count() -> u64 {
+    win32::clipboard::clipboard_retry_count()
+}
+
+/// Cumulative clipboard lock retries (0 on non-Windows builds).
+#[cfg(not(target_os = "windows"))]
+pub fn clipboard_retry_count() -> u64 {
+    0
+}
+
 pub use uia::{
     is_interactive_control_type_name, is_valid_control_snapshot, uia_control_type_name,
     UiaCollector, UiaControlSnapshot, UiaProvider, UiaTreeSnapshot, UIA_MAX_DEPTH,

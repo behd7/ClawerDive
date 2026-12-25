@@ -16,12 +16,13 @@ use dive_core::secret::SecretString;
 use crate::error::ProviderError;
 use crate::realtime::{
     BoxFuture, FunctionCallRequest, RealtimeCommand, RealtimeConnection, RealtimeEvent,
-    RealtimeProvider, RealtimeSessionConfig, ToolDefinition,
+    RealtimeProvider, RealtimeSessionConfig, TokenUsage, ToolDefinition, WireTraceSink,
 };
 
 use super::protocol::{
-    assistant_message, build_chat_request, parse_sse_data, summarize_error_body, tool_message,
-    user_message, CompletedToolCall, SseAccumulator, SsePayload,
+    assistant_message, build_chat_request, parse_sse_data, sanitize_wire_value,
+    summarize_error_body, tool_message, user_message, CompletedToolCall, SseAccumulator,
+    SsePayload,
 };
 
 /// Bounded capacity of the command channel.
@@ -49,6 +50,7 @@ pub struct OpenAiCompatVlmProvider {
     api_key: SecretString,
     endpoint: String,
     model: String,
+    wire_sink: Option<WireTraceSink>,
 }
 
 impl fmt::Debug for OpenAiCompatVlmProvider {
@@ -73,7 +75,14 @@ impl OpenAiCompatVlmProvider {
             api_key: config.api_key,
             endpoint: config.endpoint,
             model: config.model,
+            wire_sink: None,
         }
+    }
+
+    /// Attach an optional sanitized wire trace callback.
+    pub fn with_wire_sink(mut self, sink: WireTraceSink) -> Self {
+        self.wire_sink = Some(sink);
+        self
     }
 
     pub fn provider_name(&self) -> &str {
@@ -189,7 +198,15 @@ impl RealtimeProvider for OpenAiCompatVlmProvider {
             let api_key = provider.api_key.expose().to_owned();
             let model = provider.model.clone();
             tokio::spawn(run_client_task(
-                client, url, api_key, model, redactor, session, event_tx, cmd_rx,
+                client,
+                url,
+                api_key,
+                model,
+                redactor,
+                session,
+                event_tx,
+                cmd_rx,
+                provider.wire_sink.clone(),
             ));
             Ok(RealtimeConnection::from_channels(cmd_tx, event_rx))
         })
@@ -243,6 +260,7 @@ enum StreamOutcome {
         text: String,
         saw_text: bool,
         tool_calls: Vec<CompletedToolCall>,
+        usage: Option<TokenUsage>,
     },
     Failed,
     Cancelled,
@@ -267,6 +285,7 @@ struct SessionState {
     in_flight: Option<InFlight>,
     event_tx: mpsc::Sender<RealtimeEvent>,
     next_response_id: u64,
+    wire_sink: Option<WireTraceSink>,
 }
 
 impl SessionState {
@@ -316,6 +335,7 @@ impl SessionState {
             cancel.clone(),
             response_id,
             outcome_tx,
+            self.wire_sink.clone(),
         ));
         self.in_flight = Some(InFlight {
             cancel,
@@ -388,6 +408,7 @@ impl SessionState {
             text,
             saw_text,
             tool_calls,
+            usage,
         } = outcome
         else {
             return true;
@@ -429,6 +450,7 @@ impl SessionState {
             .send(RealtimeEvent::ResponseDone {
                 response_id: Some(response_id),
                 status: Some("completed".to_owned()),
+                usage,
             })
             .await
             .is_ok()
@@ -445,6 +467,7 @@ async fn run_client_task(
     session: RealtimeSessionConfig,
     event_tx: mpsc::Sender<RealtimeEvent>,
     mut cmd_rx: mpsc::Receiver<RealtimeCommand>,
+    wire_sink: Option<WireTraceSink>,
 ) {
     let mut state = SessionState {
         client,
@@ -460,6 +483,7 @@ async fn run_client_task(
         in_flight: None,
         event_tx,
         next_response_id: 0,
+        wire_sink,
     };
     loop {
         let event = if let Some(flight) = state.in_flight.as_mut() {
@@ -503,12 +527,27 @@ async fn send_event_cancellable(
     }
 }
 
+fn emit_wire_json(
+    sink: &WireTraceSink,
+    direction: &str,
+    value: &serde_json::Value,
+    redactor: &Redactor,
+) {
+    let mut secrets: Vec<&str> = vec![redactor.api_key.as_str()];
+    if let Some(workspace_id) = redactor.workspace_id.as_deref() {
+        secrets.push(workspace_id);
+    }
+    let sanitized = sanitize_wire_value(value, &secrets);
+    sink(direction, &sanitized);
+}
+
 enum LineOutcome {
     Continue,
     Done,
     Failed,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_sse_line(
     line: &str,
     acc: &mut SseAccumulator,
@@ -516,6 +555,7 @@ async fn handle_sse_line(
     redactor: &Redactor,
     response_id: &str,
     cancel: &CancellationToken,
+    wire_sink: Option<&WireTraceSink>,
 ) -> LineOutcome {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with(':') {
@@ -524,6 +564,11 @@ async fn handle_sse_line(
     let Some(data) = trimmed.strip_prefix("data:") else {
         return LineOutcome::Continue;
     };
+    if let Some(sink) = wire_sink {
+        if let Ok(raw_value) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+            emit_wire_json(sink, "response", &raw_value, redactor);
+        }
+    }
     match parse_sse_data(data.trim()) {
         SsePayload::Done => LineOutcome::Done,
         SsePayload::Ignored => LineOutcome::Continue,
@@ -567,7 +612,11 @@ async fn run_http_stream(
     cancel: CancellationToken,
     response_id: String,
     outcome_tx: oneshot::Sender<StreamOutcome>,
+    wire_sink: Option<WireTraceSink>,
 ) {
+    if let Some(sink) = wire_sink.as_ref() {
+        emit_wire_json(sink, "request", &body, &redactor);
+    }
     let request_future = client.post(&url).bearer_auth(&api_key).json(&body).send();
     let response = tokio::select! {
         _ = cancel.cancelled() => {
@@ -654,6 +703,7 @@ async fn run_http_stream(
                         &redactor,
                         &response_id,
                         &cancel,
+                        wire_sink.as_ref(),
                     )
                     .await
                     {
@@ -693,7 +743,17 @@ async fn run_http_stream(
     }
     if !failed && !cancelled && !saw_done && !line_buf.is_empty() {
         let line = String::from_utf8_lossy(&line_buf);
-        match handle_sse_line(&line, &mut acc, &event_tx, &redactor, &response_id, &cancel).await {
+        match handle_sse_line(
+            &line,
+            &mut acc,
+            &event_tx,
+            &redactor,
+            &response_id,
+            &cancel,
+            wire_sink.as_ref(),
+        )
+        .await
+        {
             LineOutcome::Failed => failed = true,
             LineOutcome::Done | LineOutcome::Continue => {}
         }
@@ -708,11 +768,13 @@ async fn run_http_stream(
     }
     let text = acc.text().to_owned();
     let saw_text = acc.saw_text();
+    let usage = acc.usage().cloned();
     let tool_calls = acc.finish();
     let _ = outcome_tx.send(StreamOutcome::Completed {
         response_id,
         text,
         saw_text,
         tool_calls,
+        usage,
     });
 }
