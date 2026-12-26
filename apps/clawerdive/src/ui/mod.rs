@@ -26,7 +26,7 @@ use crate::ui::runtime_host::{RunUiOptions, RuntimeHost};
 use crate::ui::settings::clear_secret_input_buffer;
 use crate::ui::tray::{TrayAction, TrayHandle};
 
-const WINDOW_WIDTH: f32 = 540.0;
+const WINDOW_WIDTH: f32 = 580.0;
 const BASE_HEIGHT: f32 = 58.0;
 const MAX_HEIGHT: f32 = 900.0;
 
@@ -384,7 +384,7 @@ pub fn run_desktop_ui(
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([WINDOW_WIDTH, BASE_HEIGHT])
-            .with_min_inner_size([520.0, BASE_HEIGHT])
+            .with_min_inner_size([WINDOW_WIDTH, BASE_HEIGHT])
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn base_dimensions_match_compact_capsule_spec() {
-        assert!((WINDOW_WIDTH - 540.0).abs() < f32::EPSILON);
+        assert!((WINDOW_WIDTH - 580.0).abs() < f32::EPSILON);
         assert!((BASE_HEIGHT - 58.0).abs() < f32::EPSILON);
     }
 }

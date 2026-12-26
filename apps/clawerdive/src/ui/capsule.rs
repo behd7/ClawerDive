@@ -12,6 +12,27 @@ use eframe::egui;
 use crate::ui::bridge::{mode_short_label, send_ui_command, UiCommand, UiLaunchConfig, UiUpdate};
 use crate::ui::settings::{self, clear_secret_input_buffer, SettingsState};
 
+const CAPSULE_INPUT_ID: &str = "clawerdive_capsule_input";
+const IME_COMPOSING_TEMP_ID: &str = "clawerdive_capsule_ime_composing";
+
+fn capsule_input_id() -> egui::Id {
+    egui::Id::new(CAPSULE_INPUT_ID)
+}
+
+fn update_ime_composing(events: &[egui::Event], previous: bool) -> bool {
+    let mut composing = previous;
+    for event in events {
+        if let egui::Event::Ime(ime) = event {
+            match ime {
+                egui::ImeEvent::Preedit(text) => composing = !text.is_empty(),
+                egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => composing = false,
+                egui::ImeEvent::Enabled => {}
+            }
+        }
+    }
+    composing
+}
+
 /// Visual badge label + accent color for one runtime state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusVisual {
@@ -473,12 +494,34 @@ pub fn show_capsule(app: &mut UiAppState, ui: &mut egui::Ui, cmd_tx: &SyncSender
         let input_response = ui.add_enabled(
             input_enabled,
             egui::TextEdit::singleline(&mut app.input_text)
+                .id(capsule_input_id())
                 .hint_text(hint)
                 .desired_width(160.0),
         );
+        let ime_id = egui::Id::new(IME_COMPOSING_TEMP_ID);
+        let previous_ime = ui
+            .ctx()
+            .data_mut(|data| data.get_temp::<bool>(ime_id).unwrap_or(false));
+        let ime_composing = ui.input(|input| update_ime_composing(&input.events, previous_ime));
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(ime_id, ime_composing));
+        let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let has_text = !app.input_text.trim().is_empty();
         if input_enabled
-            && input_response.has_focus()
-            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && !ime_composing
+            && has_text
+            && (input_response.lost_focus() || input_response.has_focus())
+            && enter_pressed
+        {
+            submit_now = true;
+        }
+        let can_send = input_enabled && has_text;
+        if ui
+            .add_enabled(
+                can_send,
+                egui::Button::new(egui::RichText::new("发送").size(12.0)).corner_radius(8.0),
+            )
+            .clicked()
         {
             submit_now = true;
         }
@@ -530,7 +573,10 @@ pub fn show_capsule(app: &mut UiAppState, ui: &mut egui::Ui, cmd_tx: &SyncSender
     });
 
     if submit_now {
-        let _ = app.submit_current_input(cmd_tx);
+        let submitted = app.submit_current_input(cmd_tx);
+        if submitted || app.input_error.is_some() {
+            ui.ctx().request_repaint();
+        }
     }
     if abort_clicked {
         let _ = app.request_abort(cmd_tx);
@@ -887,6 +933,71 @@ mod tests {
         assert_eq!(backend.try_recv_command(), Some(UiCommand::RefreshStats));
         app.send_shutdown(&channels.command_tx);
         assert_eq!(backend.try_recv_command(), Some(UiCommand::Shutdown));
+    }
+
+    #[test]
+    fn ime_composition_state_tracks_preedit_and_commit_events() {
+        let preedit = egui::Event::Ime(egui::ImeEvent::Preedit("ni".to_owned()));
+        assert!(update_ime_composing(&[preedit], false));
+        let empty_preedit = egui::Event::Ime(egui::ImeEvent::Preedit(String::new()));
+        assert!(!update_ime_composing(&[empty_preedit], true));
+        let commit = egui::Event::Ime(egui::ImeEvent::Commit("你".to_owned()));
+        assert!(!update_ime_composing(&[commit], true));
+        let disabled = egui::Event::Ime(egui::ImeEvent::Disabled);
+        assert!(!update_ime_composing(&[disabled], true));
+    }
+
+    #[test]
+    fn enter_key_submits_text_via_real_egui_context_after_focus_loss() {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<UiCommand>(32);
+        let mut app = UiAppState::new(preview_launch_config());
+        app.input_text = "打开 B 站".to_owned();
+        let ctx = egui::Context::default();
+        let screen_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(580.0, 260.0));
+
+        // Frame 1: render capsule with the input focused and text present.
+        ctx.memory_mut(|memory| memory.request_focus(capsule_input_id()));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_capsule(&mut app, ui, &cmd_tx);
+                });
+            },
+        );
+        assert!(ctx.memory(|memory| memory.has_focus(capsule_input_id())));
+
+        // Frame 2: egui TextEdit surrenders focus on Enter, so the handler must
+        // accept lost_focus() + Enter just like has_focus() + Enter.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.1),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_capsule(&mut app, ui, &cmd_tx);
+                });
+            },
+        );
+
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Ok(UiCommand::SubmitText("打开 B 站".to_owned()))
+        );
+        assert!(app.input_text.is_empty());
     }
 
     #[test]
