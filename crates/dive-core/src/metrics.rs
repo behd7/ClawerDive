@@ -93,6 +93,7 @@ pub enum LocalizationSource {
     ApproxXyFallback,
     TargetNotFound,
     GroundingL2,
+    OcrL15,
 }
 
 impl LocalizationSource {
@@ -103,6 +104,7 @@ impl LocalizationSource {
             Self::ApproxXyFallback => "approx_xy_fallback",
             Self::TargetNotFound => "target_not_found",
             Self::GroundingL2 => "grounding_l2",
+            Self::OcrL15 => "ocr_l15",
         }
     }
 }
@@ -146,6 +148,9 @@ pub struct LocalizationUiaMetricsSnapshot {
     pub approx_xy_fallback: u64,
     pub target_not_found: u64,
     pub grounding_l2: u64,
+    pub ocr_l15: u64,
+    pub ocr_calls: u64,
+    pub ocr_elapsed_ms: LatencyStats,
     pub uia_calls: u64,
     pub uia_elapsed_ms: LatencyStats,
     pub uia_visited_nodes_total: u64,
@@ -248,12 +253,17 @@ impl MetricsSnapshot {
             self.provider.tool_calls_total, self.provider.max_parallel_tool_calls, self.provider.errors_by_code
         ));
         lines.push(format!(
-            "[Localization/UIA] exact={} contains={} approx={} not_found={} l2={} uia_calls={} uia_ms(avg/p95/max)={:.0}/{:.0}/{:.0} visited={} truncated={} timeout={}",
+            "[Localization/UIA] exact={} contains={} approx={} not_found={} l2={} ocr_l15={} uia_calls={} uia_ms(avg/p95/max)={:.0}/{:.0}/{:.0} ocr_calls={} ocr_ms(avg/p95/max)={:.0}/{:.0}/{:.0} visited={} truncated={} timeout={}",
             self.localization_uia.uia_exact, self.localization_uia.uia_contains,
             self.localization_uia.approx_xy_fallback, self.localization_uia.target_not_found,
-            self.localization_uia.grounding_l2, self.localization_uia.uia_calls,
+            self.localization_uia.grounding_l2, self.localization_uia.ocr_l15,
+            self.localization_uia.uia_calls,
             self.localization_uia.uia_elapsed_ms.avg, self.localization_uia.uia_elapsed_ms.p95,
-            self.localization_uia.uia_elapsed_ms.max, self.localization_uia.uia_visited_nodes_total,
+            self.localization_uia.uia_elapsed_ms.max,
+            self.localization_uia.ocr_calls,
+            self.localization_uia.ocr_elapsed_ms.avg, self.localization_uia.ocr_elapsed_ms.p95,
+            self.localization_uia.ocr_elapsed_ms.max,
+            self.localization_uia.uia_visited_nodes_total,
             self.localization_uia.uia_truncated_count, self.localization_uia.uia_timeout_count
         ));
         lines.push(format!(
@@ -370,6 +380,9 @@ pub struct MetricsRegistry {
     approx_xy_fallback: AtomicU64,
     target_not_found: AtomicU64,
     grounding_l2: AtomicU64,
+    ocr_l15: AtomicU64,
+    ocr_calls: AtomicU64,
+    ocr_elapsed_ms: LatencyWindow,
     uia_calls: AtomicU64,
     uia_elapsed_ms: LatencyWindow,
     uia_visited_nodes_total: AtomicU64,
@@ -443,6 +456,9 @@ impl MetricsRegistry {
             approx_xy_fallback: AtomicU64::new(0),
             target_not_found: AtomicU64::new(0),
             grounding_l2: AtomicU64::new(0),
+            ocr_l15: AtomicU64::new(0),
+            ocr_calls: AtomicU64::new(0),
+            ocr_elapsed_ms: LatencyWindow::default(),
             uia_calls: AtomicU64::new(0),
             uia_elapsed_ms: LatencyWindow::default(),
             uia_visited_nodes_total: AtomicU64::new(0),
@@ -618,6 +634,12 @@ impl MetricsRegistry {
         }
     }
 
+    /// Record one completed OCR recognition call latency (L1.5).
+    pub fn record_ocr_call(&self, elapsed_ms: u64) {
+        self.ocr_calls.fetch_add(1, Ordering::Relaxed);
+        self.ocr_elapsed_ms.record(elapsed_ms);
+    }
+
     pub fn record_localization_source(&self, source: LocalizationSource) {
         match source {
             LocalizationSource::UiaExact => self.uia_exact.fetch_add(1, Ordering::Relaxed),
@@ -629,6 +651,7 @@ impl MetricsRegistry {
                 self.target_not_found.fetch_add(1, Ordering::Relaxed)
             }
             LocalizationSource::GroundingL2 => self.grounding_l2.fetch_add(1, Ordering::Relaxed),
+            LocalizationSource::OcrL15 => self.ocr_l15.fetch_add(1, Ordering::Relaxed),
         };
     }
 
@@ -792,6 +815,9 @@ impl MetricsRegistry {
                 approx_xy_fallback: self.approx_xy_fallback.load(Ordering::Relaxed),
                 target_not_found: self.target_not_found.load(Ordering::Relaxed),
                 grounding_l2: self.grounding_l2.load(Ordering::Relaxed),
+                ocr_l15: self.ocr_l15.load(Ordering::Relaxed),
+                ocr_calls: self.ocr_calls.load(Ordering::Relaxed),
+                ocr_elapsed_ms: self.ocr_elapsed_ms.stats(),
                 uia_calls: self.uia_calls.load(Ordering::Relaxed),
                 uia_elapsed_ms: self.uia_elapsed_ms.stats(),
                 uia_visited_nodes_total: self.uia_visited_nodes_total.load(Ordering::Relaxed),
@@ -928,5 +954,32 @@ mod tests {
         assert!(report.contains("Capture"));
         assert!(report.contains("Provider"));
         assert!(snapshot.format_exit_summary().contains("Session summary"));
+    }
+
+    #[test]
+    fn ocr_l15_localization_source_and_call_latency_are_recorded() {
+        let registry = MetricsRegistry::new();
+        assert_eq!(LocalizationSource::OcrL15.as_str(), "ocr_l15");
+        assert_eq!(
+            serde_json::to_string(&LocalizationSource::OcrL15).expect("serialize source"),
+            "\"ocr_l15\""
+        );
+        registry.record_localization_source(LocalizationSource::OcrL15);
+        registry.record_localization_source(LocalizationSource::OcrL15);
+        registry.record_ocr_call(10);
+        registry.record_ocr_call(20);
+        registry.record_ocr_call(30);
+
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.localization_uia.ocr_l15, 2);
+        assert_eq!(snapshot.localization_uia.ocr_calls, 3);
+        assert_eq!(snapshot.localization_uia.ocr_elapsed_ms.count, 3);
+        assert!((snapshot.localization_uia.ocr_elapsed_ms.avg - 20.0).abs() < 0.001);
+        assert_eq!(snapshot.localization_uia.ocr_elapsed_ms.max, 30.0);
+        assert_eq!(snapshot.localization_uia.grounding_l2, 0);
+        let report = snapshot.format_cli_report();
+        assert!(report.contains("ocr_l15=2"));
+        assert!(report.contains("ocr_calls=3"));
+        assert!(report.contains("ocr_ms(avg/p95/max)=20/"));
     }
 }

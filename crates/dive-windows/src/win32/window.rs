@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 
 use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -13,14 +13,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetForegroundWindow,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
     SetWindowPos, ShowWindow, ASFW_ANY, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
-use crate::coords::MonitorRect;
+use crate::coords::{MonitorRect, PhysicalPoint};
 use crate::error::WindowsError;
 use crate::win32::uipi::{current_integrity_rid, process_integrity_rid};
 use crate::window::{select_best_window, WindowInfo, WindowManager, WindowMatch};
@@ -262,6 +262,98 @@ fn send_alt_tap() {
     }
 }
 
+fn set_foreground_with_fallbacks(hwnd: HWND) -> bool {
+    let _ = unsafe { BringWindowToTop(hwnd) };
+    let mut focused = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+    if !focused || unsafe { GetForegroundWindow() } != hwnd {
+        let foreground = unsafe { GetForegroundWindow() };
+        let foreground_thread = if foreground.0.is_null() {
+            0
+        } else {
+            unsafe { GetWindowThreadProcessId(foreground, None) }
+        };
+        let target_thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        let guard = AttachThreadInputGuard::attach(foreground_thread, target_thread);
+        let _ = unsafe { BringWindowToTop(hwnd) };
+        focused = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+        drop(guard);
+    }
+    if !focused || unsafe { GetForegroundWindow() } != hwnd {
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
+        let _ = unsafe { SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags) };
+        let _ = unsafe { BringWindowToTop(hwnd) };
+        focused = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+    }
+    if !focused || unsafe { GetForegroundWindow() } != hwnd {
+        send_alt_tap();
+        let _ = unsafe { BringWindowToTop(hwnd) };
+        focused = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+    }
+    focused && unsafe { GetForegroundWindow() } == hwnd
+}
+
+/// Current physical virtual-desktop cursor position (`GetCursorPos`).
+pub fn current_cursor_position() -> Result<PhysicalPoint, WindowsError> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }
+        .map_err(|error| WindowsError::Platform(format!("GetCursorPos failed: {error}")))?;
+    Ok(PhysicalPoint {
+        x: point.x,
+        y: point.y,
+    })
+}
+
+/// Handle of the current foreground top-level window, if any.
+pub fn foreground_window_handle() -> Option<isize> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        None
+    } else {
+        Some(hwnd.0 as isize)
+    }
+}
+
+/// Process id owning `hwnd`; invalid handles and pid 0 return `None`.
+pub fn window_process_id(hwnd: isize) -> Option<u32> {
+    if hwnd == 0 {
+        return None;
+    }
+    let hwnd = to_hwnd(hwnd);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return None;
+    }
+    let mut pid = 0u32;
+    let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if thread_id == 0 || pid == 0 {
+        None
+    } else {
+        Some(pid)
+    }
+}
+
+/// Best-effort foreground restoration for an already visible, non-minimized
+/// window. Minimized/invisible/destroyed windows return `Ok(false)` without
+/// forcing `SW_RESTORE` (never disrupts maximized/normal window state).
+pub fn restore_foreground_window(hwnd: isize) -> Result<bool, WindowsError> {
+    if hwnd == 0 {
+        return Ok(false);
+    }
+    let hwnd = to_hwnd(hwnd);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Ok(false);
+    }
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return Ok(false);
+    }
+    if unsafe { GetForegroundWindow() } == hwnd {
+        return Ok(true);
+    }
+    ensure_target_not_elevated(hwnd)?;
+    Ok(set_foreground_with_fallbacks(hwnd))
+}
+
 /// Native Windows window manager backed by `EnumWindows`/Win32 focus APIs.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Win32WindowManager;
@@ -281,35 +373,7 @@ impl Win32WindowManager {
             }
         }
 
-        let _ = unsafe { BringWindowToTop(hwnd) };
-        let mut focused = unsafe { SetForegroundWindow(hwnd) }.as_bool();
-        if !focused || unsafe { GetForegroundWindow() } != hwnd {
-            let foreground = unsafe { GetForegroundWindow() };
-            let foreground_thread = if foreground.0.is_null() {
-                0
-            } else {
-                unsafe { GetWindowThreadProcessId(foreground, None) }
-            };
-            let target_thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
-            let guard = AttachThreadInputGuard::attach(foreground_thread, target_thread);
-            let _ = unsafe { BringWindowToTop(hwnd) };
-            focused = unsafe { SetForegroundWindow(hwnd) }.as_bool();
-            drop(guard);
-        }
-        if !focused || unsafe { GetForegroundWindow() } != hwnd {
-            let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
-            let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
-            let _ = unsafe { SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags) };
-            let _ = unsafe { BringWindowToTop(hwnd) };
-            focused = unsafe { SetForegroundWindow(hwnd) }.as_bool();
-        }
-        if !focused || unsafe { GetForegroundWindow() } != hwnd {
-            send_alt_tap();
-            let _ = unsafe { BringWindowToTop(hwnd) };
-            focused = unsafe { SetForegroundWindow(hwnd) }.as_bool();
-        }
-        if !focused && unsafe { GetForegroundWindow() } != hwnd {
+        if !set_foreground_with_fallbacks(hwnd) {
             return Err(WindowsError::Platform(format!(
                 "SetForegroundWindow failed for hwnd {:#x}",
                 hwnd.0 as isize
@@ -369,6 +433,26 @@ impl WindowManager for Win32WindowManager {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn current_cursor_position_smoke() {
+        let point = current_cursor_position().expect("GetCursorPos should succeed");
+        let _ = (point.x, point.y);
+    }
+
+    #[test]
+    fn foreground_window_handle_and_process_id_smoke() {
+        assert_eq!(window_process_id(0), None);
+        if let Some(hwnd) = foreground_window_handle() {
+            assert_ne!(hwnd, 0);
+            assert!(window_process_id(hwnd).is_some());
+        }
+    }
+
+    #[test]
+    fn restore_foreground_window_zero_is_safe_noop() {
+        assert!(!restore_foreground_window(0).expect("zero handle must be safe"));
+    }
 
     #[test]
     fn list_windows_readonly_smoke_fast_and_non_empty() {

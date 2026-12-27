@@ -40,9 +40,9 @@ pub fn clipboard_retry_count() -> u64 {
 }
 
 pub use overlay::{
-    HighlightPrimitive, NoopOverlayController, OverlayColor, OverlayCommand, OverlayController,
-    OverlayRenderList, OverlayScene, RipplePrimitive, MAX_HIGHLIGHTS, MAX_RIPPLES,
-    RIPPLE_END_RADIUS, RIPPLE_START_RADIUS,
+    CursorPrimitive, HighlightPrimitive, NoopOverlayController, OverlayColor, OverlayCommand,
+    OverlayController, OverlayRenderList, OverlayScene, RipplePrimitive, TrailDotPrimitive,
+    MAX_HIGHLIGHTS, MAX_RIPPLES, MAX_TRAIL_DOTS, RIPPLE_END_RADIUS, RIPPLE_START_RADIUS,
 };
 pub use uia::{
     is_interactive_control_type_name, is_valid_control_snapshot, uia_control_type_name,
@@ -55,7 +55,69 @@ pub use uia_matcher::{
 };
 pub use window::{rank_windows, select_best_window, WindowInfo, WindowManager, WindowMatch};
 
+/// Current physical virtual-desktop cursor position (`GetCursorPos`).
+#[cfg(target_os = "windows")]
+pub fn current_cursor_position() -> Result<PhysicalPoint, WindowsError> {
+    win32::window::current_cursor_position()
+}
+
+/// Current physical virtual-desktop cursor position (unsupported off Windows).
+#[cfg(not(target_os = "windows"))]
+pub fn current_cursor_position() -> Result<PhysicalPoint, WindowsError> {
+    Err(WindowsError::Unsupported(
+        "GetCursorPos is only supported on Windows".to_owned(),
+    ))
+}
+
+/// Current foreground top-level window handle, if any.
+#[cfg(target_os = "windows")]
+pub fn foreground_window_handle() -> Option<isize> {
+    win32::window::foreground_window_handle()
+}
+
+/// Current foreground top-level window handle (always `None` off Windows).
+#[cfg(not(target_os = "windows"))]
+pub fn foreground_window_handle() -> Option<isize> {
+    None
+}
+
+/// Process id owning `hwnd`, if valid.
+#[cfg(target_os = "windows")]
+pub fn window_process_id(hwnd: isize) -> Option<u32> {
+    win32::window::window_process_id(hwnd)
+}
+
+/// Process id owning `hwnd` (always `None` off Windows).
+#[cfg(not(target_os = "windows"))]
+pub fn window_process_id(_hwnd: isize) -> Option<u32> {
+    None
+}
+
+/// Best-effort foreground restoration for a visible non-minimized window.
+#[cfg(target_os = "windows")]
+pub fn restore_foreground_window(hwnd: isize) -> Result<bool, WindowsError> {
+    win32::window::restore_foreground_window(hwnd)
+}
+
+/// Foreground restoration is unsupported off Windows.
+#[cfg(not(target_os = "windows"))]
+pub fn restore_foreground_window(_hwnd: isize) -> Result<bool, WindowsError> {
+    Err(WindowsError::Unsupported(
+        "foreground window restoration is only supported on Windows".to_owned(),
+    ))
+}
+
 #[cfg(target_os = "windows")]
 pub use win32::dpapi::Win32DpapiProtector;
 #[cfg(target_os = "windows")]
 pub use win32::overlay::Win32Overlay;
+
+pub mod ocr;
+pub use ocr::{
+    filter_ocr_lines, match_ocr_target, normalize_cjk_text, normalize_ocr_for_match,
+    rank_ocr_targets, OcrImageInput, OcrImageRef, OcrLine, OcrMatchKind, OcrMatchResult,
+    OcrPageResult, OcrProvider, OcrWord, DEFAULT_OCR_CONFIDENCE_THRESHOLD,
+};
+
+#[cfg(target_os = "windows")]
+pub use win32::ocr::Win32OcrProvider;

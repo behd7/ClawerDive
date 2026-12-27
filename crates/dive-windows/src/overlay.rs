@@ -1,8 +1,8 @@
 //! Platform-independent overlay scene model and animation engine.
 //!
-//! `OverlayScene` is pure logic (no Win32 dependencies) so ripple/highlight
-//! timing, capacity limits and negative-origin coordinate conversion can be
-//! tested on every platform.
+//! `OverlayScene` is pure logic (no Win32 dependencies) so ripple/highlight/
+//! cursor animation timing, capacity limits and negative-origin coordinate
+//! conversion can be tested on every platform.
 
 use crate::coords::{MonitorRect, PhysicalPoint, VirtualDesktopRect};
 use crate::error::WindowsError;
@@ -11,10 +11,15 @@ use crate::error::WindowsError;
 pub const MAX_RIPPLES: usize = 16;
 /// Maximum simultaneous target highlights retained by [`OverlayScene`].
 pub const MAX_HIGHLIGHTS: usize = 8;
+/// Maximum number of trail dots emitted for cursor movement.
+pub const MAX_TRAIL_DOTS: usize = 16;
 /// Initial click ripple radius in physical/local pixels.
 pub const RIPPLE_START_RADIUS: f32 = 8.0;
 /// Final click ripple radius before expiry in physical/local pixels.
-pub const RIPPLE_END_RADIUS: f32 = 38.0;
+pub const RIPPLE_END_RADIUS: f32 = 46.0;
+
+const TRAIL_SAMPLE_COUNT: usize = 10;
+const CURSOR_HOLD_FADE_MS: f32 = 250.0;
 
 /// Straight-alpha RGBA color used by overlay primitives.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,6 +63,12 @@ pub enum OverlayCommand {
         bounds: MonitorRect,
         is_high_risk: bool,
         duration_ms: u64,
+    },
+    MoveCursor {
+        from: Option<PhysicalPoint>,
+        to: PhysicalPoint,
+        duration_ms: u64,
+        hold_ms: u64,
     },
     Clear,
     Shutdown,
@@ -109,11 +120,30 @@ pub struct HighlightPrimitive {
     pub is_high_risk: bool,
 }
 
+/// Virtual mouse cursor arrow tip in window-local logical coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorPrimitive {
+    pub x: f32,
+    pub y: f32,
+    pub alpha: f32,
+}
+
+/// One fading trail dot behind a moving virtual cursor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrailDotPrimitive {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub alpha: f32,
+}
+
 /// Immutable snapshot consumed by the renderer.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OverlayRenderList {
     pub ripples: Vec<RipplePrimitive>,
     pub highlights: Vec<HighlightPrimitive>,
+    pub cursor: Option<CursorPrimitive>,
+    pub trail: Vec<TrailDotPrimitive>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -132,12 +162,77 @@ struct HighlightState {
     is_high_risk: bool,
 }
 
-/// Bounded animation scene for click ripples and target highlights.
+#[derive(Debug, Clone, Copy)]
+struct CursorState {
+    /// Physical-desktop floating start position (allows seamless handoff from
+    /// a previous eased position before rounding).
+    start: (f32, f32),
+    target: (f32, f32),
+    start_ms: u64,
+    duration_ms: u64,
+    hold_ms: u64,
+    /// Direct appearances (no previous cursor and no explicit `from`) do not
+    /// generate a trail.
+    sliding: bool,
+}
+
+impl CursorState {
+    fn total_ms(&self) -> u64 {
+        self.duration_ms.saturating_add(self.hold_ms)
+    }
+
+    fn expiry_ms(&self) -> u64 {
+        self.start_ms.saturating_add(self.total_ms())
+    }
+
+    fn progress(&self, now_ms: u64) -> f32 {
+        if self.duration_ms == 0 {
+            1.0
+        } else {
+            progress(now_ms, self.start_ms, self.duration_ms)
+        }
+    }
+
+    fn position_at(&self, now_ms: u64) -> (f32, f32) {
+        let t = self.progress(now_ms);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        (
+            self.start.0 + (self.target.0 - self.start.0) * eased,
+            self.start.1 + (self.target.1 - self.start.1) * eased,
+        )
+    }
+
+    fn alpha_at(&self, now_ms: u64) -> f32 {
+        let elapsed = now_ms.saturating_sub(self.start_ms);
+        let total = self.total_ms();
+        if elapsed >= total {
+            return 0.0;
+        }
+        if self.hold_ms == 0 {
+            return 1.0;
+        }
+        let hold_remaining = if elapsed <= self.duration_ms {
+            self.hold_ms as f32
+        } else {
+            (total - elapsed) as f32
+        };
+        let fade_window = CURSOR_HOLD_FADE_MS.min(self.hold_ms as f32).max(1.0);
+        if hold_remaining >= fade_window {
+            1.0
+        } else {
+            (hold_remaining / fade_window).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Bounded animation scene for click ripples, target highlights and the
+/// virtual cursor arrow with its fading trail.
 #[derive(Debug, Clone)]
 pub struct OverlayScene {
     desktop: VirtualDesktopRect,
     ripples: Vec<RippleState>,
     highlights: Vec<HighlightState>,
+    cursor: Option<CursorState>,
 }
 
 impl OverlayScene {
@@ -147,6 +242,7 @@ impl OverlayScene {
             desktop,
             ripples: Vec::new(),
             highlights: Vec::new(),
+            cursor: None,
         }
     }
 
@@ -188,9 +284,32 @@ impl OverlayScene {
                     is_high_risk,
                 });
             }
+            OverlayCommand::MoveCursor {
+                from,
+                to,
+                duration_ms,
+                hold_ms,
+            } => {
+                let previous = self.cursor.filter(|previous| now_ms < previous.expiry_ms());
+                let target = (to.x as f32, to.y as f32);
+                let (start, direct) = match (from, previous) {
+                    (Some(point), _) => ((point.x as f32, point.y as f32), false),
+                    (None, Some(previous)) => (previous.position_at(now_ms), false),
+                    (None, None) => (target, true),
+                };
+                self.cursor = Some(CursorState {
+                    start,
+                    target,
+                    start_ms: now_ms,
+                    duration_ms: if direct { 0 } else { duration_ms },
+                    hold_ms,
+                    sliding: !direct,
+                });
+            }
             OverlayCommand::Clear | OverlayCommand::Shutdown => {
                 self.ripples.clear();
                 self.highlights.clear();
+                self.cursor = None;
             }
         }
     }
@@ -201,6 +320,11 @@ impl OverlayScene {
             .retain(|ripple| now_ms < ripple.start_ms.saturating_add(ripple.duration_ms));
         self.highlights
             .retain(|highlight| now_ms < highlight.start_ms.saturating_add(highlight.duration_ms));
+        if let Some(cursor) = self.cursor {
+            if now_ms >= cursor.expiry_ms() {
+                self.cursor = None;
+            }
+        }
 
         let origin_x = self.desktop.left as f32;
         let origin_y = self.desktop.top as f32;
@@ -242,15 +366,59 @@ impl OverlayScene {
                 }
             })
             .collect();
+
+        let (cursor, trail) = if let Some(state) = self.cursor {
+            let (cx, cy) = state.position_at(now_ms);
+            let alpha = state.alpha_at(now_ms);
+            let primitive = Some(CursorPrimitive {
+                x: cx - origin_x,
+                y: cy - origin_y,
+                alpha,
+            });
+            let mut dots = Vec::new();
+            if state.sliding && alpha > 0.001 {
+                let dx = cx - state.start.0;
+                let dy = cy - state.start.1;
+                let distance = (dx * dx + dy * dy).sqrt();
+                if distance > 0.75 {
+                    let count = TRAIL_SAMPLE_COUNT.min(MAX_TRAIL_DOTS);
+                    let path_factor = 0.65 + 0.35 * state.progress(now_ms);
+                    for index in 0..count {
+                        // index 0 is nearest to the current cursor tip; later
+                        // dots are older/fainter and shrink smoothly while
+                        // keeping a small visible alpha until expiry.
+                        let decay = (1.0 - index as f32 / count as f32).clamp(0.05, 1.0);
+                        let frac = 1.0 - (index as f32 + 1.0) / (count as f32 + 1.0);
+                        let px = state.start.0 + dx * frac;
+                        let py = state.start.1 + dy * frac;
+                        let radius = 1.0 + 2.2 * decay;
+                        let dot_alpha =
+                            (0.45 * decay.powf(1.3) * alpha * path_factor).clamp(0.0, 0.75);
+                        dots.push(TrailDotPrimitive {
+                            x: px - origin_x,
+                            y: py - origin_y,
+                            radius,
+                            alpha: dot_alpha,
+                        });
+                    }
+                }
+            }
+            (primitive, dots)
+        } else {
+            (None, Vec::new())
+        };
+
         OverlayRenderList {
             ripples,
             highlights,
+            cursor,
+            trail,
         }
     }
 
     /// Whether any primitive still needs periodic repaints.
     pub fn has_active_animations(&self) -> bool {
-        !self.ripples.is_empty() || !self.highlights.is_empty()
+        !self.ripples.is_empty() || !self.highlights.is_empty() || self.cursor.is_some()
     }
 }
 
@@ -362,6 +530,136 @@ mod tests {
     }
 
     #[test]
+    fn move_cursor_ease_out_cubic_trail_and_negative_origin() {
+        let mut scene = OverlayScene::new(desktop());
+        scene.push_command(
+            OverlayCommand::MoveCursor {
+                from: Some(PhysicalPoint { x: -1920, y: -100 }),
+                to: PhysicalPoint { x: -960, y: 500 },
+                duration_ms: 100,
+                hold_ms: 100,
+            },
+            1000,
+        );
+        let start = scene.step(1000);
+        let cursor = start.cursor.expect("cursor at start");
+        assert!((cursor.x - 0.0).abs() < 1e-4);
+        assert!((cursor.y - 0.0).abs() < 1e-4);
+        assert!((cursor.alpha - 1.0).abs() < 1e-4);
+
+        let middle = scene.step(1050);
+        let mid = middle.cursor.expect("cursor at midpoint");
+        // t=0.5 -> ease-out cubic = 1 - 0.5^3 = 0.875
+        assert!((mid.x - 960.0 * 0.875).abs() < 1e-3);
+        assert!((mid.y - 600.0 * 0.875).abs() < 1e-3);
+        assert_eq!(mid.x, 840.0);
+        assert_eq!(mid.y, 525.0);
+        assert!(!middle.trail.is_empty());
+        assert!(middle.trail.len() <= MAX_TRAIL_DOTS);
+        assert!(middle.trail[0].alpha > middle.trail[middle.trail.len() - 1].alpha);
+        assert!(middle.trail[0].radius > middle.trail[middle.trail.len() - 1].radius);
+        assert!(middle.trail.iter().all(|dot| dot.alpha > 0.0));
+        assert!(middle.trail.iter().all(|dot| dot.x >= 0.0 && dot.y >= 0.0));
+
+        let arrived = scene.step(1100);
+        let end = arrived.cursor.expect("cursor at arrival");
+        assert!((end.x - 960.0).abs() < 1e-3);
+        assert!((end.y - 600.0).abs() < 1e-3);
+        assert!((end.alpha - 1.0).abs() < 1e-4);
+        assert!(!arrived.trail.is_empty());
+    }
+
+    #[test]
+    fn move_cursor_hold_fades_and_then_expires() {
+        let mut scene = OverlayScene::new(VirtualDesktopRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        });
+        scene.push_command(
+            OverlayCommand::MoveCursor {
+                from: Some(PhysicalPoint { x: 100, y: 100 }),
+                to: PhysicalPoint { x: 500, y: 100 },
+                duration_ms: 100,
+                hold_ms: 300,
+            },
+            0,
+        );
+        // Arrival at 100ms; hold runs until 400ms; last 250ms fades.
+        let arrived = scene.step(100);
+        assert!(!arrived.trail.is_empty());
+        let hold_mid = scene.step(250);
+        let mid_alpha = hold_mid.cursor.expect("cursor during fade").alpha;
+        assert!((mid_alpha - 0.6).abs() < 0.02);
+        let almost = scene.step(399);
+        let late = almost.cursor.expect("cursor near expiry");
+        assert!(late.alpha > 0.0 && late.alpha < 0.02);
+        assert!(almost.trail.iter().all(|dot| dot.alpha < 0.03));
+        assert!(scene.has_active_animations());
+
+        let expired = scene.step(400);
+        assert!(expired.cursor.is_none());
+        assert!(expired.trail.is_empty());
+        assert!(!scene.has_active_animations());
+    }
+
+    #[test]
+    fn move_cursor_without_from_chains_active_position_or_appears_directly() {
+        let mut scene = OverlayScene::new(VirtualDesktopRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        });
+        scene.push_command(
+            OverlayCommand::MoveCursor {
+                from: Some(PhysicalPoint { x: 0, y: 0 }),
+                to: PhysicalPoint { x: 100, y: 0 },
+                duration_ms: 100,
+                hold_ms: 500,
+            },
+            0,
+        );
+        let first_mid = scene.step(50);
+        let pos_x = first_mid.cursor.expect("first cursor").x;
+        assert!((pos_x - 87.5).abs() < 1e-3);
+
+        // from=None while cursor is still active: slide from current eased pos.
+        scene.push_command(
+            OverlayCommand::MoveCursor {
+                from: None,
+                to: PhysicalPoint { x: 200, y: 0 },
+                duration_ms: 100,
+                hold_ms: 100,
+            },
+            50,
+        );
+        let chained = scene.step(50);
+        assert!((chained.cursor.expect("chained cursor").x - pos_x).abs() < 1e-3);
+        let chained_mid = scene.step(100);
+        let expected = pos_x + (200.0 - pos_x) * 0.875;
+        assert!((chained_mid.cursor.expect("chained mid").x - expected).abs() < 1e-3);
+
+        // After expiry, from=None appears directly at target with no trail.
+        scene.push_command(
+            OverlayCommand::MoveCursor {
+                from: None,
+                to: PhysicalPoint { x: 300, y: 40 },
+                duration_ms: 100,
+                hold_ms: 100,
+            },
+            1000,
+        );
+        let direct = scene.step(1000);
+        let direct_cursor = direct.cursor.expect("direct cursor");
+        assert_eq!((direct_cursor.x, direct_cursor.y), (300.0, 40.0));
+        assert!(direct.trail.is_empty());
+        scene.step(1100);
+        assert!(!scene.has_active_animations());
+    }
+
+    #[test]
     fn capacity_limits_evict_oldest_entries() {
         let mut scene = OverlayScene::new(VirtualDesktopRect {
             left: 0,
@@ -407,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_immediately_removes_all_primitives() {
+    fn clear_immediately_removes_all_primitives_cursor_and_trail() {
         let mut scene = OverlayScene::new(desktop());
         scene.push_command(
             OverlayCommand::ShowClickRipple {
@@ -430,12 +728,25 @@ mod tests {
             },
             10,
         );
-        assert!(scene.has_active_animations());
-        scene.push_command(OverlayCommand::Clear, 10);
+        scene.push_command(
+            OverlayCommand::MoveCursor {
+                from: Some(PhysicalPoint { x: -1920, y: -100 }),
+                to: PhysicalPoint { x: 0, y: 100 },
+                duration_ms: 100,
+                hold_ms: 500,
+            },
+            10,
+        );
+        let moving = scene.step(60);
+        assert!(moving.cursor.is_some());
+        assert!(!moving.trail.is_empty());
+        scene.push_command(OverlayCommand::Clear, 60);
         assert!(!scene.has_active_animations());
-        let rendered = scene.step(10);
+        let rendered = scene.step(60);
         assert!(rendered.ripples.is_empty());
         assert!(rendered.highlights.is_empty());
+        assert!(rendered.cursor.is_none());
+        assert!(rendered.trail.is_empty());
     }
 
     #[test]
@@ -448,6 +759,14 @@ mod tests {
                 color: OverlayColor::CLICK_RIPPLE_CYAN,
             })
             .expect("noop send");
+        controller
+            .send(OverlayCommand::MoveCursor {
+                from: None,
+                to: PhysicalPoint { x: 10, y: 20 },
+                duration_ms: 100,
+                hold_ms: 100,
+            })
+            .expect("noop move cursor");
         controller.send(OverlayCommand::Clear).expect("noop clear");
         controller.shutdown();
         assert!(controller.is_capture_excluded());

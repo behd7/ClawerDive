@@ -12,3 +12,5 @@ pub mod overlay;
 pub mod uia;
 pub mod uipi;
 pub mod window;
+
+pub mod ocr;

@@ -173,6 +173,12 @@ impl HighResFrameCache {
         self.inner.lock().ok().and_then(|slot| slot.clone())
     }
 
+    /// Clone the latest cached full-resolution raw frame (lock released immediately).
+    pub fn latest_frame(&self) -> Option<Arc<RawFrame>> {
+        let slot = self.inner.lock().ok()?;
+        slot.as_ref().map(Arc::clone)
+    }
+
     /// Encode the latest cached raw frame on demand with the given options.
     ///
     /// Returns `Ok(None)` when the cache is empty. The lock is released before
@@ -388,6 +394,25 @@ mod tests {
         drop(guard);
         assert!(cache.try_update(raw_frame(64, 48, 40, 2)));
         assert!(cache.latest().is_some());
+    }
+
+    #[test]
+    fn high_res_cache_latest_frame_returns_clone_until_cleared() {
+        let cache = HighResFrameCache::default();
+        assert!(cache.latest_frame().is_none());
+        assert!(cache.try_update(raw_frame(64, 48, 50, 7)));
+        let first = cache.latest_frame().expect("cached frame available");
+        assert_eq!(first.width, 64);
+        assert_eq!(first.height, 48);
+        assert_eq!(first.captured_at_ms, 7);
+        assert!(cache.try_update(raw_frame(64, 48, 60, 8)));
+        let second = cache
+            .latest_frame()
+            .expect("latest frame replaces previous");
+        assert_eq!(second.captured_at_ms, 8);
+        assert!(Arc::ptr_eq(&first, &first));
+        cache.clear();
+        assert!(cache.latest_frame().is_none());
     }
 
     #[tokio::test]

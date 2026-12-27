@@ -2,8 +2,8 @@
 //!
 //! The overlay runs on a dedicated UI thread, accepts commands through a
 //! bounded channel, excludes itself from capture with
-//! `WDA_EXCLUDEFROMCAPTURE`, and only keeps a 16 ms timer alive while there
-//! are active animations.
+//! `WDA_EXCLUDEFROMCAPTURE`, and renders per-pixel alpha into a top-down
+//! premultiplied BGRA DIB that is committed with `UpdateLayeredWindow`.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -14,38 +14,42 @@ use std::time::Instant;
 
 use windows::core::{w, Result as WinResult, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    GetLastError, COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+    RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
 };
-use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, LWA_ALPHA, MSG,
-    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, MSG, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::coords::VirtualDesktopRect;
 use crate::error::WindowsError;
 use crate::overlay::{
-    HighlightPrimitive, OverlayCommand, OverlayController, OverlayRenderList, OverlayScene,
-    RipplePrimitive,
+    CursorPrimitive, HighlightPrimitive, OverlayCommand, OverlayController, OverlayRenderList,
+    OverlayScene, RipplePrimitive, TrailDotPrimitive,
 };
 use crate::win32::dpi::virtual_desktop_rect;
 
@@ -54,6 +58,17 @@ const WM_OVERLAY_WAKE: u32 = WM_APP + 0x51;
 const OVERLAY_TIMER_ID: usize = 1;
 const FRAME_INTERVAL_MS: u32 = 16;
 const COMMAND_QUEUE_CAPACITY: usize = 64;
+
+/// Small type-inferred Vector2 helper (windows-numerics is a transitive
+/// dependency and not named directly by this crate).
+macro_rules! vector2 {
+    ($x:expr, $y:expr) => {{
+        let mut point = D2D1_ELLIPSE::default().point;
+        point.X = $x;
+        point.Y = $y;
+        point
+    }};
+}
 
 /// RAII COM initializer for the dedicated overlay UI thread.
 struct ComGuard;
@@ -64,14 +79,148 @@ impl Drop for ComGuard {
     }
 }
 
+/// 32-bit top-down premultiplied BGRA DIB surface bound to a memory DC.
+struct DibSurface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: Option<HGDIOBJ>,
+    /// Original DIB pixel buffer pointer retained for lifecycle/test checks.
+    #[allow(dead_code)]
+    bits: *mut u8,
+    #[allow(dead_code)]
+    byte_len: usize,
+    width: i32,
+    height: i32,
+}
+
+impl DibSurface {
+    fn new(width: u32, height: u32) -> Result<Self, WindowsError> {
+        if width == 0 || height == 0 {
+            return Err(WindowsError::InvalidMonitorBounds(format!(
+                "overlay DIB requires non-zero size, got {width}x{height}"
+            )));
+        }
+        let width_i32 = i32::try_from(width).map_err(|_| {
+            WindowsError::InvalidMonitorBounds("overlay width exceeds i32 range".to_owned())
+        })?;
+        let height_i32 = i32::try_from(height).map_err(|_| {
+            WindowsError::InvalidMonitorBounds("overlay height exceeds i32 range".to_owned())
+        })?;
+        let pixel_bytes = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| {
+                WindowsError::InvalidMonitorBounds("overlay DIB byte size overflow".to_owned())
+            })?;
+        let header_size = u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>())
+            .map_err(|_| WindowsError::Platform("BITMAPINFOHEADER size overflow".to_owned()))?;
+
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.0.is_null() {
+            return Err(WindowsError::Platform(
+                "CreateCompatibleDC failed for overlay DIB".to_owned(),
+            ));
+        }
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: header_size,
+                biWidth: width_i32,
+                biHeight: -height_i32,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: u32::try_from(pixel_bytes).unwrap_or(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bitmap = match unsafe {
+            CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+        } {
+            Ok(bitmap) => bitmap,
+            Err(error) => {
+                let _ = unsafe { DeleteDC(dc) };
+                return Err(WindowsError::Platform(format!(
+                    "CreateDIBSection failed for overlay: {error}"
+                )));
+            }
+        };
+        if bitmap.0.is_null() || bits.is_null() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
+            let _ = unsafe { DeleteDC(dc) };
+            return Err(WindowsError::Platform(
+                "CreateDIBSection returned a null buffer".to_owned(),
+            ));
+        }
+        let previous = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
+        if previous.0.is_null() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
+            let _ = unsafe { DeleteDC(dc) };
+            return Err(WindowsError::Platform(
+                "SelectObject failed for overlay DIB".to_owned(),
+            ));
+        }
+        Ok(Self {
+            dc,
+            bitmap,
+            previous: Some(previous),
+            bits: bits.cast::<u8>(),
+            byte_len: pixel_bytes,
+            width: width_i32,
+            height: height_i32,
+        })
+    }
+
+    fn size(&self) -> SIZE {
+        SIZE {
+            cx: self.width,
+            cy: self.height,
+        }
+    }
+
+    fn rect(&self) -> RECT {
+        RECT {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        }
+    }
+
+    #[cfg(test)]
+    fn pixels(&self) -> &[u8] {
+        if self.bits.is_null() || self.byte_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.bits, self.byte_len) }
+        }
+    }
+}
+
+impl Drop for DibSurface {
+    fn drop(&mut self) {
+        if !self.dc.0.is_null() {
+            if let Some(previous) = self.previous.take() {
+                let _ = unsafe { SelectObject(self.dc, previous) };
+            }
+            if !self.bitmap.0.is_null() {
+                let _ = unsafe { DeleteObject(HGDIOBJ(self.bitmap.0)) };
+            }
+            let _ = unsafe { DeleteDC(self.dc) };
+        }
+    }
+}
+
 struct UiState {
     scene: OverlayScene,
     command_rx: Receiver<OverlayCommand>,
     factory: ID2D1Factory,
-    render_target: Option<ID2D1HwndRenderTarget>,
+    render_target: Option<ID2D1DCRenderTarget>,
+    surface: Option<DibSurface>,
     hwnd: HWND,
-    width: u32,
-    height: u32,
     timer_active: bool,
     destroyed: bool,
     recreate_target: bool,
@@ -85,10 +234,8 @@ impl UiState {
 
     fn create_render_target(
         factory: &ID2D1Factory,
-        hwnd: HWND,
-        width: u32,
-        height: u32,
-    ) -> WinResult<ID2D1HwndRenderTarget> {
+        surface: &DibSurface,
+    ) -> Result<ID2D1DCRenderTarget, WindowsError> {
         let render_props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -100,25 +247,30 @@ impl UiState {
             usage: D2D1_RENDER_TARGET_USAGE_NONE,
             minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
         };
-        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-            hwnd,
-            pixelSize: D2D_SIZE_U { width, height },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-        };
-        unsafe { factory.CreateHwndRenderTarget(&render_props, &hwnd_props) }
+        let target = unsafe { factory.CreateDCRenderTarget(&render_props) }.map_err(|error| {
+            WindowsError::Platform(format!("CreateDCRenderTarget failed: {error}"))
+        })?;
+        let rect = surface.rect();
+        unsafe { target.BindDC(surface.dc, &rect) }.map_err(|error| {
+            WindowsError::Platform(format!("ID2D1DCRenderTarget::BindDC failed: {error}"))
+        })?;
+        unsafe {
+            target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        Ok(target)
     }
 
     fn rebuild_render_target(&mut self) {
         self.recreate_target = false;
-        match Self::create_render_target(&self.factory, self.hwnd, self.width, self.height) {
-            Ok(target) => {
-                unsafe {
-                    target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                }
-                self.render_target = Some(target);
-            }
+        let Some(surface) = self.surface.as_ref() else {
+            tracing::warn!("overlay DIB surface unavailable for render target");
+            self.render_target = None;
+            return;
+        };
+        match Self::create_render_target(&self.factory, surface) {
+            Ok(target) => self.render_target = Some(target),
             Err(error) => {
-                tracing::warn!(%error, "overlay render target creation failed");
+                tracing::warn!(%error, "overlay DC render target creation failed");
                 self.render_target = None;
             }
         }
@@ -158,9 +310,16 @@ impl UiState {
         let render_list = self.scene.step(now_ms);
         let active = self.scene.has_active_animations();
         let mut recreate = false;
-        if let Some(target) = self.render_target.as_ref() {
-            match draw_overlay(target, &render_list) {
-                Ok(()) => {}
+        if let (Some(target), Some(surface)) = (self.render_target.as_ref(), self.surface.as_ref())
+        {
+            match draw_overlay(&self.factory, target, &render_list) {
+                Ok(()) => {
+                    if let Err(error) =
+                        present_layered_window(self.hwnd, self.scene.desktop(), surface)
+                    {
+                        tracing::warn!(%error, "overlay UpdateLayeredWindow failed");
+                    }
+                }
                 Err(error)
                     if error.code() == windows::Win32::Foundation::D2DERR_RECREATE_TARGET =>
                 {
@@ -223,13 +382,51 @@ impl UiState {
             self.destroyed = true;
         }
         self.render_target = None;
+        self.surface = None;
     }
 }
 
-fn draw_overlay(target: &ID2D1HwndRenderTarget, render_list: &OverlayRenderList) -> WinResult<()> {
+fn present_layered_window(
+    hwnd: HWND,
+    desktop: VirtualDesktopRect,
+    surface: &DibSurface,
+) -> Result<(), WindowsError> {
+    let dst_pt = POINT {
+        x: desktop.left,
+        y: desktop.top,
+    };
+    let src_pt = POINT { x: 0, y: 0 };
+    let size = surface.size();
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    unsafe {
+        UpdateLayeredWindow(
+            hwnd,
+            None,
+            Some(&dst_pt),
+            Some(&size),
+            Some(surface.dc),
+            Some(&src_pt),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        )
+    }
+    .map_err(|error| WindowsError::Platform(format!("UpdateLayeredWindow failed: {error}")))
+}
+
+fn draw_overlay(
+    factory: &ID2D1Factory,
+    target: &ID2D1DCRenderTarget,
+    render_list: &OverlayRenderList,
+) -> WinResult<()> {
     unsafe {
         target.BeginDraw();
-        let draw_result = draw_contents(target, render_list);
+        let draw_result = draw_contents(factory, target, render_list);
         let end_result = target.EndDraw(None, None);
         match draw_result {
             Err(error) => Err(error),
@@ -239,7 +436,8 @@ fn draw_overlay(target: &ID2D1HwndRenderTarget, render_list: &OverlayRenderList)
 }
 
 unsafe fn draw_contents(
-    target: &ID2D1HwndRenderTarget,
+    factory: &ID2D1Factory,
+    target: &ID2D1DCRenderTarget,
     render_list: &OverlayRenderList,
 ) -> WinResult<()> {
     let transparent = D2D1_COLOR_F {
@@ -252,45 +450,117 @@ unsafe fn draw_contents(
         target.Clear(Some(&transparent));
         target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     }
-    for ripple in &render_list.ripples {
-        draw_ripple(target, *ripple)?;
+    for dot in &render_list.trail {
+        draw_trail_dot(target, *dot)?;
     }
     for highlight in &render_list.highlights {
         draw_highlight(target, *highlight)?;
     }
+    for ripple in &render_list.ripples {
+        draw_ripple(target, *ripple)?;
+    }
+    if let Some(cursor) = render_list.cursor {
+        draw_cursor(factory, target, cursor)?;
+    }
     Ok(())
 }
 
-unsafe fn draw_ripple(target: &ID2D1HwndRenderTarget, ripple: RipplePrimitive) -> WinResult<()> {
-    let color = D2D1_COLOR_F {
+unsafe fn draw_trail_dot(target: &ID2D1DCRenderTarget, dot: TrailDotPrimitive) -> WinResult<()> {
+    let alpha = dot.alpha.clamp(0.0, 1.0);
+    if alpha <= 0.001 {
+        return Ok(());
+    }
+    let glow_color = D2D1_COLOR_F {
+        r: 0.12,
+        g: 0.68,
+        b: 1.0,
+        a: (alpha * 0.28).clamp(0.0, 1.0),
+    };
+    let glow_brush = unsafe { target.CreateSolidColorBrush(&glow_color, None)? };
+    let mut glow = D2D1_ELLIPSE::default();
+    glow.point.X = dot.x;
+    glow.point.Y = dot.y;
+    let glow_radius = (dot.radius * 1.7).max(1.0);
+    glow.radiusX = glow_radius;
+    glow.radiusY = glow_radius;
+    unsafe {
+        target.FillEllipse(&glow, &glow_brush);
+    }
+    let core_color = D2D1_COLOR_F {
+        r: 0.35,
+        g: 0.88,
+        b: 1.0,
+        a: alpha,
+    };
+    let core_brush = unsafe { target.CreateSolidColorBrush(&core_color, None)? };
+    let mut core = D2D1_ELLIPSE::default();
+    core.point.X = dot.x;
+    core.point.Y = dot.y;
+    let core_radius = dot.radius.max(0.8);
+    core.radiusX = core_radius;
+    core.radiusY = core_radius;
+    unsafe {
+        target.FillEllipse(&core, &core_brush);
+    }
+    Ok(())
+}
+
+unsafe fn draw_ripple(target: &ID2D1DCRenderTarget, ripple: RipplePrimitive) -> WinResult<()> {
+    let alpha = ripple.alpha.clamp(0.0, 1.0);
+    let ring_color = D2D1_COLOR_F {
         r: ripple.color.r,
         g: ripple.color.g,
         b: ripple.color.b,
-        a: ripple.alpha.clamp(0.0, 1.0),
+        a: alpha,
     };
-    let brush = unsafe { target.CreateSolidColorBrush(&color, None)? };
+    let ring_brush = unsafe { target.CreateSolidColorBrush(&ring_color, None)? };
     let mut ring = D2D1_ELLIPSE::default();
     ring.point.X = ripple.x;
     ring.point.Y = ripple.y;
     ring.radiusX = ripple.radius.max(1.0);
     ring.radiusY = ripple.radius.max(1.0);
     unsafe {
-        target.DrawEllipse(&ring, &brush, 3.0, None);
+        target.DrawEllipse(&ring, &ring_brush, 3.5, None::<&ID2D1StrokeStyle>);
     }
+
+    let glow_color = D2D1_COLOR_F {
+        r: ripple.color.r,
+        g: ripple.color.g,
+        b: ripple.color.b,
+        a: (alpha * 0.16).clamp(0.0, 1.0),
+    };
+    let glow_brush = unsafe { target.CreateSolidColorBrush(&glow_color, None)? };
+    let mut glow = D2D1_ELLIPSE::default();
+    glow.point.X = ripple.x;
+    glow.point.Y = ripple.y;
+    let glow_radius = (ripple.radius * 0.55).max(2.0);
+    glow.radiusX = glow_radius;
+    glow.radiusY = glow_radius;
+    unsafe {
+        target.FillEllipse(&glow, &glow_brush);
+    }
+
+    let dot_color = D2D1_COLOR_F {
+        r: 0.55,
+        g: 0.96,
+        b: 1.0,
+        a: alpha,
+    };
+    let dot_brush = unsafe { target.CreateSolidColorBrush(&dot_color, None)? };
     let mut dot = D2D1_ELLIPSE::default();
     dot.point.X = ripple.x;
     dot.point.Y = ripple.y;
-    let dot_radius = (ripple.radius * 0.28).max(3.0);
+    let dot_radius = (ripple.radius * 0.22).max(2.5);
     dot.radiusX = dot_radius;
     dot.radiusY = dot_radius;
     unsafe {
-        target.FillEllipse(&dot, &brush);
+        target.FillEllipse(&dot, &dot_brush);
     }
     Ok(())
 }
 
 unsafe fn draw_highlight(
-    target: &ID2D1HwndRenderTarget,
+    target: &ID2D1DCRenderTarget,
     highlight: HighlightPrimitive,
 ) -> WinResult<()> {
     let rounded = D2D1_ROUNDED_RECT {
@@ -324,7 +594,83 @@ unsafe fn draw_highlight(
     let stroke_brush = unsafe { target.CreateSolidColorBrush(&stroke_color, None)? };
     let stroke_width = if highlight.is_high_risk { 4.0 } else { 3.0 };
     unsafe {
-        target.DrawRoundedRectangle(&rounded, &stroke_brush, stroke_width, None);
+        target.DrawRoundedRectangle(
+            &rounded,
+            &stroke_brush,
+            stroke_width,
+            None::<&ID2D1StrokeStyle>,
+        );
+    }
+    Ok(())
+}
+
+unsafe fn build_cursor_geometry(
+    factory: &ID2D1Factory,
+    tip_x: f32,
+    tip_y: f32,
+) -> WinResult<ID2D1PathGeometry> {
+    let geometry = unsafe { factory.CreatePathGeometry() }?;
+    let sink = unsafe { geometry.Open() }?;
+    let tip = vector2!(tip_x, tip_y);
+    let points = [
+        vector2!(tip_x, tip_y + 28.0),
+        vector2!(tip_x + 7.0, tip_y + 22.0),
+        vector2!(tip_x + 12.0, tip_y + 32.0),
+        vector2!(tip_x + 17.0, tip_y + 30.0),
+        vector2!(tip_x + 12.0, tip_y + 20.0),
+        vector2!(tip_x + 22.0, tip_y + 20.0),
+    ];
+    unsafe {
+        sink.BeginFigure(tip, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLines(&points);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+    }
+    Ok(geometry)
+}
+
+unsafe fn draw_cursor(
+    factory: &ID2D1Factory,
+    target: &ID2D1DCRenderTarget,
+    cursor: CursorPrimitive,
+) -> WinResult<()> {
+    let alpha = cursor.alpha.clamp(0.0, 1.0);
+    if alpha <= 0.001 {
+        return Ok(());
+    }
+    let geometry = unsafe { build_cursor_geometry(factory, cursor.x, cursor.y) }?;
+
+    let glow_color = D2D1_COLOR_F {
+        r: 0.10,
+        g: 0.75,
+        b: 1.0,
+        a: (alpha * 0.30).clamp(0.0, 1.0),
+    };
+    let glow_brush = unsafe { target.CreateSolidColorBrush(&glow_color, None)? };
+    unsafe {
+        target.DrawGeometry(&geometry, &glow_brush, 7.0, None::<&ID2D1StrokeStyle>);
+    }
+
+    let fill_color = D2D1_COLOR_F {
+        r: 0.06,
+        g: 0.72,
+        b: 1.0,
+        a: alpha,
+    };
+    let fill_brush = unsafe { target.CreateSolidColorBrush(&fill_color, None)? };
+    unsafe {
+        target.FillGeometry(&geometry, &fill_brush, None::<&ID2D1Brush>);
+    }
+
+    let outline_color = D2D1_COLOR_F {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: alpha,
+    };
+    let outline_brush = unsafe { target.CreateSolidColorBrush(&outline_color, None)? };
+    unsafe {
+        target.DrawGeometry(&geometry, &outline_brush, 2.0, None::<&ID2D1StrokeStyle>);
     }
     Ok(())
 }
@@ -366,9 +712,6 @@ unsafe extern "system" fn overlay_wndproc(
             let mut paint = PAINTSTRUCT::default();
             let _ = unsafe { BeginPaint(hwnd, &mut paint) };
             let _ = unsafe { EndPaint(hwnd, &paint) };
-            if let Some(state) = unsafe { ui_state(hwnd) } {
-                state.render_now();
-            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -405,34 +748,20 @@ fn setup_window(
     desktop: VirtualDesktopRect,
     state: &mut UiState,
 ) -> Result<(), WindowsError> {
-    unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) }.map_err(|error| {
-        WindowsError::Platform(format!("SetLayeredWindowAttributes failed: {error}"))
-    })?;
-    let margins = MARGINS {
-        cxLeftWidth: -1,
-        cxRightWidth: -1,
-        cyTopHeight: -1,
-        cyBottomHeight: -1,
-    };
-    unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) }.map_err(|error| {
-        WindowsError::Platform(format!("DwmExtendFrameIntoClientArea failed: {error}"))
-    })?;
-    // Security red line: never expose an overlay that capture APIs can sample.
+    // Security red line: never expose a capturable overlay; enforce affinity
+    // before the window can become visible.
     unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.map_err(|error| {
         WindowsError::Platform(format!(
             "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed: {error}"
         ))
     })?;
-    let target = UiState::create_render_target(&state.factory, hwnd, desktop.width, desktop.height)
-        .map_err(|error| {
-            WindowsError::Platform(format!("CreateHwndRenderTarget failed: {error}"))
-        })?;
-    unsafe {
-        target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    }
+    let surface = DibSurface::new(desktop.width, desktop.height)?;
+    let target = UiState::create_render_target(&state.factory, &surface)?;
     state.render_target = Some(target);
-    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    state.surface = Some(surface);
+    // Commit an initial transparent layered surface while hidden.
     state.render_now();
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
     Ok(())
 }
 
@@ -526,9 +855,8 @@ fn ui_thread_entry(
         command_rx,
         factory,
         render_target: None,
+        surface: None,
         hwnd: HWND::default(),
-        width: desktop.width,
-        height: desktop.height,
         timer_active: false,
         destroyed: false,
         recreate_target: false,
@@ -751,8 +1079,84 @@ impl Drop for Win32Overlay {
 mod tests {
     use super::*;
     use crate::coords::{MonitorRect, PhysicalPoint};
-    use crate::overlay::{NoopOverlayController, OverlayColor};
+    use crate::overlay::{
+        CursorPrimitive, NoopOverlayController, OverlayColor, RipplePrimitive, TrailDotPrimitive,
+    };
     use std::time::Duration;
+
+    fn region_has_visible_pixel(
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+    ) -> bool {
+        let max_x = x1.min(width);
+        let max_y = y1.min(height);
+        for y in y0..max_y {
+            for x in x0..max_x {
+                let idx = (y * width + x) * 4;
+                if idx + 3 < pixels.len() && pixels[idx + 3] != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn offscreen_dc_render_target_draws_pixels_and_clear_resets_all_zero() {
+        let factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                .expect("D2D1 factory");
+        let surface = DibSurface::new(320, 240).expect("DIB surface");
+        let target = UiState::create_render_target(&factory, &surface).expect("DC render target");
+        let list = OverlayRenderList {
+            ripples: vec![RipplePrimitive {
+                x: 180.0,
+                y: 120.0,
+                radius: 24.0,
+                color: OverlayColor::CLICK_RIPPLE_CYAN,
+                alpha: 0.95,
+            }],
+            highlights: vec![],
+            cursor: Some(CursorPrimitive {
+                x: 100.0,
+                y: 100.0,
+                alpha: 1.0,
+            }),
+            trail: vec![TrailDotPrimitive {
+                x: 130.0,
+                y: 112.0,
+                radius: 2.8,
+                alpha: 0.5,
+            }],
+        };
+        draw_overlay(&factory, &target, &list).expect("draw overlay frame");
+        let pixels = surface.pixels();
+        assert_eq!(pixels.len(), 320 * 240 * 4);
+        assert!(
+            region_has_visible_pixel(pixels, 320, 240, 94, 94, 130, 140),
+            "virtual cursor arrow should produce visible premultiplied pixels"
+        );
+        assert!(
+            region_has_visible_pixel(pixels, 320, 240, 150, 90, 210, 150),
+            "click ripple should produce visible premultiplied pixels"
+        );
+        assert!(
+            region_has_visible_pixel(pixels, 320, 240, 122, 104, 138, 120),
+            "trail dot should produce visible premultiplied pixels"
+        );
+
+        draw_overlay(&factory, &target, &OverlayRenderList::default())
+            .expect("clear overlay frame");
+        assert!(
+            surface.pixels().iter().all(|&byte| byte == 0),
+            "transparent clear frame must zero all DIB bytes"
+        );
+    }
 
     #[test]
     fn win32_overlay_starts_capture_excluded_and_shuts_down_cleanly() {
@@ -762,6 +1166,14 @@ mod tests {
         let overlay = Win32Overlay::start().expect("overlay should start");
         assert!(overlay.is_capture_excluded());
         assert!(OverlayController::is_capture_excluded(&overlay));
+        overlay
+            .send(OverlayCommand::MoveCursor {
+                from: Some(PhysicalPoint { x: 80, y: 80 }),
+                to: PhysicalPoint { x: 200, y: 180 },
+                duration_ms: 40,
+                hold_ms: 40,
+            })
+            .expect("send cursor");
         overlay
             .send(OverlayCommand::ShowClickRipple {
                 point: PhysicalPoint { x: 120, y: 140 },
