@@ -231,6 +231,16 @@ impl UiAppState {
                 if state == SessionState::Listening {
                     self.input_error = None;
                 }
+                if matches!(
+                    state,
+                    SessionState::Thinking
+                        | SessionState::ToolRouting
+                        | SessionState::Grounding
+                        | SessionState::Acting
+                        | SessionState::Verifying
+                ) {
+                    self.collapse_previous_reply_for_activity();
+                }
             }
             UiUpdate::AssistantDelta(delta) => {
                 self.streaming_reply.push_str(&delta);
@@ -256,6 +266,9 @@ impl UiAppState {
                     running,
                     success,
                 });
+                if running {
+                    self.collapse_previous_reply_for_activity();
+                }
             }
             UiUpdate::ConfirmationRequested {
                 action_id,
@@ -302,7 +315,13 @@ impl UiAppState {
         }
     }
 
-    /// Submit the current text input as `UiCommand::SubmitText`. Returns
+    fn collapse_previous_reply_for_activity(&mut self) {
+        if self.assistant_panel_expanded && self.streaming_reply.trim().is_empty() {
+            self.assistant_panel_expanded = false;
+        }
+    }
+
+    /// Submit the current text input as `UiCommand::SubmitText`. Returns    /// Submit the current text input as `UiCommand::SubmitText`. Returns
     /// `false` when busy/empty or when the bounded queue rejects the command.
     pub fn submit_current_input(&mut self, cmd_tx: &SyncSender<UiCommand>) -> bool {
         if self.is_busy() {
@@ -910,6 +929,43 @@ mod tests {
         assert_eq!(app.active_grounding, "deepseek_gui");
         assert_eq!(app.settings.realtime_provider, "deepseek_official");
         assert_eq!(app.settings.grounding_provider, "deepseek_gui");
+    }
+
+    #[test]
+    fn execution_states_and_running_tool_activity_collapse_previous_reply() {
+        let mut app = UiAppState::new(preview_launch_config());
+        app.apply_update(UiUpdate::AssistantDone("上一轮回复".to_owned()));
+        assert!(app.assistant_panel_expanded);
+
+        for state in [
+            SessionState::Thinking,
+            SessionState::ToolRouting,
+            SessionState::Grounding,
+            SessionState::Acting,
+            SessionState::Verifying,
+        ] {
+            app.assistant_panel_expanded = true;
+            app.apply_update(UiUpdate::StateChanged(state));
+            assert!(
+                !app.assistant_panel_expanded,
+                "state {state:?} should collapse previous reply"
+            );
+        }
+
+        app.assistant_panel_expanded = true;
+        app.apply_update(UiUpdate::ToolActivity {
+            tool_name: "desktop_click".to_owned(),
+            running: true,
+            success: None,
+        });
+        assert!(!app.assistant_panel_expanded);
+
+        // Never collapse while a new reply is actively streaming.
+        app.assistant_panel_expanded = true;
+        app.apply_update(UiUpdate::AssistantDelta("新回复".to_owned()));
+        app.apply_update(UiUpdate::StateChanged(SessionState::Acting));
+        assert!(app.assistant_panel_expanded);
+        assert_eq!(app.streaming_reply, "新回复");
     }
 
     #[test]

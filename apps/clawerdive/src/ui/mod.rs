@@ -10,6 +10,7 @@ pub mod runtime_host;
 pub mod settings;
 pub mod tray;
 
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Duration;
 
@@ -31,6 +32,33 @@ use crate::ui::tray::{TrayAction, TrayHandle};
 const WINDOW_WIDTH: f32 = 580.0;
 const BASE_HEIGHT: f32 = 58.0;
 const MAX_HEIGHT: f32 = 900.0;
+
+/// Process-wide HWND of the visible ClawerDive capsule window. Runtime input
+/// uses this to briefly hide the capsule only when a synthesized click lands
+/// directly on top of it.
+static CAPSULE_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub(crate) fn register_capsule_hwnd(hwnd: isize) {
+    CAPSULE_HWND.store(hwnd, Ordering::Release);
+}
+
+pub(crate) fn clear_capsule_hwnd() {
+    CAPSULE_HWND.store(0, Ordering::Release);
+}
+
+pub(crate) fn current_capsule_hwnd() -> Option<isize> {
+    let hwnd = CAPSULE_HWND.load(Ordering::Acquire);
+    if hwnd == 0 {
+        None
+    } else {
+        Some(hwnd)
+    }
+}
+
+/// Horizontal logical-point position for a top-centered capsule window.
+fn capsule_top_center_x(work_left: f32, work_width: f32, window_width: f32) -> f32 {
+    work_left + (work_width - window_width).max(0.0) * 0.5
+}
 
 /// Native eframe application hosting the capsule, settings and tray/hotkey
 /// event polling.
@@ -300,6 +328,7 @@ impl Drop for DesktopUiApp {
             hotkey.unregister();
         }
         clear_secret_input_buffer(&self.ctx);
+        clear_capsule_hwnd();
     }
 }
 
@@ -427,6 +456,7 @@ fn try_exclude_capsule_from_capture() -> bool {
     if context.titled == 0 {
         return false;
     }
+    register_capsule_hwnd(context.titled);
     match unsafe {
         SetWindowDisplayAffinity(HWND(context.titled as *mut c_void), WDA_EXCLUDEFROMCAPTURE)
     } {
@@ -452,22 +482,73 @@ fn try_exclude_capsule_from_capture() -> bool {
     false
 }
 
-/// Launch the desktop UI against bounded runtime channels. This entry point
+#[cfg(target_os = "windows")]
+fn initial_capsule_center_x() -> Option<f32> {
+    use std::ffi::c_void;
+
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SystemParametersInfoW, SM_CXSCREEN, SPI_GETWORKAREA,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+
+    let _ = dive_windows::win32::dpi::try_enable_per_monitor_v2_dpi();
+    let dpi = unsafe { GetDpiForSystem() }.max(96);
+    let scale = dpi as f32 / 96.0;
+    let mut work_area = RECT::default();
+    let work_area_ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work_area as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+        && work_area.right > work_area.left
+        && work_area.bottom > work_area.top;
+    if work_area_ok {
+        let logical_left = work_area.left as f32 / scale;
+        let logical_width = (work_area.right - work_area.left) as f32 / scale;
+        return Some(capsule_top_center_x(
+            logical_left,
+            logical_width,
+            WINDOW_WIDTH,
+        ));
+    }
+    let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    if screen_width <= 0 {
+        return None;
+    }
+    Some(capsule_top_center_x(
+        0.0,
+        screen_width as f32 / scale,
+        WINDOW_WIDTH,
+    ))
+}
+
+/// Launch the desktop UI against bounded runtime channels. This entry point/// Launch the desktop UI against bounded runtime channels. This entry point
 /// stays decoupled from `SessionEngine` so Phase 3C can wire a real backend.
 pub fn run_desktop_ui(
     config: UiLaunchConfig,
     cmd_tx: SyncSender<UiCommand>,
     update_rx: Receiver<UiUpdate>,
 ) -> Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([WINDOW_WIDTH, BASE_HEIGHT])
+        .with_min_inner_size([WINDOW_WIDTH, BASE_HEIGHT])
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_title("ClawerDive");
+    #[cfg(target_os = "windows")]
+    if let Some(center_x) = initial_capsule_center_x() {
+        viewport = viewport.with_position([center_x, 12.0]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([WINDOW_WIDTH, BASE_HEIGHT])
-            .with_min_inner_size([WINDOW_WIDTH, BASE_HEIGHT])
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_title("ClawerDive"),
+        viewport,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -513,6 +594,13 @@ pub fn run_preview_ui() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capsule_top_center_x_centers_and_clamps_narrow_work_areas() {
+        assert!((capsule_top_center_x(0.0, 1920.0, 580.0) - 670.0).abs() < 1e-3);
+        assert!((capsule_top_center_x(-1920.0, 1920.0, 580.0) + 1250.0).abs() < 1e-3);
+        assert!(capsule_top_center_x(0.0, 400.0, 580.0).abs() < 1e-3);
+    }
 
     #[test]
     fn preview_entry_configuration_is_offline_and_bounded() {

@@ -1,6 +1,7 @@
 //! Windows runtime adapter assembling capture, Win32 tools and kill switch.
 
 use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,13 +27,18 @@ use dive_windows::win32::input::Win32InputController;
 use dive_windows::win32::uia::Win32UiaProvider;
 use dive_windows::win32::window::Win32WindowManager;
 use dive_windows::{
-    MonitorRect, NoopOverlayController, OcrProvider, OverlayController, Win32OcrProvider,
-    Win32Overlay, WindowsError,
+    InputController, MonitorRect, MouseButton, NoopOverlayController, OcrProvider,
+    OverlayController, PhysicalPoint, ScrollDirection, VirtualKey, Win32OcrProvider, Win32Overlay,
+    WindowsError,
 };
 use tokio_util::sync::CancellationToken;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, IsWindow, IsWindowVisible, SetWindowDisplayAffinity, ShowWindow, SW_HIDE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE,
+};
 
 use super::engine::{
     CaptureSignals, HighResFrameSource, KillSwitch, KillSwitchAbortInfo, KillSwitchFactory,
@@ -48,12 +54,434 @@ pub(crate) fn wrap_powershell_utf8_command(command: &str) -> String {
     format!("{POWERSHELL_UTF8_PREFIX}{command}")
 }
 
+fn visible_capsule_rect(hwnd: isize) -> Option<RECT> {
+    let raw = HWND(hwnd as *mut std::ffi::c_void);
+    unsafe {
+        if !IsWindow(Some(raw)).as_bool() || !IsWindowVisible(raw).as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(raw, &mut rect).ok()?;
+        Some(rect)
+    }
+}
+
+fn capsule_hwnd_covering_point(point: PhysicalPoint) -> Option<isize> {
+    let hwnd = crate::ui::current_capsule_hwnd()?;
+    let rect = visible_capsule_rect(hwnd)?;
+    if point_inside_rect_with_margin(
+        point,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        CAPSULE_AVOID_MARGIN_PX,
+    ) {
+        Some(hwnd)
+    } else {
+        None
+    }
+}
+
+/// RAII guard that hides the capsule only for the duration of a click/scroll
+/// that would otherwise hit it, then restores it without activating it and
+/// re-applies `WDA_EXCLUDEFROMCAPTURE` (Win11 may drop it on hide/show).
+struct CapsuleClickAvoidGuard {
+    hwnd: isize,
+}
+
+impl CapsuleClickAvoidGuard {
+    fn new(hwnd: isize, reason: &'static str) -> Self {
+        tracing::debug!(
+            hwnd,
+            reason,
+            "temporarily hiding ClawerDive capsule to avoid intercepting pointer input"
+        );
+        let raw = HWND(hwnd as *mut std::ffi::c_void);
+        let _ = unsafe { ShowWindow(raw, SW_HIDE) };
+        Self { hwnd }
+    }
+}
+
+impl Drop for CapsuleClickAvoidGuard {
+    fn drop(&mut self) {
+        let raw = HWND(self.hwnd as *mut std::ffi::c_void);
+        let _ = unsafe { ShowWindow(raw, SW_SHOWNOACTIVATE) };
+        if let Err(error) = unsafe { SetWindowDisplayAffinity(raw, WDA_EXCLUDEFROMCAPTURE) } {
+            tracing::warn!(
+                %error,
+                hwnd = self.hwnd,
+                "failed to reapply capture exclusion after temporarily hiding capsule"
+            );
+        }
+    }
+}
+
+/// Thin `InputController` wrapper that hides the ClawerDive capsule window
+/// only when a synthesized click/scroll target lies inside its window rect.
+pub struct CapsuleAwareInputController<I> {
+    inner: I,
+}
+
+impl<I: InputController> CapsuleAwareInputController<I> {
+    pub fn new(inner: I) -> Self {
+        Self { inner }
+    }
+
+    fn run_with_capsule_avoid<R>(
+        &mut self,
+        point: PhysicalPoint,
+        reason: &'static str,
+        action: impl FnOnce(&mut I) -> R,
+    ) -> R {
+        if let Some(hwnd) = capsule_hwnd_covering_point(point) {
+            let guard = CapsuleClickAvoidGuard::new(hwnd, reason);
+            let result = action(&mut self.inner);
+            std::thread::sleep(Duration::from_millis(CAPSULE_CLICK_AVOID_SETTLE_MS));
+            drop(guard);
+            result
+        } else {
+            action(&mut self.inner)
+        }
+    }
+}
+
+impl<I: InputController> InputController for CapsuleAwareInputController<I> {
+    fn move_cursor(&mut self, point: PhysicalPoint) -> Result<(), WindowsError> {
+        self.inner.move_cursor(point)
+    }
+
+    fn click(&mut self, point: PhysicalPoint, button: MouseButton) -> Result<(), WindowsError> {
+        self.run_with_capsule_avoid(point, "click", |inner| inner.click(point, button))
+    }
+
+    fn double_click(&mut self, point: PhysicalPoint) -> Result<(), WindowsError> {
+        self.inner.double_click(point)
+    }
+
+    fn scroll(
+        &mut self,
+        direction: ScrollDirection,
+        amount: i32,
+        at: Option<PhysicalPoint>,
+    ) -> Result<(), WindowsError> {
+        match at {
+            Some(point) => self.run_with_capsule_avoid(point, "scroll", |inner| {
+                inner.scroll(direction, amount, Some(point))
+            }),
+            None => self.inner.scroll(direction, amount, None),
+        }
+    }
+
+    fn hotkey(&mut self, keys: &[VirtualKey]) -> Result<(), WindowsError> {
+        self.inner.hotkey(keys)
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), WindowsError> {
+        self.inner.type_text(text)
+    }
+}
+
 /// Windows-only real `SystemToolRunner` using `Command` and PowerShell.
 #[derive(Debug, Default)]
 pub struct Win32SystemRunner;
 
 fn wide_null(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Maximum directory depth scanned when searching local shortcut roots.
+pub(crate) const MAX_SHORTCUT_SCAN_DEPTH: usize = 4;
+/// Maximum number of shortcut files collected across all roots.
+pub(crate) const MAX_SHORTCUT_FILES: usize = 600;
+const SHORTCUT_EXTENSIONS: &[&str] = &[".lnk", ".url", ".appref-ms"];
+const SHORTCUT_PENALTY_WORDS: &[&str] = &["卸载", "uninstall", "updater", "修复"];
+
+const APP_SHORTCUT_ALIAS_GROUPS: &[&[&str]] = &[
+    &["qq", "腾讯qq", "tim"],
+    &["微信", "weixin", "wechat"],
+    &["chrome", "google chrome", "谷歌浏览器", "浏览器"],
+    &["edge", "microsoft edge", "msedge"],
+    &["记事本", "notepad"],
+    &["飞书", "feishu", "lark"],
+    &["钉钉", "dingtalk"],
+    &["vscode", "visual studio code", "vs code", "code"],
+    &["网易云音乐", "cloudmusic", "netease cloud music"],
+    &["wps", "wps office"],
+    &["剪映", "jianying", "capcut"],
+    &["计算器", "calc", "calculator"],
+    &["资源管理器", "explorer"],
+];
+
+fn has_uri_scheme(value: &str) -> bool {
+    let Some(colon) = value.find(':') else {
+        return false;
+    };
+    let scheme = &value[..colon];
+    if scheme.len() < 2 {
+        return false;
+    }
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
+/// Whether a `system_open_app` target should go straight to `ShellExecuteW`
+/// instead of being spawned through `Command::new` (which fails with os error
+/// 193 on `.lnk`/URL/document paths).
+pub(crate) fn should_use_shell_execute(name_or_path: &str) -> bool {
+    let trimmed = name_or_path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return true;
+    }
+    if has_uri_scheme(trimmed) {
+        return true;
+    }
+    if SHORTCUT_EXTENSIONS
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+        || lower.ends_with(".msc")
+    {
+        return true;
+    }
+    if trimmed.ends_with('\\') || trimmed.ends_with('/') {
+        return true;
+    }
+    Path::new(trimmed).is_dir()
+}
+
+fn normalize_shortcut_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut lower = trimmed.to_lowercase();
+    for extension in [".appref-ms", ".lnk", ".url", ".exe"] {
+        if lower.ends_with(extension) {
+            let new_len = lower.len().saturating_sub(extension.len());
+            lower.truncate(new_len);
+            break;
+        }
+    }
+    lower.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn shortcut_query_variants(query: &str) -> Vec<String> {
+    let normalized = normalize_shortcut_name(query);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let mut variants = vec![normalized.clone()];
+    if let Some(group) = APP_SHORTCUT_ALIAS_GROUPS.iter().find(|group| {
+        group
+            .iter()
+            .any(|alias| normalize_shortcut_name(alias) == normalized)
+    }) {
+        for alias in *group {
+            let variant = normalize_shortcut_name(alias);
+            if !variant.is_empty() && !variants.contains(&variant) {
+                variants.push(variant);
+            }
+        }
+    }
+    variants
+}
+
+fn is_shortcut_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = name.to_lowercase();
+    SHORTCUT_EXTENSIONS
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
+
+fn shortcut_file_stem_lower(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let lower = name.to_lowercase();
+    let mut stem = lower.as_str();
+    for extension in SHORTCUT_EXTENSIONS {
+        if let Some(stripped) = lower.strip_suffix(extension) {
+            stem = stripped;
+            break;
+        }
+    }
+    let normalized = stem.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn score_shortcut_candidate(stem: &str, query: &str, variants: &[String]) -> Option<i64> {
+    if stem.is_empty() || query.is_empty() {
+        return None;
+    }
+    let query_has_penalty = SHORTCUT_PENALTY_WORDS
+        .iter()
+        .any(|word| query.contains(word));
+    if !query_has_penalty
+        && SHORTCUT_PENALTY_WORDS
+            .iter()
+            .any(|word| stem.contains(word))
+    {
+        return None;
+    }
+    let tier = if stem == query {
+        4
+    } else if variants.iter().any(|variant| stem == variant) {
+        3
+    } else if variants
+        .iter()
+        .any(|variant| stem.starts_with(variant.as_str()))
+    {
+        2
+    } else if variants
+        .iter()
+        .any(|variant| stem.contains(variant.as_str()))
+    {
+        1
+    } else {
+        return None;
+    };
+    let base = match tier {
+        4 => 10_000,
+        3 => 8_000,
+        2 => 6_000,
+        _ => 4_000,
+    };
+    let len_penalty = i64::try_from(stem.chars().count())
+        .unwrap_or(i64::MAX)
+        .min(1_000);
+    Some(base - len_penalty)
+}
+
+/// Default Windows shortcut roots in user + machine start menus and desktops.
+pub(crate) fn default_shortcut_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        roots.push(
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Some(programdata) = std::env::var_os("PROGRAMDATA") {
+        roots.push(
+            PathBuf::from(programdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Some(userprofile) = std::env::var_os("USERPROFILE") {
+        roots.push(PathBuf::from(userprofile).join("Desktop"));
+    }
+    if let Some(public) = std::env::var_os("PUBLIC") {
+        roots.push(PathBuf::from(public).join("Desktop"));
+    }
+    roots
+}
+
+/// Locate the best matching `.lnk`/`.url`/`.appref-ms` shortcut under `roots`
+/// without PowerShell or COM. Pure std function so tests can use temp dirs.
+pub(crate) fn resolve_app_shortcut(query: &str, roots: &[PathBuf]) -> Option<PathBuf> {
+    let query_norm = normalize_shortcut_name(query);
+    if query_norm.is_empty() || roots.is_empty() {
+        return None;
+    }
+    let variants = shortcut_query_variants(&query_norm);
+    let mut best: Option<(i64, usize, PathBuf)> = None;
+    let mut scanned = 0usize;
+    'roots: for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![(root.clone(), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if file_type.is_dir() {
+                    if depth < MAX_SHORTCUT_SCAN_DEPTH {
+                        stack.push((path, depth + 1));
+                    }
+                    continue;
+                }
+                if !is_shortcut_path(&path) {
+                    continue;
+                }
+                if scanned >= MAX_SHORTCUT_FILES {
+                    break 'roots;
+                }
+                scanned += 1;
+                let Some(stem) = shortcut_file_stem_lower(&path) else {
+                    continue;
+                };
+                let Some(score) = score_shortcut_candidate(&stem, &query_norm, &variants) else {
+                    continue;
+                };
+                let stem_len = stem.chars().count();
+                let better = match &best {
+                    None => true,
+                    Some((best_score, best_len, best_path)) => {
+                        score > *best_score
+                            || (score == *best_score
+                                && (stem_len < *best_len
+                                    || (stem_len == *best_len
+                                        && path.as_path() < best_path.as_path())))
+                    }
+                };
+                if better {
+                    best = Some((score, stem_len, path));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, path)| path)
+}
+
+/// Physical click-avoidance margin around the capsule window.
+const CAPSULE_AVOID_MARGIN_PX: i32 = 6;
+const CAPSULE_CLICK_AVOID_SETTLE_MS: u64 = 25;
+
+/// Pure inclusive-point-in-rect collision test used for capsule avoidance.
+/// Degenerate/empty rectangles never match; the margin expands all sides.
+pub(crate) fn point_inside_rect_with_margin(
+    point: PhysicalPoint,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    margin: i32,
+) -> bool {
+    if right <= left || bottom <= top {
+        return false;
+    }
+    let margin = i64::from(margin.max(0));
+    let px = i64::from(point.x);
+    let py = i64::from(point.y);
+    px >= i64::from(left) - margin
+        && px <= i64::from(right) + margin
+        && py >= i64::from(top) - margin
+        && py <= i64::from(bottom) + margin
 }
 
 fn shell_execute_open(target: &str, args: &[String]) -> Result<(), WindowsError> {
@@ -89,22 +517,46 @@ fn shell_execute_open(target: &str, args: &[String]) -> Result<(), WindowsError>
 
 impl SystemToolRunner for Win32SystemRunner {
     fn open_app(&self, name_or_path: &str, args: &[String]) -> Result<(), WindowsError> {
-        let lower = name_or_path.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            return shell_execute_open(name_or_path, args);
+        let target = name_or_path.trim();
+        if target.is_empty() {
+            return Err(WindowsError::Platform(
+                "failed to open app: empty name_or_path".to_owned(),
+            ));
         }
-        match Command::new(name_or_path)
-            .args(args)
-            .stdin(Stdio::null())
-            .spawn()
-        {
+        if should_use_shell_execute(target) {
+            return shell_execute_open(target, args);
+        }
+        match Command::new(target).args(args).stdin(Stdio::null()).spawn() {
             Ok(_) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                shell_execute_open(name_or_path, args)
+            Err(error) => {
+                let absolute_permission_denied =
+                    Path::new(target).is_absolute() && error.kind() == ErrorKind::PermissionDenied;
+                if absolute_permission_denied {
+                    return Err(WindowsError::Platform(format!(
+                        "failed to open `{target}`: {error}"
+                    )));
+                }
+                let shell_error = match shell_execute_open(target, args) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => error,
+                };
+                let roots = default_shortcut_roots();
+                if let Some(shortcut) = resolve_app_shortcut(target, &roots) {
+                    let shortcut_target = shortcut.to_string_lossy();
+                    match shell_execute_open(shortcut_target.as_ref(), args) {
+                        Ok(()) => return Ok(()),
+                        Err(shortcut_error) => {
+                            return Err(WindowsError::Platform(format!(
+                                "failed to open `{target}`: {error}; ShellExecuteW failed: {shell_error}; shortcut `{}` failed: {shortcut_error}",
+                                shortcut.display()
+                            )));
+                        }
+                    }
+                }
+                Err(WindowsError::Platform(format!(
+                    "failed to open `{target}`: {error}; ShellExecuteW failed: {shell_error}"
+                )))
             }
-            Err(error) => Err(WindowsError::Platform(format!(
-                "failed to open `{name_or_path}`: {error}"
-            ))),
         }
     }
 
@@ -577,7 +1029,7 @@ pub fn build_runtime_parts(
     };
     let executor = Arc::new(
         DesktopToolExecutor::new(
-            Box::new(Win32InputController::new()),
+            Box::new(CapsuleAwareInputController::new(Win32InputController::new())),
             Arc::new(Win32UiaProvider),
             Arc::new(Win32Clipboard),
             Arc::new(Win32SystemRunner),
@@ -633,5 +1085,139 @@ mod tests {
         assert!(wrapped.contains("$OutputEncoding = [System.Text.Encoding]::UTF8"));
         assert!(wrapped.ends_with(command));
         assert_eq!(wrap_powershell_utf8_command(""), POWERSHELL_UTF8_PREFIX);
+    }
+
+    fn temp_shortcut_root(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "clawerdive-shortcut-test-{}-{label}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp shortcut root");
+        path
+    }
+
+    #[test]
+    fn resolve_app_shortcut_prefers_exact_shortcut_alias_and_depth_limit() {
+        let root = temp_shortcut_root("resolve");
+        for name in ["QQ.lnk", "QQ音乐.lnk", "卸载QQ.lnk", "WeChat.lnk"] {
+            std::fs::write(root.join(name), b"fake shortcut").expect("write shortcut");
+        }
+        let depth4 = root.join("a").join("b").join("c").join("d");
+        std::fs::create_dir_all(&depth4).expect("create nested depth4");
+        std::fs::write(depth4.join("DeepNested.lnk"), b"fake").expect("write depth4 shortcut");
+        let depth5 = depth4.join("e");
+        std::fs::create_dir_all(&depth5).expect("create nested depth5");
+        std::fs::write(depth5.join("TooDeep.lnk"), b"fake").expect("write depth5 shortcut");
+
+        let roots = vec![root.clone()];
+        assert_eq!(
+            resolve_app_shortcut("QQ", &roots),
+            Some(root.join("QQ.lnk"))
+        );
+        assert_eq!(
+            resolve_app_shortcut("微信", &roots),
+            Some(root.join("WeChat.lnk"))
+        );
+        assert_eq!(
+            resolve_app_shortcut("DeepNested", &roots),
+            Some(depth4.join("DeepNested.lnk"))
+        );
+        assert_eq!(resolve_app_shortcut("TooDeep", &roots), None);
+        assert_eq!(resolve_app_shortcut("   ", &roots), None);
+        assert_eq!(resolve_app_shortcut("NoSuchApp", &roots), None);
+        assert_eq!(
+            resolve_app_shortcut("QQ", &[root.join("missing-root")]),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn should_use_shell_execute_covers_urls_shortcuts_and_exe() {
+        assert!(should_use_shell_execute(r"C:\Users\Public\Desktop\QQ.lnk"));
+        assert!(should_use_shell_execute(r"C:\Shortcuts\site.url"));
+        assert!(should_use_shell_execute(r"C:\Apps\demo.appref-ms"));
+        assert!(should_use_shell_execute(r"C:\Windows\System32\app.msc"));
+        assert!(should_use_shell_execute("https://www.bilibili.com"));
+        assert!(should_use_shell_execute("http://example.com"));
+        assert!(should_use_shell_execute("ms-settings:display"));
+        assert!(should_use_shell_execute("mailto:test@example.com"));
+        assert!(should_use_shell_execute(
+            std::env::temp_dir().to_string_lossy().as_ref()
+        ));
+        assert!(!should_use_shell_execute(r"C:\Tools\app.exe"));
+        assert!(!should_use_shell_execute("notepad.exe"));
+        assert!(!should_use_shell_execute("QQ"));
+    }
+
+    #[test]
+    fn point_inside_rect_with_margin_handles_inside_edges_outside_and_degenerate() {
+        let center = PhysicalPoint { x: 150, y: 150 };
+        assert!(point_inside_rect_with_margin(center, 100, 100, 200, 200, 6));
+        // Exactly on the 6px safety edge and just inside it.
+        assert!(point_inside_rect_with_margin(
+            PhysicalPoint { x: 94, y: 100 },
+            100,
+            100,
+            200,
+            200,
+            6
+        ));
+        assert!(point_inside_rect_with_margin(
+            PhysicalPoint { x: 103, y: 104 },
+            100,
+            100,
+            200,
+            200,
+            6
+        ));
+        assert!(point_inside_rect_with_margin(
+            PhysicalPoint { x: 206, y: 206 },
+            100,
+            100,
+            200,
+            200,
+            6
+        ));
+        // One pixel beyond the margin must not trigger avoidance.
+        assert!(!point_inside_rect_with_margin(
+            PhysicalPoint { x: 93, y: 100 },
+            100,
+            100,
+            200,
+            200,
+            6
+        ));
+        assert!(!point_inside_rect_with_margin(
+            PhysicalPoint { x: 207, y: 150 },
+            100,
+            100,
+            200,
+            200,
+            6
+        ));
+        // Degenerate/empty rectangles never match.
+        assert!(!point_inside_rect_with_margin(
+            PhysicalPoint { x: 100, y: 100 },
+            100,
+            100,
+            100,
+            200,
+            6
+        ));
+        assert!(!point_inside_rect_with_margin(
+            PhysicalPoint { x: 100, y: 100 },
+            100,
+            100,
+            200,
+            99,
+            6
+        ));
     }
 }

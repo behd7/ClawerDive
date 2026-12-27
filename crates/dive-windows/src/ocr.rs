@@ -15,6 +15,28 @@ use crate::error::WindowsError;
 /// Default confidence threshold for auto-accepting an OCR (L1.5) match.
 pub const DEFAULT_OCR_CONFIDENCE_THRESHOLD: f32 = 0.78;
 
+/// Maximum number of `char`s per side scanned by the fuzzy missing-glyph
+/// matcher (keeps the DP table bounded for very long OCR lines).
+const FUZZY_MAX_CHARS: usize = 128;
+/// Shortest normalized query eligible for fuzzy matching.
+const FUZZY_MIN_QUERY_CHARS: usize = 4;
+/// Shortest longest-common-substring accepted as a fuzzy match.
+const FUZZY_MIN_LCS_CHARS: usize = 3;
+/// Minimum `lcs_chars / query_chars` ratio for a fuzzy match.
+const FUZZY_MIN_RATIO: f32 = 0.72;
+/// Ratio at or above which a fuzzy match is confident without a spatial hint.
+const FUZZY_HIGH_RATIO: f32 = 0.82;
+/// Confidence range for high-ratio fuzzy matches (always above threshold).
+const FUZZY_HIGH_MIN_CONFIDENCE: f32 = 0.82;
+const FUZZY_HIGH_MAX_CONFIDENCE: f32 = 0.88;
+/// Confidence range for moderate-ratio fuzzy matches without a near hint
+/// (deliberately stays below `DEFAULT_OCR_CONFIDENCE_THRESHOLD`).
+const FUZZY_MODERATE_MIN_CONFIDENCE: f32 = 0.72;
+const FUZZY_MODERATE_MAX_CONFIDENCE: f32 = 0.76;
+/// Maximum distance (physical px) between the matched word box center and
+/// `approx_hint` for the near-hint boost of moderate-ratio fuzzy matches.
+const FUZZY_NEAR_HINT_RADIUS: f64 = 120.0;
+
 /// Owned BGRA8 screenshot input for an OCR provider.
 ///
 /// `Debug` only reports the byte length and never prints raw pixels.
@@ -348,7 +370,12 @@ struct LineCandidate {
     bounds: MonitorRect,
 }
 
-fn match_line(line: &OcrLine, query_norm: &str, query_tokens: &[String]) -> Option<LineCandidate> {
+fn match_line(
+    line: &OcrLine,
+    query_norm: &str,
+    query_tokens: &[String],
+    approx_hint: Option<PhysicalPoint>,
+) -> Option<LineCandidate> {
     let line_norm = normalize_ocr_for_match(&line.text);
     if line_norm.is_empty() || query_norm.is_empty() {
         return None;
@@ -375,31 +402,163 @@ fn match_line(line: &OcrLine, query_norm: &str, query_tokens: &[String]) -> Opti
             bounds,
         });
     }
-    if query_tokens.is_empty() {
-        return None;
-    }
-    let mut matched_tokens = 0usize;
-    let mut matched_chars = 0usize;
-    let mut total_chars = 0usize;
-    for token in query_tokens {
-        let token_chars = char_count(token);
-        total_chars += token_chars;
-        if line_norm.contains(token.as_str()) {
-            matched_tokens += 1;
-            matched_chars += token_chars;
+    let mut best: Option<LineCandidate> = None;
+    if !query_tokens.is_empty() {
+        let mut matched_tokens = 0usize;
+        let mut matched_chars = 0usize;
+        let mut total_chars = 0usize;
+        for token in query_tokens {
+            let token_chars = char_count(token);
+            total_chars += token_chars;
+            if line_norm.contains(token.as_str()) {
+                matched_tokens += 1;
+                matched_chars += token_chars;
+            }
+        }
+        if matched_tokens > 0 && total_chars > 0 {
+            let recall = matched_tokens as f32 / query_tokens.len() as f32;
+            let char_coverage = matched_chars as f32 / total_chars as f32;
+            let confidence = (0.45 + 0.30 * recall + 0.12 * char_coverage).clamp(0.0, 0.92);
+            best = Some(LineCandidate {
+                kind: OcrMatchKind::TokenOverlap,
+                confidence,
+                matched_text: line.text.clone(),
+                bounds: line.bounds,
+            });
         }
     }
-    if matched_tokens == 0 || total_chars == 0 {
+    if let Some(fuzzy) = fuzzy_match_candidate(line, &line_norm, query_norm, approx_hint) {
+        let replace = match &best {
+            None => true,
+            Some(existing) => fuzzy.confidence > existing.confidence,
+        };
+        if replace {
+            best = Some(fuzzy);
+        }
+    }
+    best
+}
+
+/// Distance between two physical points in pixels (always finite).
+fn point_distance(left: PhysicalPoint, right: PhysicalPoint) -> f64 {
+    let dx = f64::from(left.x) - f64::from(right.x);
+    let dy = f64::from(left.y) - f64::from(right.y);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Longest common contiguous substring (`char`-wise) between `query` and
+/// `line`, returned as `(query_start, len)` in `char` units. Ties keep the
+/// earliest occurrence in `query`. Uses a two-row DP (`O(min * max)` time,
+/// `O(line)` memory) and all counters are bounded by `line.len()`.
+fn longest_common_contiguous(query: &[char], line: &[char]) -> (usize, usize) {
+    if query.is_empty() || line.is_empty() {
+        return (0, 0);
+    }
+    let mut previous = vec![0usize; line.len()];
+    let mut current = vec![0usize; line.len()];
+    let mut best_len = 0usize;
+    let mut best_query_end = 0usize;
+    for (row, query_char) in query.iter().enumerate() {
+        for (column, line_char) in line.iter().enumerate() {
+            let length = if query_char == line_char {
+                let diagonal = if row == 0 || column == 0 {
+                    0
+                } else {
+                    previous[column - 1]
+                };
+                diagonal + 1
+            } else {
+                0
+            };
+            current[column] = length;
+            if length > best_len {
+                best_len = length;
+                best_query_end = row + 1;
+            }
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    if best_len == 0 {
+        (0, 0)
+    } else {
+        (best_query_end.saturating_sub(best_len), best_len)
+    }
+}
+
+/// Missing-glyph / OCR-noise tolerant match: a long query that is not an
+/// exact substring of the line may still match when a single recognizer miss
+/// leaves a long contiguous common run (for example `"柏码闲聊群(1542人)"`
+/// against OCR `"码闲聊群（1 542 人）"`).
+///
+/// Guards against false positives:
+/// * only queries with at least [`FUZZY_MIN_QUERY_CHARS`] normalized chars;
+/// * at least [`FUZZY_MIN_LCS_CHARS`] contiguous chars and a
+///   `lcs_chars / query_chars` ratio of at least [`FUZZY_MIN_RATIO`];
+/// * ratios at or above [`FUZZY_HIGH_RATIO`] are accepted without a hint
+///   (confidence `0.82..=0.88`); moderate ratios stay below the acceptance
+///   threshold (`0.72..0.76`) unless `approx_hint` lies within
+///   [`FUZZY_NEAR_HINT_RADIUS`] physical pixels of the matched word box.
+///
+/// The word span of the common run is reverse-looked-up so the returned
+/// bounds/point stay the precise center of the matched OCR words.
+fn fuzzy_match_candidate(
+    line: &OcrLine,
+    line_norm: &str,
+    query_norm: &str,
+    approx_hint: Option<PhysicalPoint>,
+) -> Option<LineCandidate> {
+    let query_total_chars = char_count(query_norm);
+    if query_total_chars < FUZZY_MIN_QUERY_CHARS {
         return None;
     }
-    let recall = matched_tokens as f32 / query_tokens.len() as f32;
-    let char_coverage = matched_chars as f32 / total_chars as f32;
-    let confidence = (0.45 + 0.30 * recall + 0.12 * char_coverage).clamp(0.0, 0.92);
+    let query_chars: Vec<char> = query_norm.chars().take(FUZZY_MAX_CHARS).collect();
+    let line_chars: Vec<char> = line_norm.chars().take(FUZZY_MAX_CHARS).collect();
+    let (query_start, lcs_chars) = longest_common_contiguous(&query_chars, &line_chars);
+    if lcs_chars < FUZZY_MIN_LCS_CHARS {
+        return None;
+    }
+    let ratio = lcs_chars as f32 / query_total_chars as f32;
+    if !ratio.is_finite() || ratio < FUZZY_MIN_RATIO {
+        return None;
+    }
+    let needle: String = query_chars
+        .get(query_start..query_start + lcs_chars)
+        .map(|chars| chars.iter().collect())
+        .unwrap_or_default();
+    if needle.is_empty() {
+        return None;
+    }
+    let (bounds, matched_text) = match locate_word_span(line, &needle) {
+        Some((bounds, text)) => (bounds, text),
+        None => (line.bounds, line.text.clone()),
+    };
+    let (kind, confidence) = if ratio >= FUZZY_HIGH_RATIO {
+        let scaled = ((ratio - FUZZY_HIGH_RATIO) / (1.0 - FUZZY_HIGH_RATIO)).clamp(0.0, 1.0);
+        let confidence = (FUZZY_HIGH_MIN_CONFIDENCE
+            + (FUZZY_HIGH_MAX_CONFIDENCE - FUZZY_HIGH_MIN_CONFIDENCE) * scaled)
+            .clamp(FUZZY_HIGH_MIN_CONFIDENCE, FUZZY_HIGH_MAX_CONFIDENCE);
+        (OcrMatchKind::Substring, confidence)
+    } else {
+        let scaled =
+            ((ratio - FUZZY_MIN_RATIO) / (FUZZY_HIGH_RATIO - FUZZY_MIN_RATIO)).clamp(0.0, 1.0);
+        let base = FUZZY_MODERATE_MIN_CONFIDENCE
+            + (FUZZY_MODERATE_MAX_CONFIDENCE - FUZZY_MODERATE_MIN_CONFIDENCE) * scaled;
+        let confidence = match approx_hint {
+            Some(hint) if point_distance(rect_center(bounds), hint) <= FUZZY_NEAR_HINT_RADIUS => {
+                let closeness = (1.0
+                    - point_distance(rect_center(bounds), hint) / FUZZY_NEAR_HINT_RADIUS)
+                    .clamp(0.0, 1.0) as f32;
+                (base + 0.065 + 0.035 * closeness).min(0.86)
+            }
+            _ => base,
+        };
+        (OcrMatchKind::TokenOverlap, confidence)
+    };
     Some(LineCandidate {
-        kind: OcrMatchKind::TokenOverlap,
+        kind,
         confidence,
-        matched_text: line.text.clone(),
-        bounds: line.bounds,
+        matched_text,
+        bounds,
     })
 }
 
@@ -407,9 +566,7 @@ fn spatial_bonus(point: PhysicalPoint, hint: Option<PhysicalPoint>) -> f32 {
     let Some(hint) = hint else {
         return 0.0;
     };
-    let dx = f64::from(point.x) - f64::from(hint.x);
-    let dy = f64::from(point.y) - f64::from(hint.y);
-    let distance = (dx * dx + dy * dy).sqrt();
+    let distance = point_distance(point, hint);
     if !distance.is_finite() {
         return 0.0;
     }
@@ -441,7 +598,7 @@ pub fn rank_ocr_targets(
         .collect();
     let mut ranked: Vec<(f32, OcrMatchResult)> = Vec::new();
     for (line_index, line) in page.lines.iter().enumerate() {
-        let Some(candidate) = match_line(line, &query_norm, &query_tokens) else {
+        let Some(candidate) = match_line(line, &query_norm, &query_tokens, approx_hint) else {
             continue;
         };
         let point = rect_center(candidate.bounds);
@@ -522,7 +679,7 @@ pub fn filter_ocr_lines<'a>(
                 .collect();
             let mut matches: Vec<(f32, usize, &OcrLine)> = Vec::new();
             for (line_index, line) in page.lines.iter().enumerate() {
-                if let Some(candidate) = match_line(line, &query_norm, &query_tokens) {
+                if let Some(candidate) = match_line(line, &query_norm, &query_tokens, None) {
                     matches.push((candidate.confidence, line_index, line));
                 }
             }
@@ -790,5 +947,180 @@ mod tests {
 
         assert!(filter_ocr_lines(&page, Some("不存在"), 5).is_empty());
         assert!(filter_ocr_lines(&page, None, 0).is_empty());
+    }
+
+    #[test]
+    fn fuzzy_match_accepts_single_missing_leading_char_with_and_without_hint() {
+        // Real-world case: query "柏码闲聊群(1542人)" vs OCR "码闲聊群（1 542 人）".
+        let words = vec![
+            ("码闲聊群", rect(760, 480, 136, 44)),
+            ("（1", rect(900, 480, 44, 44)),
+            ("542", rect(944, 480, 66, 44)),
+            ("人）", rect(1012, 480, 60, 44)),
+        ];
+        let word_union = rect(760, 480, 312, 44);
+        let line_box = rect(700, 470, 400, 64);
+        let target_page = page(vec![line("码闲聊群（1 542 人）", words, line_box)]);
+
+        for hint in [None, Some(PhysicalPoint { x: 814, y: 500 })] {
+            let matched =
+                match_ocr_target(&target_page, "柏码闲聊群(1542人)", hint).expect("fuzzy match");
+            assert_eq!(matched.kind, OcrMatchKind::Substring);
+            assert!(matched.confidence >= DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+            assert!((0.82..=0.88).contains(&matched.confidence));
+            // Reverse-looked-up word span, not the wider line box.
+            assert_eq!(matched.bounds, word_union);
+            assert_eq!(matched.point, PhysicalPoint { x: 916, y: 502 });
+            assert_ne!(matched.point, rect_center(line_box));
+            assert!(matched.matched_text.contains("码闲聊群"));
+            assert!(!matched.matched_text.contains('柏'));
+        }
+
+        // Flattened line text without word boxes still matches on line bounds.
+        let flat = page(vec![line("码闲聊群（1 542 人）", Vec::new(), line_box)]);
+        let matched =
+            match_ocr_target(&flat, "柏码闲聊群(1542人)", None).expect("flat fuzzy match");
+        assert_eq!(matched.kind, OcrMatchKind::Substring);
+        assert_eq!(matched.bounds, line_box);
+        assert!(matched.confidence >= DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+    }
+
+    #[test]
+    fn fuzzy_match_requires_near_hint_for_moderate_ratio_and_rejects_short_or_unrelated() {
+        let line_bounds = rect(200, 300, 160, 40);
+        let ocr_page = page(vec![line(
+            "道超教学",
+            vec![("道超教学", line_bounds)],
+            line_bounds,
+        )]);
+        let center = rect_center(line_bounds);
+        assert_eq!(center, PhysicalPoint { x: 280, y: 320 });
+
+        // Near hint (<= 120 physical px): boosted above the acceptance threshold.
+        let near = match_ocr_target(
+            &ocr_page,
+            "天道超教学",
+            Some(PhysicalPoint { x: 296, y: 325 }),
+        )
+        .expect("near-hint fuzzy match");
+        assert_eq!(near.kind, OcrMatchKind::TokenOverlap);
+        assert!(near.confidence >= DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+        assert!(near.confidence <= 0.86);
+        assert_eq!(near.point, center);
+        assert_eq!(near.bounds, line_bounds);
+
+        // Boundary: exactly 120 px still boosted, 121 px falls back below threshold.
+        let inside = match_ocr_target(
+            &ocr_page,
+            "天道超教学",
+            Some(PhysicalPoint { x: 400, y: 320 }),
+        )
+        .expect("boundary fuzzy match");
+        assert!(inside.confidence >= DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+        let outside = match_ocr_target(
+            &ocr_page,
+            "天道超教学",
+            Some(PhysicalPoint { x: 401, y: 320 }),
+        )
+        .expect("outside-hint candidate");
+        assert!(outside.confidence < DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+        assert!((0.72..0.76).contains(&outside.confidence));
+
+        // No hint / far hint: stays in 0.72..0.76, below the acceptance threshold.
+        let no_hint = match_ocr_target(&ocr_page, "天道超教学", None).expect("unhinted candidate");
+        assert!(no_hint.confidence < DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+        assert!((0.72..0.76).contains(&no_hint.confidence));
+        let far_hint = match_ocr_target(
+            &ocr_page,
+            "天道超教学",
+            Some(PhysicalPoint { x: 1000, y: 900 }),
+        )
+        .expect("far-hint candidate");
+        assert!(far_hint.confidence < DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+        assert!((0.72..0.76).contains(&far_hint.confidence));
+
+        // 4-char query missing one char (ratio 3/4 = 0.75): only a near hint passes.
+        let close_line = rect(600, 100, 120, 36);
+        let close_page = page(vec![line(
+            "关闭窗",
+            vec![("关闭窗", close_line)],
+            close_line,
+        )]);
+        let close_center = rect_center(close_line);
+        let weak = match_ocr_target(&close_page, "关闭窗口", None).expect("moderate candidate");
+        assert!(weak.confidence < DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+        let strong = match_ocr_target(
+            &close_page,
+            "关闭窗口",
+            Some(PhysicalPoint {
+                x: close_center.x + 30,
+                y: close_center.y,
+            }),
+        )
+        .expect("near-hint moderate match");
+        assert!(strong.confidence >= DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+
+        // Short queries / low ratios / unrelated lines never fuzzy-match.
+        let short_page = page(vec![line("关", Vec::new(), rect(10, 10, 30, 30))]);
+        assert!(match_ocr_target(&short_page, "关注", None).is_none());
+        assert!(match_ocr_target(&short_page, "关注列表", None).is_none());
+        // 3-char query missing one char (too short and ratio 2/3 < 0.72).
+        let three = page(vec![line("道超", Vec::new(), rect(10, 10, 60, 30))]);
+        assert!(match_ocr_target(&three, "天道超", None).is_none());
+        // 5-char query sharing only 3 contiguous chars (ratio 0.60 < 0.72).
+        let low_ratio = page(vec![line("闲聊群", Vec::new(), rect(300, 300, 120, 30))]);
+        assert!(match_ocr_target(
+            &low_ratio,
+            "柏码闲聊群",
+            Some(PhysicalPoint { x: 300, y: 300 })
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn fuzzy_match_spatial_hint_disambiguates_repeated_lines() {
+        let top = rect(200, 100, 200, 40);
+        let bottom = rect(200, 700, 200, 40);
+        let ocr_page = page(vec![
+            line("码闲聊群（1 542 人）", Vec::new(), top),
+            line("码闲聊群（1 542 人）", Vec::new(), bottom),
+        ]);
+        let query = "柏码闲聊群(1542人)";
+        let near_bottom =
+            match_ocr_target(&ocr_page, query, Some(PhysicalPoint { x: 310, y: 725 }))
+                .expect("bottom match");
+        assert_eq!(near_bottom.line_index, 1);
+        assert_eq!(near_bottom.point, PhysicalPoint { x: 300, y: 720 });
+        let near_top = match_ocr_target(&ocr_page, query, Some(PhysicalPoint { x: 290, y: 118 }))
+            .expect("top match");
+        assert_eq!(near_top.line_index, 0);
+        assert_eq!(near_top.point, PhysicalPoint { x: 300, y: 120 });
+        // Without a hint the deterministic line-index tie-break keeps the first.
+        let no_hint = match_ocr_target(&ocr_page, query, None).expect("first match");
+        assert_eq!(no_hint.line_index, 0);
+
+        // Moderate-ratio duplicates: the near hint lifts only the nearby line
+        // above the acceptance threshold.
+        let moderate_page = page(vec![
+            line("道超教学", Vec::new(), rect(400, 100, 120, 30)),
+            line("道超教学", Vec::new(), rect(400, 900, 120, 30)),
+        ]);
+        let near_lower = match_ocr_target(
+            &moderate_page,
+            "天道超教学",
+            Some(PhysicalPoint { x: 460, y: 915 }),
+        )
+        .expect("lower moderate match");
+        assert_eq!(near_lower.line_index, 1);
+        assert!(near_lower.confidence >= DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+        let ranked = rank_ocr_targets(
+            &moderate_page,
+            "天道超教学",
+            Some(PhysicalPoint { x: 460, y: 915 }),
+        );
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].line_index, 1);
+        assert!(ranked[0].confidence >= DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+        assert!(ranked[1].confidence < DEFAULT_OCR_CONFIDENCE_THRESHOLD);
     }
 }
