@@ -19,7 +19,9 @@ use eframe::egui;
 use crate::ui::bridge::{
     preview_launch_config, MockUiBackend, UiCommand, UiLaunchConfig, UiUpdate,
 };
-use crate::ui::capsule::{desired_height, show_capsule, UiAppState};
+use crate::ui::capsule::{
+    desired_height, show_capsule_with_before_submit, CapsuleUiOutcome, UiAppState,
+};
 use crate::ui::fonts::configure_cjk_fonts;
 use crate::ui::hotkey::GlobalHotkeyHandle;
 use crate::ui::runtime_host::{RunUiOptions, RuntimeHost};
@@ -43,6 +45,7 @@ pub struct DesktopUiApp {
     shutdown_sent: bool,
     window_affinity_applied: bool,
     window_affinity_attempts: u8,
+    last_external_hwnd: Option<isize>,
 }
 
 impl DesktopUiApp {
@@ -51,6 +54,7 @@ impl DesktopUiApp {
         config: UiLaunchConfig,
         cmd_tx: SyncSender<UiCommand>,
         update_rx: Receiver<UiUpdate>,
+        initial_external_hwnd: Option<isize>,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
         let font_loaded = configure_cjk_fonts(&ctx);
@@ -100,12 +104,14 @@ impl DesktopUiApp {
             shutdown_sent: false,
             window_affinity_applied: false,
             window_affinity_attempts: 0,
+            last_external_hwnd: initial_external_hwnd,
         }
     }
 
     fn set_capsule_visible(&mut self, visible: bool, ctx: &egui::Context) {
         self.state.capsule_visible = visible;
         if !visible {
+            self.restore_external_focus("hide");
             clear_secret_input_buffer(ctx);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
@@ -142,6 +148,21 @@ impl DesktopUiApp {
             }
             TrayAction::Quit => self.request_exit(ctx),
         }
+    }
+
+    fn refresh_external_foreground(&mut self) {
+        let current_hwnd = dive_windows::foreground_window_handle();
+        let current_pid = current_hwnd.and_then(dive_windows::window_process_id);
+        let _ = track_external_hwnd(
+            current_hwnd,
+            current_pid,
+            std::process::id(),
+            &mut self.last_external_hwnd,
+        );
+    }
+
+    fn restore_external_focus(&self, reason: &str) {
+        restore_external_focus_hwnd(self.last_external_hwnd, reason);
     }
 
     fn poll_external_events(&mut self, ctx: &egui::Context) {
@@ -209,6 +230,7 @@ impl DesktopUiApp {
 
 impl eframe::App for DesktopUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.refresh_external_foreground();
         #[cfg(target_os = "windows")]
         if !self.window_affinity_applied
             && self.window_affinity_attempts < 10
@@ -238,13 +260,21 @@ impl eframe::App for DesktopUiApp {
             .corner_radius(18.0)
             .inner_margin(egui::Margin::symmetric(10, 4))
             .outer_margin(egui::Margin::symmetric(4, 4));
+        let restore_hwnd = self.last_external_hwnd;
+        let mut capsule_outcome = CapsuleUiOutcome::default();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 panel.show(ui, |ui| {
-                    show_capsule(&mut self.state, ui, &self.cmd_tx);
+                    capsule_outcome =
+                        show_capsule_with_before_submit(&mut self.state, ui, &self.cmd_tx, || {
+                            restore_external_focus_hwnd(restore_hwnd, "submit")
+                        });
                 });
             });
+        if capsule_outcome.hidden {
+            self.restore_external_focus("hide");
+        }
 
         let animating = self.update_animated_height(ctx);
         let active = animating
@@ -271,6 +301,54 @@ impl Drop for DesktopUiApp {
         }
         clear_secret_input_buffer(&self.ctx);
     }
+}
+
+fn restore_external_focus_hwnd(hwnd: Option<isize>, reason: &str) {
+    let Some(hwnd) = hwnd else {
+        return;
+    };
+    if hwnd == 0 {
+        return;
+    }
+    if dive_windows::window_process_id(hwnd) == Some(std::process::id()) {
+        return;
+    }
+    match dive_windows::restore_foreground_window(hwnd) {
+        Ok(true) => tracing::debug!(hwnd, reason, "restored focus to external foreground window"),
+        Ok(false) => tracing::debug!(
+            hwnd,
+            reason,
+            "external foreground window is not restorable (hidden/minimized/destroyed)"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            hwnd,
+            reason,
+            "failed to restore external foreground window focus"
+        ),
+    }
+}
+
+/// Pure focus tracking helper: remember the latest visible foreground window
+/// owned by another process; same-process handles and missing data preserve
+/// the previous external handle.
+pub(crate) fn track_external_hwnd(
+    current_hwnd: Option<isize>,
+    current_pid: Option<u32>,
+    own_pid: u32,
+    slot: &mut Option<isize>,
+) -> bool {
+    let Some(hwnd) = current_hwnd.filter(|hwnd| *hwnd != 0) else {
+        return false;
+    };
+    let Some(pid) = current_pid.filter(|pid| *pid != 0) else {
+        return false;
+    };
+    if pid == own_pid {
+        return false;
+    }
+    *slot = Some(hwnd);
+    true
 }
 
 /// Launch the desktop UI connected to the real live runtime host and cleanly
@@ -393,10 +471,27 @@ pub fn run_desktop_ui(
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
+    // Capture the user's pre-existing foreground window before eframe creates
+    // and activates the capsule window (otherwise the first frame only sees
+    // our own process).
+    let mut initial_external_hwnd = None;
+    let own_pid = std::process::id();
+    let fg = dive_windows::foreground_window_handle();
+    let fg_pid = fg.and_then(dive_windows::window_process_id);
+    track_external_hwnd(fg, fg_pid, own_pid, &mut initial_external_hwnd);
+
     eframe::run_native(
         "ClawerDive",
         options,
-        Box::new(move |cc| Ok(Box::new(DesktopUiApp::new(cc, config, cmd_tx, update_rx)))),
+        Box::new(move |cc| {
+            Ok(Box::new(DesktopUiApp::new(
+                cc,
+                config,
+                cmd_tx,
+                update_rx,
+                initial_external_hwnd,
+            )))
+        }),
     )
     .map_err(|error| anyhow!("desktop UI failed to start: {error}"))
 }
@@ -430,6 +525,65 @@ mod tests {
         assert_eq!(backend.try_recv_command(), Some(UiCommand::RefreshStats));
         assert!(config.overlay_capture_excluded);
         assert_eq!(config.active_realtime, "opencode_go");
+    }
+
+    #[test]
+    fn track_external_hwnd_updates_only_for_other_processes() {
+        let own_pid = 100;
+        let mut slot = Some(0x1111);
+        assert!(!track_external_hwnd(
+            Some(0x2222),
+            Some(own_pid),
+            own_pid,
+            &mut slot
+        ));
+        assert_eq!(slot, Some(0x1111));
+
+        assert!(track_external_hwnd(
+            Some(0x3333),
+            Some(200),
+            own_pid,
+            &mut slot
+        ));
+        assert_eq!(slot, Some(0x3333));
+
+        assert!(!track_external_hwnd(None, Some(200), own_pid, &mut slot));
+        assert_eq!(slot, Some(0x3333));
+        assert!(!track_external_hwnd(Some(0x4444), None, own_pid, &mut slot));
+        assert_eq!(slot, Some(0x3333));
+        assert!(!track_external_hwnd(Some(0), Some(200), own_pid, &mut slot));
+        assert_eq!(slot, Some(0x3333));
+    }
+
+    #[test]
+    fn initial_external_hwnd_is_preserved_when_first_frame_is_own_process() {
+        let initial = 0x5555isize;
+        let mut slot = Some(initial);
+        assert!(!track_external_hwnd(
+            Some(0xAAAA),
+            Some(100),
+            100,
+            &mut slot
+        ));
+        assert_eq!(slot, Some(initial));
+
+        let mut seeded = None;
+        assert!(track_external_hwnd(
+            Some(0x7777),
+            Some(200),
+            100,
+            &mut seeded
+        ));
+        assert_eq!(seeded, Some(0x7777));
+        // First capsule frame observes our own process; seeded external handle
+        // must remain intact for the first submit focus restore.
+        assert!(!track_external_hwnd(
+            Some(0xBBBB),
+            Some(100),
+            100,
+            &mut seeded
+        ));
+        assert_eq!(seeded, Some(0x7777));
     }
 
     #[test]

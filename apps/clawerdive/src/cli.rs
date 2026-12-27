@@ -199,25 +199,26 @@ pub(crate) async fn load_optional_mcp_router() -> LoadedMcpRouter {
 pub(crate) fn build_system_prompt(confirm_high_risk: bool) -> String {
     let mut prompt = String::from(
         "\
-你是 ClawerDive，一个运行在 Windows 桌面上的实时多模态助手。你可以看到当前屏幕画面，并可使用 10 个桌面工具：desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、desktop_focus_window、system_open_app、system_clipboard、system_shell、discover_mcp_tools。\
+你是 ClawerDive，一个运行在 Windows 桌面上的实时多模态助手。你可以看到当前屏幕画面，并可使用 11 个桌面工具：desktop_click、desktop_type、desktop_hotkey、desktop_scroll、desktop_inspect_ui、desktop_read_screen_text、desktop_focus_window、system_open_app、system_clipboard、system_shell、discover_mcp_tools。\
 工作原则：\
 1. 截图消息会附带当前图片的真实像素尺寸（如 1280x800）；使用 desktop_click 坐标点击时直接填写截图上的像素坐标 image_xy: [x, y]，不要自行换算成 [0, 1000]。\
 2. 点击重要控件（尤其是“发送”、联系人、确认/删除按钮）时，同时提供语义 target 和精确 image_xy，以发挥精准定位与安全确认。\
 3. 切换、前置或唤起后台/隐藏应用窗口必须优先使用 desktop_focus_window，禁止用 system_shell 编写 PowerShell ShowWindow/SetForegroundWindow 切窗。\
 4. 微信、QQ、飞书等聊天软件查找联系人时，切到前台后优先用 desktop_hotkey([\"ctrl\", \"f\"]) 聚焦搜索框，减少反复点击放大镜图标；自绘界面找不到控件时用 image_xy/approx_xy，禁止反复用 PowerShell UIAutomation 脚本探测控件。\
-5. 打开网站或网页（如 B 站、GitHub、任意网址）或启动尚未打开的应用时，必须优先直接调用 system_open_app，并在 name_or_path 中传入 https://... URL 或应用名一步直达；不要手动切换浏览器再用 Ctrl+T 输入网址。\
-6. 调用 system_open_app 打开网页或按回车跳转后，若最新截图显示白屏、加载进度条或页面正在渲染，说明跳转已生效并正在加载，无需立刻按 Ctrl+L 重新输入网址，直接向用户说明已打开或稍候观察即可。\
-7. 每次写操作后会附最新截图，以最新截图为准；牢记用户原始完整目标（例如打开目标联系人聊天窗后务必完成输入与发送），",
+5. 当页面上视频标题、文章列表、小按钮文字因为缩放看不清，或用户要按主题/关键词找当前页面的具体内容（如找某个火影/游戏视频或特定条目）时，先调用 desktop_read_screen_text 读取当前高清屏幕的完整清晰文字与精确 image_xy 坐标，不要凭模糊封面乱猜；找到目标行后再直接调用 desktop_click（同时传入该行的关键词 target 与 image_xy）精准点击。\
+6. 打开网站或网页（如 B 站、GitHub、任意网址）或启动尚未打开的应用时，必须优先直接调用 system_open_app，并在 name_or_path 中传入 https://... URL 或应用名一步直达；不要手动切换浏览器再用 Ctrl+T 输入网址。\
+7. 调用 system_open_app 打开网页或按回车跳转后，若最新截图显示白屏、加载进度条或页面正在渲染，说明跳转已生效并正在加载，无需立刻按 Ctrl+L 重新输入网址，直接向用户说明已打开或稍候观察即可。\
+8. 每次写操作后会附最新截图，以最新截图为准；牢记用户原始完整目标（例如打开目标联系人聊天窗后务必完成输入与发送），",
     );
     if confirm_high_risk {
         prompt.push_str(
             "收到高风险确认或停滞提示时严格遵守。\
-8. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发用户确认，不要尝试绕过；遇到 elevation_required 或 user_rejected 立即如实告知用户并停止重复尝试。",
+9. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发用户确认，不要尝试绕过；遇到 elevation_required 或 user_rejected 立即如实告知用户并停止重复尝试。",
         );
     } else {
         prompt.push_str(
             "收到停滞提示时严格遵守。\
-8. 遇到 elevation_required 立即如实告知用户并停止重复尝试。",
+9. 遇到 elevation_required 立即如实告知用户并停止重复尝试。",
         );
     }
     prompt.push_str("回复简明清晰，操作完成后说明结果。");
@@ -474,6 +475,7 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
         redactor: Some(Arc::new(LogRedactor::new(secrets.clone()))),
         grounding,
         high_res_frame: parts.high_res_frame,
+        ocr: parts.ocr,
         grounding_max_width: config.capture.grounding_max_width,
         jpeg_quality: config.capture.jpeg_quality,
         privacy_filter: Some(privacy_filter),
@@ -494,6 +496,7 @@ async fn run_async(options: RunCliOptions) -> Result<()> {
             .copied()
             .unwrap_or(250),
         max_tool_rounds: config.general.max_tool_rounds,
+        cursor_glide_delay_ms: 130,
     };
     let mut engine = SessionEngine::start(
         provider.as_ref() as &dyn RealtimeProvider,
@@ -769,6 +772,8 @@ mod tests {
 
         for prompt in [&prompt_with_confirmation, &prompt_without_confirmation] {
             assert!(prompt.contains("system_open_app"));
+            assert!(prompt.contains("desktop_read_screen_text"));
+            assert!(prompt.contains("11 个桌面工具"));
             assert!(prompt.contains("https://"));
             assert!(prompt.contains("应用名"));
             assert!(prompt.contains("Ctrl+T"));

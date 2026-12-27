@@ -241,6 +241,7 @@ impl LiveRuntimeFactory {
                 redactor: Some(Arc::clone(&redactor)),
                 grounding,
                 high_res_frame: parts.high_res_frame,
+                ocr: parts.ocr,
                 grounding_max_width: config.capture.grounding_max_width,
                 jpeg_quality: config.capture.jpeg_quality,
                 privacy_filter: Some(privacy_filter),
@@ -261,6 +262,7 @@ impl LiveRuntimeFactory {
                     .copied()
                     .unwrap_or(250),
                 max_tool_rounds: config.general.max_tool_rounds,
+                cursor_glide_delay_ms: 130,
             };
             let engine = match SessionEngine::start(
                 provider.as_ref() as &dyn RealtimeProvider,
@@ -1620,6 +1622,7 @@ mod tests {
                     redactor: Some(Arc::clone(&self.redactor)),
                     grounding: None,
                     high_res_frame: None,
+                    ocr: None,
                     grounding_max_width: 1920,
                     jpeg_quality: 70,
                     privacy_filter: None,
@@ -1643,6 +1646,7 @@ mod tests {
                     include_sensitive_content: false,
                     verify_delay_ms: 0,
                     max_tool_rounds: 15,
+                    cursor_glide_delay_ms: 0,
                 };
                 let engine = SessionEngine::start(&provider, session, dependencies, options)
                     .await

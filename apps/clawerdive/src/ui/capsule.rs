@@ -104,6 +104,15 @@ pub fn privacy_visual() -> StatusVisual {
     }
 }
 
+/// Side effects emitted by one capsule frame for the hosting window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CapsuleUiOutcome {
+    /// A non-empty SubmitText command was successfully queued.
+    pub submitted: bool,
+    /// The user clicked the hide-to-tray button.
+    pub hidden: bool,
+}
+
 /// Last tool activity displayed in the compact capsule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolActivityView {
@@ -430,7 +439,24 @@ pub fn desired_height(app: &UiAppState) -> f32 {
 }
 
 /// Render the compact capsule and optional expanded panels.
-pub fn show_capsule(app: &mut UiAppState, ui: &mut egui::Ui, cmd_tx: &SyncSender<UiCommand>) {
+#[allow(dead_code)]
+pub fn show_capsule(
+    app: &mut UiAppState,
+    ui: &mut egui::Ui,
+    cmd_tx: &SyncSender<UiCommand>,
+) -> CapsuleUiOutcome {
+    show_capsule_with_before_submit(app, ui, cmd_tx, || {})
+}
+
+/// Same as [`show_capsule`], invoking `before_submit` only when a non-empty
+/// input is about to be submitted while not busy (used to restore foreground
+/// focus strictly before `SubmitText` enters the runtime queue).
+pub fn show_capsule_with_before_submit<F: FnMut()>(
+    app: &mut UiAppState,
+    ui: &mut egui::Ui,
+    cmd_tx: &SyncSender<UiCommand>,
+    mut before_submit: F,
+) -> CapsuleUiOutcome {
     // Draggable top grip.
     let (grip_rect, grip_response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 5.0),
@@ -447,6 +473,8 @@ pub fn show_capsule(app: &mut UiAppState, ui: &mut egui::Ui, cmd_tx: &SyncSender
 
     let visual = app.current_visual();
     let mut submit_now = false;
+    let mut submitted = false;
+    let mut hidden = false;
     let mut abort_clicked = false;
     let mut settings_clicked = false;
     let mut hide_clicked = false;
@@ -573,7 +601,10 @@ pub fn show_capsule(app: &mut UiAppState, ui: &mut egui::Ui, cmd_tx: &SyncSender
     });
 
     if submit_now {
-        let submitted = app.submit_current_input(cmd_tx);
+        if !app.is_busy() && !app.input_text.trim().is_empty() {
+            before_submit();
+        }
+        submitted = app.submit_current_input(cmd_tx);
         if submitted || app.input_error.is_some() {
             ui.ctx().request_repaint();
         }
@@ -588,6 +619,7 @@ pub fn show_capsule(app: &mut UiAppState, ui: &mut egui::Ui, cmd_tx: &SyncSender
         app.toggle_settings(ui.ctx());
     }
     if hide_clicked {
+        hidden = true;
         app.capsule_visible = false;
         clear_secret_input_buffer(ui.ctx());
         ui.ctx()
@@ -755,6 +787,7 @@ pub fn show_capsule(app: &mut UiAppState, ui: &mut egui::Ui, cmd_tx: &SyncSender
         ui.separator();
         settings::show_settings_panel(ui, app, cmd_tx);
     }
+    CapsuleUiOutcome { submitted, hidden }
 }
 
 #[cfg(test)]
@@ -998,6 +1031,61 @@ mod tests {
             Ok(UiCommand::SubmitText("打开 B 站".to_owned()))
         );
         assert!(app.input_text.is_empty());
+    }
+
+    #[test]
+    fn before_submit_callback_runs_before_submit_text_is_enqueued() {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<UiCommand>(32);
+        let mut app = UiAppState::new(preview_launch_config());
+        app.input_text = "先归还焦点".to_owned();
+        let ctx = egui::Context::default();
+        let screen_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(580.0, 260.0));
+        ctx.memory_mut(|memory| memory.request_focus(capsule_input_id()));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_capsule(&mut app, ui, &cmd_tx);
+                });
+            },
+        );
+        let callback_saw_empty_queue = std::cell::Cell::new(false);
+        let callback_calls = std::cell::Cell::new(0u32);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.1),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_capsule_with_before_submit(&mut app, ui, &cmd_tx, || {
+                        callback_calls.set(callback_calls.get() + 1);
+                        callback_saw_empty_queue.set(cmd_rx.try_recv().is_err());
+                    });
+                });
+            },
+        );
+        assert_eq!(callback_calls.get(), 1);
+        assert!(
+            callback_saw_empty_queue.get(),
+            "callback must run before SubmitText is queued"
+        );
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Ok(UiCommand::SubmitText("先归还焦点".to_owned()))
+        );
     }
 
     #[test]

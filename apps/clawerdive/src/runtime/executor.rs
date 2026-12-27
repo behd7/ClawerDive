@@ -25,7 +25,7 @@ const UIA_TARGET_LOOKUP_LIMIT: usize = 150;
 const APPROX_COORD_SCALE: f64 = 1000.0;
 const MAX_SHELL_OUTPUT_CHARS: usize = 4000;
 /// Duration of one click ripple shown by the overlay.
-const CLICK_RIPPLE_DURATION_MS: u64 = 450;
+const CLICK_RIPPLE_DURATION_MS: u64 = 550;
 
 /// Output of a synchronous system tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -690,6 +690,11 @@ impl DesktopToolExecutor {
                 "discover_mcp_tools is handled by the session engine, not the desktop executor"
                     .to_owned(),
             )),
+            DesktopToolCall::DesktopReadScreenText { .. } => Err((
+                "unsupported".to_owned(),
+                "desktop_read_screen_text is handled by the session engine, not the desktop executor"
+                    .to_owned(),
+            )),
             DesktopToolCall::SystemShell { command, cwd } => {
                 let system = Arc::clone(&self.system);
                 let command_owned = command.clone();
@@ -866,7 +871,8 @@ pub fn is_write_like(call: &DesktopToolCall) -> bool {
         DesktopToolCall::SystemClipboard { action, .. } => *action == ClipboardAction::Write,
         DesktopToolCall::DesktopInspectUi { .. }
         | DesktopToolCall::DesktopFocusWindow { .. }
-        | DesktopToolCall::DiscoverMcpTools { .. } => false,
+        | DesktopToolCall::DiscoverMcpTools { .. }
+        | DesktopToolCall::DesktopReadScreenText { .. } => false,
     }
 }
 

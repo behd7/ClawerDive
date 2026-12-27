@@ -87,6 +87,11 @@ pub enum DesktopToolCall {
         query: String,
         limit: usize,
     },
+    /// Read clear on-screen text via local Windows OCR.
+    DesktopReadScreenText {
+        query: Option<String>,
+        max_lines: usize,
+    },
 }
 
 impl DesktopToolCall {
@@ -103,6 +108,7 @@ impl DesktopToolCall {
             Self::SystemShell { .. } => "system_shell",
             Self::DesktopFocusWindow { .. } => "desktop_focus_window",
             Self::DiscoverMcpTools { .. } => "discover_mcp_tools",
+            Self::DesktopReadScreenText { .. } => "desktop_read_screen_text",
         }
     }
 
@@ -138,6 +144,7 @@ impl DesktopToolCall {
             Self::SystemShell { command, .. } => Some(command.as_str()),
             Self::DesktopFocusWindow { query, .. } => query.as_deref(),
             Self::DiscoverMcpTools { .. } => None,
+            Self::DesktopReadScreenText { .. } => None,
         }
     }
 
@@ -207,6 +214,9 @@ impl DesktopToolCall {
             ),
             Self::DiscoverMcpTools { query, limit } => {
                 format!("discover_mcp_tools query={query:?} limit={limit}")
+            }
+            Self::DesktopReadScreenText { query, max_lines } => {
+                format!("desktop_read_screen_text query={query:?} max_lines={max_lines}")
             }
         };
         truncate_text(&raw, 300)
@@ -421,6 +431,27 @@ pub fn core_tool_definitions() -> Vec<ToolDefinition> {
                         "maximum": 16,
                         "default": 8,
                         "description": "Maximum number of matching tools to activate (1..=16)."
+                    }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "desktop_read_screen_text".to_owned(),
+            description: "使用 Windows 本地中文/英文 OCR 读取当前高清屏幕上的所有清晰文字行及其截图坐标（image_xy）；当截图上视频标题、按钮或列表小字看不清，或需要按关键词/主题查找当前页面条目时优先调用，完全离线零费用。"
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "可选关键词/主题过滤，只返回最相关的文字行；省略或留空返回按阅读顺序排列的全部文字行。"
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 150,
+                        "default": 60,
+                        "description": "最多返回的文字行数（默认 60，钳制到 1..=150）。"
                     }
                 }
             }),
@@ -752,6 +783,17 @@ pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall,
                 hwnd,
             })
         }
+        "desktop_read_screen_text" => {
+            let query = optional_string(&map, "query")?
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            let max_lines = optional_i64(&map, "max_lines")?.unwrap_or(60);
+            if max_lines <= 0 {
+                return Err("`max_lines` must be positive".to_owned());
+            }
+            let max_lines = usize::try_from(max_lines.min(150)).unwrap_or(150);
+            Ok(DesktopToolCall::DesktopReadScreenText { query, max_lines })
+        }
         "discover_mcp_tools" => {
             let query = optional_string(&map, "query")?
                 .map(|value| value.trim().to_owned())
@@ -782,9 +824,9 @@ mod tests {
     }
 
     #[test]
-    fn registers_exactly_ten_core_tools() {
+    fn registers_exactly_eleven_core_tools() {
         let definitions = core_tool_definitions();
-        assert_eq!(definitions.len(), 10);
+        assert_eq!(definitions.len(), 11);
         let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(
             names,
@@ -798,7 +840,8 @@ mod tests {
                 "system_clipboard",
                 "system_shell",
                 "desktop_focus_window",
-                "discover_mcp_tools"
+                "discover_mcp_tools",
+                "desktop_read_screen_text"
             ]
         );
         assert!(definitions
@@ -1122,6 +1165,71 @@ mod tests {
                 "invalid discover_mcp_tools args must be rejected: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn parses_desktop_read_screen_text_defaults_trim_and_clamp() {
+        let defaulted =
+            parse_tool_call(&request("desktop_read_screen_text", "{}")).expect("defaults parse");
+        assert_eq!(defaulted.tool_name(), "desktop_read_screen_text");
+        assert_eq!(defaulted.classification_target(), None);
+        assert!(!defaulted.press_enter());
+        assert_eq!(defaulted.hotkey_combo(), None);
+        assert!(defaulted.summary().contains("desktop_read_screen_text"));
+        match defaulted {
+            DesktopToolCall::DesktopReadScreenText { query, max_lines } => {
+                assert_eq!(query, None);
+                assert_eq!(max_lines, 60);
+            }
+            other => panic!("unexpected call: {other:?}"),
+        }
+
+        let trimmed = parse_tool_call(&request(
+            "desktop_read_screen_text",
+            r#"{"query":"  天道超  ","max_lines":500}"#,
+        ))
+        .expect("query trim and clamp parse");
+        match trimmed {
+            DesktopToolCall::DesktopReadScreenText { query, max_lines } => {
+                assert_eq!(query.as_deref(), Some("天道超"));
+                assert_eq!(max_lines, 150);
+            }
+            other => panic!("unexpected call: {other:?}"),
+        }
+
+        let blank_query = parse_tool_call(&request(
+            "desktop_read_screen_text",
+            r#"{"query":"   ","max_lines":1}"#,
+        ))
+        .expect("blank query becomes None");
+        match blank_query {
+            DesktopToolCall::DesktopReadScreenText { query, max_lines } => {
+                assert_eq!(query, None);
+                assert_eq!(max_lines, 1);
+            }
+            other => panic!("unexpected call: {other:?}"),
+        }
+
+        for invalid in [
+            r#"{"max_lines":0}"#,
+            r#"{"max_lines":-1}"#,
+            r#"{"max_lines":"5"}"#,
+            r#"{"query":5}"#,
+            "not-json",
+        ] {
+            assert!(
+                parse_tool_call(&request("desktop_read_screen_text", invalid)).is_err(),
+                "invalid desktop_read_screen_text args must be rejected: {invalid}"
+            );
+        }
+
+        let def = core_tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == "desktop_read_screen_text")
+            .expect("read screen text definition");
+        assert!(def.description.contains("OCR"));
+        assert!(def.description.contains("image_xy"));
+        assert_eq!(def.parameters["properties"]["max_lines"]["default"], 60);
     }
 
     #[test]

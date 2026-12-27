@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dive_capture::{CaptureError, EncodeOptions, EncodedFrame, FrameFormat, LatestFrameReceiver};
+use dive_capture::{
+    CaptureError, EncodeOptions, EncodedFrame, FrameFormat, LatestFrameReceiver, RawFrame,
+};
 use dive_core::config::{ExecutionMode, DEFAULT_MAX_TOOL_ROUNDS};
 use dive_core::events::{ActionIdGenerator, EventBus, RuntimeEvent};
 use dive_core::metrics::{LocalizationSource, MetricsRegistry, MetricsSnapshot};
@@ -30,8 +32,10 @@ use dive_safety::{
 };
 use dive_windows::coords::normalized_to_physical;
 use dive_windows::{
-    clamp_point_to_monitor, MonitorRect, NormalizedPoint as WindowsNormalizedPoint, OverlayCommand,
-    OverlayController, PhysicalPoint,
+    clamp_point_to_monitor, current_cursor_position, filter_ocr_lines, match_ocr_target,
+    MonitorRect, NormalizedPoint as WindowsNormalizedPoint, OcrImageRef, OcrPageResult,
+    OcrProvider, OverlayCommand, OverlayController, PhysicalPoint,
+    DEFAULT_OCR_CONFIDENCE_THRESHOLD,
 };
 use serde_json::json;
 use tokio::task::JoinHandle;
@@ -95,6 +99,10 @@ pub struct CaptureSignals {
 pub trait HighResFrameSource: Send + Sync {
     fn encode_latest(&self, options: EncodeOptions) -> Result<Option<EncodedFrame>, CaptureError>;
     fn clear(&self) {}
+    /// Latest full-resolution raw BGRA frame (privacy-cleared caches return None).
+    fn latest_raw_frame(&self) -> Option<Arc<RawFrame>> {
+        None
+    }
 }
 
 /// Dependencies injected into [`SessionEngine::start`].
@@ -116,6 +124,8 @@ pub struct EngineDependencies {
     pub grounding: Option<Arc<dyn GroundingProvider>>,
     /// Optional high-resolution raw-frame source for L2 grounding.
     pub high_res_frame: Option<Arc<dyn HighResFrameSource>>,
+    /// Optional Windows local OCR provider for L1.5 localization and screen reading.
+    pub ocr: Option<Arc<dyn OcrProvider>>,
     /// Maximum image width for on-demand grounding JPEG encoding.
     pub grounding_max_width: u32,
     /// JPEG quality for on-demand grounding image encoding.
@@ -141,6 +151,8 @@ pub struct EngineOptions {
     pub include_sensitive_content: bool,
     pub verify_delay_ms: u64,
     pub max_tool_rounds: usize,
+    /// Delay between starting a virtual cursor glide and clicking (ms).
+    pub cursor_glide_delay_ms: u64,
 }
 
 impl Default for EngineOptions {
@@ -152,6 +164,7 @@ impl Default for EngineOptions {
             include_sensitive_content: false,
             verify_delay_ms: 250,
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            cursor_glide_delay_ms: 140,
         }
     }
 }
@@ -231,6 +244,13 @@ enum LocalizationPlan {
     Aborted,
 }
 
+enum OcrRunOutcome {
+    Page(OcrPageResult),
+    ProviderError(String),
+    TaskError(String),
+    Aborted(&'static str),
+}
+
 #[derive(Debug, Clone)]
 struct LocalizationFailure {
     code: String,
@@ -270,6 +290,7 @@ pub struct SessionEngine {
     force_encode: Option<Arc<AtomicBool>>,
     verify_delay_ms: u64,
     max_tool_rounds: usize,
+    cursor_glide_delay_ms: u64,
     next_action_seq: u64,
     stream_max_width: u32,
     last_sent_image_dims: Arc<AtomicU64>,
@@ -277,6 +298,7 @@ pub struct SessionEngine {
     recent_click_points: Vec<(i32, i32)>,
     grounding: Option<Arc<dyn GroundingProvider>>,
     high_res_frame: Option<Arc<dyn HighResFrameSource>>,
+    ocr: Option<Arc<dyn OcrProvider>>,
     grounding_max_width: u32,
     jpeg_quality: u8,
     privacy_filter: Option<Arc<PrivacyFilter>>,
@@ -375,6 +397,7 @@ impl SessionEngine {
             force_encode: deps.force_encode,
             verify_delay_ms: options.verify_delay_ms,
             max_tool_rounds: options.max_tool_rounds,
+            cursor_glide_delay_ms: options.cursor_glide_delay_ms,
             next_action_seq: 0,
             stream_max_width: deps.stream_max_width,
             last_sent_image_dims: Arc::new(AtomicU64::new(0)),
@@ -382,6 +405,7 @@ impl SessionEngine {
             recent_click_points: Vec::new(),
             grounding: deps.grounding,
             high_res_frame: deps.high_res_frame,
+            ocr: deps.ocr,
             grounding_max_width: deps.grounding_max_width,
             jpeg_quality: deps.jpeg_quality,
             privacy_filter: deps.privacy_filter,
@@ -1170,6 +1194,11 @@ impl SessionEngine {
                 .handle_discover_mcp_tools(action_id, request, &parsed)
                 .await;
         }
+        if matches!(parsed, DesktopToolCall::DesktopReadScreenText { .. }) {
+            return self
+                .handle_read_screen_text(action_id, request, &parsed, kill_token)
+                .await;
+        }
 
         let foreground = self.executor.foreground_window_context().await;
         let action_context = ActionContext {
@@ -1279,6 +1308,7 @@ impl SessionEngine {
                     return Ok(ToolOutcome::Aborted);
                 };
                 if !approved {
+                    self.send_overlay(OverlayCommand::Clear);
                     self.metrics.record_confirmation(false);
                     if let Some(writer) = &self.telemetry {
                         if let Some(turn_id) = self.current_turn_id {
@@ -1637,6 +1667,346 @@ impl SessionEngine {
         Ok(ToolOutcome::Continue)
     }
 
+    /// Handle the local read-only `desktop_read_screen_text` tool (Windows
+    /// local OCR). Never uploads screen text when a privacy window matches.
+    async fn handle_read_screen_text(
+        &mut self,
+        action_id: dive_core::ActionId,
+        request: &FunctionCallRequest,
+        parsed: &DesktopToolCall,
+        kill_token: &CancellationToken,
+    ) -> Result<ToolOutcome, EngineError> {
+        let started = Instant::now();
+        let (query, max_lines) = match parsed {
+            DesktopToolCall::DesktopReadScreenText { query, max_lines } => {
+                (query.clone(), *max_lines)
+            }
+            _ => (None, 60),
+        };
+        let tool_name = parsed.tool_name();
+        let risk = RiskLevel::L0ReadOnly;
+        let decision = evaluate(self.mode, risk, self.confirm_high_risk);
+        self.metrics.record_safety_risk(Self::risk_label(risk));
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_safety_decision(
+                    &self.session_id,
+                    turn_id,
+                    tool_name,
+                    "L0",
+                    decision_label(decision),
+                );
+            }
+        }
+        if decision == GateDecision::GuideOnly {
+            let guide = json!({
+                "ok": false,
+                "guide_only": true,
+                "message": "Guide mode never executes actions; provide step-by-step guidance to the user.",
+            });
+            self.transition_to(SessionState::Acting)?;
+            self.sender
+                .send_function_call_output(
+                    FunctionCallOutput {
+                        call_id: request.call_id.clone(),
+                        output: guide.to_string(),
+                    },
+                    true,
+                )
+                .await
+                .map_err(|error| EngineError::Provider(error.to_string()))?;
+            self.transition_to(SessionState::Verifying)?;
+            self.transition_to(SessionState::Thinking)?;
+            return Ok(ToolOutcome::Continue);
+        }
+        self.event_bus.publish(RuntimeEvent::ToolStarted {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: tool_name.to_owned(),
+        });
+        let Some((success, output, error_code)) = self
+            .collect_read_screen_text_output(query.as_deref(), max_lines, kill_token)
+            .await?
+        else {
+            return Ok(ToolOutcome::Aborted);
+        };
+        let elapsed = elapsed_ms(started);
+        self.metrics
+            .record_tool_exec(tool_name, success, elapsed, false, false);
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_tool_exec(
+                    &self.session_id,
+                    turn_id,
+                    Some(action_id.get()),
+                    tool_name,
+                    &request.call_id,
+                    success,
+                    elapsed,
+                    error_code,
+                    None,
+                );
+            }
+        }
+        self.event_bus.publish(RuntimeEvent::ToolFinished {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: tool_name.to_owned(),
+            success,
+            elapsed_ms: elapsed,
+        });
+        self.transition_to(SessionState::Acting)?;
+        self.sender
+            .send_function_call_output(
+                FunctionCallOutput {
+                    call_id: request.call_id.clone(),
+                    output: output.to_string(),
+                },
+                true,
+            )
+            .await
+            .map_err(|error| EngineError::Provider(error.to_string()))?;
+        self.transition_to(SessionState::Verifying)?;
+        self.transition_to(SessionState::Thinking)?;
+        Ok(ToolOutcome::Continue)
+    }
+
+    async fn collect_read_screen_text_output(
+        &mut self,
+        query: Option<&str>,
+        max_lines: usize,
+        kill_token: &CancellationToken,
+    ) -> Result<Option<(bool, serde_json::Value, Option<&'static str>)>, EngineError> {
+        let foreground = self.executor.foreground_window_context().await;
+        let privacy_hit = match (&self.privacy_filter, foreground.as_ref()) {
+            (Some(filter), Some((title, process))) => filter.check(title, process).is_some(),
+            _ => false,
+        };
+        let privacy_flag = self
+            .capture_signals
+            .as_ref()
+            .is_some_and(|signals| signals.privacy_paused.load(Ordering::Acquire));
+        if privacy_hit || privacy_flag {
+            return Ok(Some(privacy_paused_read_output()));
+        }
+        let Some(ocr) = self.ocr.clone() else {
+            return Ok(Some((
+                false,
+                json!({
+                    "ok": false,
+                    "code": "ocr_unavailable",
+                    "message": "Windows local OCR is not available.",
+                }),
+                Some("ocr_unavailable"),
+            )));
+        };
+        let Some(raw) = self
+            .high_res_frame
+            .as_ref()
+            .and_then(|source| source.latest_raw_frame())
+        else {
+            return Ok(Some((
+                false,
+                json!({
+                    "ok": false,
+                    "code": "no_frame",
+                    "message": "No high-resolution screen frame is available for local OCR.",
+                }),
+                Some("no_frame"),
+            )));
+        };
+        // Re-check privacy after fetching the raw frame to close the
+        // normal-window -> privacy-window transition race.
+        if self.privacy_blocked_now().await {
+            return Ok(Some(privacy_paused_read_output()));
+        }
+        if !is_tight_bgra_frame(&raw) {
+            return Ok(Some((
+                false,
+                json!({
+                    "ok": false,
+                    "code": "no_frame",
+                    "message": "No tightly-packed BGRA high-resolution screen frame is available.",
+                }),
+                Some("no_frame"),
+            )));
+        }
+        let started = Instant::now();
+        let outcome = self.recognize_bgra_frame(&ocr, &raw, kill_token).await;
+        match outcome {
+            OcrRunOutcome::Aborted(reason) => {
+                self.handle_abort(reason).await?;
+                Ok(None)
+            }
+            OcrRunOutcome::ProviderError(error) => {
+                self.metrics.record_ocr_call(elapsed_ms(started));
+                tracing::warn!(%error, "local OCR failed for desktop_read_screen_text");
+                Ok(Some((
+                    false,
+                    json!({
+                        "ok": false,
+                        "code": "ocr_failed",
+                        "message": "Local Windows OCR failed.",
+                    }),
+                    Some("ocr_failed"),
+                )))
+            }
+            OcrRunOutcome::TaskError(error) => {
+                self.metrics.record_ocr_call(elapsed_ms(started));
+                tracing::warn!(%error, "local OCR task failed for desktop_read_screen_text");
+                Ok(Some((
+                    false,
+                    json!({
+                        "ok": false,
+                        "code": "ocr_failed",
+                        "message": "Local Windows OCR failed.",
+                    }),
+                    Some("ocr_failed"),
+                )))
+            }
+            OcrRunOutcome::Page(page) => {
+                let elapsed = elapsed_ms(started);
+                self.metrics.record_ocr_call(elapsed);
+                let filtered = filter_ocr_lines(&page, query, max_lines);
+                let (mut image_width, mut image_height) = self.current_image_dims();
+                if image_width == 0 || image_height == 0 {
+                    image_width = raw.width;
+                    image_height = raw.height;
+                }
+                let monitor = self.executor.monitor();
+                let lines: Vec<serde_json::Value> = filtered
+                    .iter()
+                    .map(|line| {
+                        let xy = physical_rect_center_to_image_xy(
+                            line.bounds,
+                            monitor,
+                            (image_width, image_height),
+                        );
+                        json!({
+                            "text": line.text,
+                            "image_xy": [xy[0], xy[1]],
+                        })
+                    })
+                    .collect();
+                let output = json!({
+                    "ok": true,
+                    "language": page.language,
+                    "elapsed_ms": ocr_elapsed_ms(&page, elapsed),
+                    "image_dims": [image_width, image_height],
+                    "total_lines": page.lines.len(),
+                    "returned_lines": filtered.len(),
+                    "lines": lines,
+                });
+                Ok(Some((true, output, None)))
+            }
+        }
+    }
+
+    async fn recognize_bgra_frame(
+        &self,
+        ocr: &Arc<dyn OcrProvider>,
+        raw: &Arc<RawFrame>,
+        kill_token: &CancellationToken,
+    ) -> OcrRunOutcome {
+        let monitor = self.executor.monitor();
+        let raw_frame = Arc::clone(raw);
+        let ocr_provider = Arc::clone(ocr);
+        let task = tokio::task::spawn_blocking(move || {
+            let image = OcrImageRef {
+                width: raw_frame.width,
+                height: raw_frame.height,
+                origin_x: monitor.origin_x,
+                origin_y: monitor.origin_y,
+                bgra: &raw_frame.data,
+            };
+            ocr_provider.recognize_bgra(image)
+        });
+        let kill = kill_token.clone();
+        let user_abort = self.abort_signal.clone();
+        tokio::pin!(task);
+        tokio::select! {
+            biased;
+            _ = kill.cancelled() => OcrRunOutcome::Aborted("kill_switch_during_ocr"),
+            _ = user_abort.cancelled() => OcrRunOutcome::Aborted("user_abort_during_ocr"),
+            joined = &mut task => match joined {
+                Ok(Ok(page)) => OcrRunOutcome::Page(page),
+                Ok(Err(error)) => OcrRunOutcome::ProviderError(error.to_string()),
+                Err(error) => OcrRunOutcome::TaskError(error.to_string()),
+            },
+        }
+    }
+
+    async fn try_local_ocr_l15(
+        &mut self,
+        target: &str,
+        approx_xy: Option<WindowsNormalizedPoint>,
+        image_point: Option<PhysicalPoint>,
+        trace: &UiaLocalizationTrace,
+        kill_token: &CancellationToken,
+    ) -> Result<Option<LocalizationPlan>, EngineError> {
+        if self.is_privacy_paused() {
+            return Ok(None);
+        }
+        let Some(ocr) = self.ocr.clone() else {
+            return Ok(None);
+        };
+        let Some(raw) = self
+            .high_res_frame
+            .as_ref()
+            .and_then(|source| source.latest_raw_frame())
+        else {
+            return Ok(None);
+        };
+        if self.privacy_blocked_now().await {
+            tracing::warn!(
+                target = %target,
+                "skipping L1.5 OCR: privacy window changed after frame fetch"
+            );
+            return Ok(None);
+        }
+        if !is_tight_bgra_frame(&raw) {
+            return Ok(None);
+        }
+        let started = Instant::now();
+        let outcome = self.recognize_bgra_frame(&ocr, &raw, kill_token).await;
+        let elapsed = elapsed_ms(started);
+        match outcome {
+            OcrRunOutcome::Aborted(reason) => {
+                self.handle_abort(reason).await?;
+                Ok(Some(LocalizationPlan::Aborted))
+            }
+            OcrRunOutcome::ProviderError(error) => {
+                self.metrics.record_ocr_call(elapsed);
+                tracing::warn!(%error, "local OCR failed; falling back to L2 grounding");
+                Ok(None)
+            }
+            OcrRunOutcome::TaskError(error) => {
+                self.metrics.record_ocr_call(elapsed);
+                tracing::warn!(%error, "local OCR task failed; falling back to L2 grounding");
+                Ok(None)
+            }
+            OcrRunOutcome::Page(page) => {
+                self.metrics.record_ocr_call(elapsed);
+                let monitor = self.executor.monitor();
+                let approx_hint = image_point.or_else(|| {
+                    approx_xy.and_then(|point| self.executor.resolve_approx_point(point).ok())
+                });
+                if let Some(matched) = match_ocr_target(&page, target, approx_hint) {
+                    if matched.confidence >= DEFAULT_OCR_CONFIDENCE_THRESHOLD {
+                        if let Ok(point) = clamp_point_to_monitor(matched.point, monitor) {
+                            return Ok(Some(LocalizationPlan::Proceed(Some(ResolvedTarget {
+                                point,
+                                source: LocalizationSource::OcrL15,
+                                uia_trace: Some(trace.clone()),
+                            }))));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
     /// Handle an external MCP tool call routed through the shared router with
     /// the standard safety gate, confirmation flow, abort handling, metrics
     /// and JSONL telemetry.
@@ -1744,6 +2114,7 @@ impl SessionEngine {
                     return Ok(ToolOutcome::Aborted);
                 };
                 if !approved {
+                    self.send_overlay(OverlayCommand::Clear);
                     self.metrics.record_confirmation(false);
                     if let Some(writer) = &self.telemetry {
                         if let Some(turn_id) = self.current_turn_id {
@@ -2079,10 +2450,27 @@ impl SessionEngine {
                 tracing::warn!(
                     target = %target,
                     pattern = %matched.pattern,
-                    "skipping L2 grounding: foreground window matches privacy filter"
+                    "skipping L1.5 OCR and L2 grounding: foreground window matches privacy filter"
                 );
                 return Ok(self.fallback_after_grounding(target, approx_xy, image_point, trace));
             }
+        }
+        if self
+            .capture_signals
+            .as_ref()
+            .is_some_and(|signals| signals.privacy_paused.load(Ordering::Acquire))
+        {
+            tracing::warn!(
+                target = %target,
+                "skipping L1.5 OCR and L2 grounding: privacy pause flag is set"
+            );
+            return Ok(self.fallback_after_grounding(target, approx_xy, image_point, trace));
+        }
+        if let Some(plan) = self
+            .try_local_ocr_l15(target, approx_xy, image_point, trace, kill_token)
+            .await?
+        {
+            return Ok(plan);
         }
         let Some(grounding) = self.grounding.clone() else {
             tracing::debug!(target = %target, "no grounding provider configured; using fallback");
@@ -2239,6 +2627,52 @@ impl SessionEngine {
         });
         let modifies_screen = modifies_screen(call);
         let mut action_seq = 0u64;
+        let glide_eligible = self.overlay.is_some()
+            && !self.executor.is_dry_run()
+            && localization_failure.is_none()
+            && resolved_target.is_some()
+            && matches!(
+                call,
+                DesktopToolCall::DesktopClick { .. }
+                    | DesktopToolCall::DesktopType {
+                        target: Some(_),
+                        ..
+                    }
+                    | DesktopToolCall::DesktopScroll {
+                        target: Some(_),
+                        ..
+                    }
+            );
+        if glide_eligible {
+            if let Some(resolved) = resolved_target.as_ref() {
+                let from = current_cursor_position().ok();
+                self.send_overlay(OverlayCommand::MoveCursor {
+                    from,
+                    to: resolved.point,
+                    duration_ms: 130,
+                    hold_ms: 1100,
+                });
+                let glide_delay = self.cursor_glide_delay_ms;
+                if glide_delay > 0 {
+                    let kill = kill_token.clone();
+                    let user_abort = self.abort_signal.clone();
+                    tokio::select! {
+                        biased;
+                        _ = kill.cancelled() => {
+                            self.handle_abort("kill_switch_during_cursor_glide").await?;
+                            return Ok(None);
+                        }
+                        _ = user_abort.cancelled() => {
+                            self.handle_abort("user_abort_during_cursor_glide").await?;
+                            return Ok(None);
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(glide_delay)) => {}
+                    }
+                }
+            }
+        }
+        // Stamp the action generation only after any cursor glide wait has
+        // completed, immediately before the real desktop action executes.
         if modifies_screen {
             if let Some(signals) = &self.capture_signals {
                 self.next_action_seq = self.next_action_seq.saturating_add(1).max(1);
@@ -2249,7 +2683,6 @@ impl SessionEngine {
                 signals.action_seq.store(action_seq, Ordering::Release);
             }
         }
-
         let outcome = {
             let executor = Arc::clone(&self.executor);
             let kill = kill_token.clone();
@@ -2485,6 +2918,25 @@ impl SessionEngine {
             self.transition_to(SessionState::Thinking)?;
         }
         Ok(Some(outcome))
+    }
+
+    fn is_privacy_paused(&self) -> bool {
+        self.capture_signals
+            .as_ref()
+            .is_some_and(|signals| signals.privacy_paused.load(Ordering::Acquire))
+    }
+
+    async fn privacy_blocked_now(&self) -> bool {
+        if self.is_privacy_paused() {
+            return true;
+        }
+        let Some(filter) = &self.privacy_filter else {
+            return false;
+        };
+        let Some((title, process)) = self.executor.foreground_window_context().await else {
+            return false;
+        };
+        filter.check(&title, &process).is_some()
     }
 
     async fn handle_abort(&mut self, reason: &str) -> Result<(), EngineError> {
@@ -2946,6 +3398,76 @@ async fn run_frame_push_task(
                 let _ = reply.send(reply_value);
             }
         }
+    }
+}
+
+fn privacy_paused_read_output() -> (bool, serde_json::Value, Option<&'static str>) {
+    (
+        false,
+        json!({
+            "ok": false,
+            "code": "privacy_paused",
+            "message": "Foreground window matches privacy filter; screen text reading is blocked.",
+        }),
+        Some("privacy_paused"),
+    )
+}
+
+fn is_tight_bgra_frame(frame: &RawFrame) -> bool {
+    if frame.format != FrameFormat::Bgra8 || frame.width == 0 || frame.height == 0 {
+        return false;
+    }
+    let Ok(width) = usize::try_from(frame.width) else {
+        return false;
+    };
+    let Ok(height) = usize::try_from(frame.height) else {
+        return false;
+    };
+    let Some(pixels) = width.checked_mul(height) else {
+        return false;
+    };
+    let Some(expected_bytes) = pixels.checked_mul(4) else {
+        return false;
+    };
+    let Some(expected_stride) = width.checked_mul(4) else {
+        return false;
+    };
+    frame.stride_bytes == expected_stride && frame.data.len() == expected_bytes
+}
+
+fn physical_rect_center_to_image_xy(
+    bounds: MonitorRect,
+    monitor: MonitorRect,
+    image_dims: (u32, u32),
+) -> [u32; 2] {
+    if monitor.width == 0 || monitor.height == 0 || image_dims.0 == 0 || image_dims.1 == 0 {
+        return [0, 0];
+    }
+    let center_x = f64::from(bounds.origin_x) + f64::from(bounds.width) / 2.0;
+    let center_y = f64::from(bounds.origin_y) + f64::from(bounds.height) / 2.0;
+    let ix = (center_x - f64::from(monitor.origin_x)) * f64::from(image_dims.0)
+        / f64::from(monitor.width);
+    let iy = (center_y - f64::from(monitor.origin_y)) * f64::from(image_dims.1)
+        / f64::from(monitor.height);
+    [
+        round_image_axis(ix, image_dims.0),
+        round_image_axis(iy, image_dims.1),
+    ]
+}
+
+fn round_image_axis(value: f64, max: u32) -> u32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let clamped = value.clamp(0.0, f64::from(max));
+    u32::try_from(clamped.round() as u64).unwrap_or(max)
+}
+
+fn ocr_elapsed_ms(page: &OcrPageResult, fallback_ms: u64) -> u64 {
+    if page.elapsed_ms.is_finite() && page.elapsed_ms > 0.0 {
+        page.elapsed_ms.round() as u64
+    } else {
+        fallback_ms
     }
 }
 

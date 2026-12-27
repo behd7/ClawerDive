@@ -602,6 +602,15 @@ fn show_stats(ui: &mut egui::Ui, app: &mut UiAppState, cmd_tx: &SyncSender<UiCom
                     ));
                     ui.end_row();
 
+                    ui.label("L1.5 本地 OCR");
+                    ui.label(format!(
+                        "命中 {} / 调用 {}（均 {:.0} ms）",
+                        stats.localization_uia.ocr_l15,
+                        stats.localization_uia.ocr_calls,
+                        stats.localization_uia.ocr_elapsed_ms.avg
+                    ));
+                    ui.end_row();
+
                     ui.label("抓屏后端与编码");
                     ui.label(format!(
                         "{} / resize avg {:.1} ms / encode avg {:.1} ms / 推帧 {} / 丢帧 {}",

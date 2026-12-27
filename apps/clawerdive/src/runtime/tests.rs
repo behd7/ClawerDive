@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use dive_capture::{
     CaptureError, CapturedFrame, EncodeOptions, EncodedFrame, FrameFormat, LatestFrameChannel,
-    LatestFrameReceiver, MonitorBounds,
+    LatestFrameReceiver, MonitorBounds, RawFrame,
 };
 use dive_core::config::{ExecutionMode, LoggingConfig, VadMode};
 use dive_core::events::RuntimeEvent;
@@ -24,9 +24,10 @@ use dive_providers::{
 };
 use dive_safety::PrivacyFilter;
 use dive_windows::{
-    select_best_window, ClipboardProvider, InputController, MonitorRect, MouseButton, OverlayColor,
-    OverlayCommand, OverlayController, PhysicalPoint, ScrollDirection, UiaControlSnapshot,
-    UiaProvider, UiaTreeSnapshot, VirtualKey, WindowInfo, WindowManager, WindowsError,
+    select_best_window, ClipboardProvider, InputController, MonitorRect, MouseButton, OcrImageRef,
+    OcrLine, OcrPageResult, OcrProvider, OcrWord, OverlayColor, OverlayCommand, OverlayController,
+    PhysicalPoint, ScrollDirection, UiaControlSnapshot, UiaProvider, UiaTreeSnapshot, VirtualKey,
+    WindowInfo, WindowManager, WindowsError,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -591,6 +592,7 @@ struct MockHighResFrameSource {
     calls: Arc<AtomicUsize>,
     clears: Arc<AtomicUsize>,
     frame: Arc<Mutex<Option<Vec<u8>>>>,
+    raw_frame: Arc<Mutex<Option<Arc<RawFrame>>>>,
 }
 
 impl HighResFrameSource for MockHighResFrameSource {
@@ -626,6 +628,13 @@ impl HighResFrameSource for MockHighResFrameSource {
         if let Ok(mut frame) = self.frame.lock() {
             *frame = None;
         }
+        if let Ok(mut frame) = self.raw_frame.lock() {
+            *frame = None;
+        }
+    }
+
+    fn latest_raw_frame(&self) -> Option<Arc<RawFrame>> {
+        self.raw_frame.lock().ok().and_then(|slot| slot.clone())
     }
 }
 
@@ -750,6 +759,8 @@ struct EngineTestExtras {
     max_tool_rounds: Option<usize>,
     mcp_router: Option<Arc<tokio::sync::Mutex<McpToolRouter>>>,
     overlay: Option<Arc<dyn OverlayController>>,
+    ocr: Option<Arc<dyn OcrProvider>>,
+    cursor_glide_delay_ms: Option<u64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -806,6 +817,7 @@ async fn start_engine_extended(
         redactor: None,
         grounding: extras.grounding,
         high_res_frame: extras.high_res_frame,
+        ocr: extras.ocr,
         grounding_max_width: 1920,
         jpeg_quality: 70,
         privacy_filter: extras.privacy_filter,
@@ -823,6 +835,7 @@ async fn start_engine_extended(
         max_tool_rounds: extras
             .max_tool_rounds
             .unwrap_or(dive_core::config::DEFAULT_MAX_TOOL_ROUNDS),
+        cursor_glide_delay_ms: extras.cursor_glide_delay_ms.unwrap_or(140),
     };
     let session = RealtimeSessionConfig {
         modalities: vec![RealtimeModality::Text, RealtimeModality::Audio],
@@ -2381,6 +2394,7 @@ fn mock_high_res() -> (Arc<MockHighResFrameSource>, Arc<AtomicUsize>) {
             calls: Arc::clone(&calls),
             clears: Arc::new(AtomicUsize::new(0)),
             frame: Arc::new(Mutex::new(Some(vec![0xFF, 0xD8, 0xFF, 0xD9]))),
+            raw_frame: Arc::new(Mutex::new(None)),
         }),
         calls,
     )
@@ -5204,7 +5218,7 @@ async fn discover_mcp_tools_activates_and_updates_session_tools_then_calls_mcp_t
         assert!(tool_names.contains(&"mcp__mock__read_note"));
         assert!(tool_names.contains(&"discover_mcp_tools"));
         assert!(tool_names.contains(&"desktop_click"));
-        assert_eq!(tool_names.len(), 11);
+        assert_eq!(tool_names.len(), 12);
 
         // 3. The activated tool is now callable and returns structured output.
         send_event(
@@ -5388,6 +5402,7 @@ async fn overlay_receives_click_ripple_and_clears_on_abort_and_shutdown() {
     });
     let extras = EngineTestExtras {
         overlay: Some(overlay.clone()),
+        cursor_glide_delay_ms: Some(20),
         ..Default::default()
     };
     let mut engine = start_engine_extended(
@@ -5463,11 +5478,35 @@ async fn overlay_receives_click_ripple_and_clears_on_abort_and_shutdown() {
     assert!(
         commands.iter().any(|command| matches!(
             command,
-            OverlayCommand::ShowClickRipple { point, duration_ms: 450, color }
+            OverlayCommand::ShowClickRipple { point, duration_ms: 550, color }
                 if *point == PhysicalPoint { x: 140, y: 215 }
                     && *color == OverlayColor::CLICK_RIPPLE_CYAN
         )),
         "expected a cyan click ripple at (140,215), got {commands:?}"
+    );
+    let move_index = commands
+        .iter()
+        .position(|command| {
+            matches!(
+                command,
+                OverlayCommand::MoveCursor { to, duration_ms: 130, hold_ms: 1100, .. }
+                    if *to == PhysicalPoint { x: 140, y: 215 }
+            )
+        })
+        .expect("expected MoveCursor command at target");
+    let ripple_index = commands
+        .iter()
+        .position(|command| {
+            matches!(
+                command,
+                OverlayCommand::ShowClickRipple { point, .. }
+                    if *point == PhysicalPoint { x: 140, y: 215 }
+            )
+        })
+        .expect("expected ripple command at target");
+    assert!(
+        move_index < ripple_index,
+        "MoveCursor must precede ShowClickRipple, got {commands:?}"
     );
     assert!(
         commands.contains(&OverlayCommand::Clear),
@@ -5670,5 +5709,656 @@ async fn high_risk_mcp_tool_requires_confirmation_and_runs_when_approved() {
     assert!(recorded[0].1.contains("delete note 1"));
     assert_eq!(client.calls().len(), 1);
     assert_eq!(client.calls()[0].0, "delete_note");
+    engine.shutdown().await.expect("shutdown");
+}
+
+struct MockOcrProvider {
+    page: OcrPageResult,
+    calls: Arc<AtomicUsize>,
+}
+
+impl OcrProvider for MockOcrProvider {
+    fn recognize_bgra(&self, image: OcrImageRef<'_>) -> Result<OcrPageResult, WindowsError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let expected = (image.width as usize)
+            .saturating_mul(image.height as usize)
+            .saturating_mul(4);
+        assert_eq!(
+            image.bgra.len(),
+            expected,
+            "OCR image must be tightly packed BGRA"
+        );
+        Ok(self.page.clone())
+    }
+
+    fn language_tag(&self) -> &str {
+        &self.page.language
+    }
+}
+
+fn mock_ocr(page: OcrPageResult) -> (Arc<MockOcrProvider>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    (
+        Arc::new(MockOcrProvider {
+            page,
+            calls: Arc::clone(&calls),
+        }),
+        calls,
+    )
+}
+
+fn raw_bgra_frame(width: u32, height: u32) -> Arc<RawFrame> {
+    let byte_len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    Arc::new(RawFrame {
+        bounds: MonitorBounds {
+            origin_x: 0,
+            origin_y: 0,
+            width,
+            height,
+        },
+        width,
+        height,
+        stride_bytes: (width as usize).saturating_mul(4),
+        format: FrameFormat::Bgra8,
+        captured_at_ms: 1,
+        data: vec![0u8; byte_len],
+    })
+}
+
+fn mock_high_res_with_raw(raw: Arc<RawFrame>) -> (Arc<MockHighResFrameSource>, Arc<AtomicUsize>) {
+    let (source, calls) = mock_high_res();
+    if let Ok(mut slot) = source.raw_frame.lock() {
+        *slot = Some(raw);
+    }
+    (source, calls)
+}
+
+fn title_ocr_page() -> OcrPageResult {
+    OcrPageResult {
+        language: "zh-Hans-CN".to_owned(),
+        lines: vec![OcrLine {
+            text: "用 GPT 6.3 ASTRA 在 HTML5 网页游戏里还原天道超【B站AI创造公开赛】".to_owned(),
+            words: vec![
+                OcrWord {
+                    text: "用 GPT 6.3 ASTRA 在 HTML5 网页游戏里还原".to_owned(),
+                    bounds: MonitorRect {
+                        origin_x: 100,
+                        origin_y: 200,
+                        width: 400,
+                        height: 40,
+                    },
+                },
+                OcrWord {
+                    text: "天道超".to_owned(),
+                    bounds: MonitorRect {
+                        origin_x: 520,
+                        origin_y: 200,
+                        width: 80,
+                        height: 40,
+                    },
+                },
+                OcrWord {
+                    text: "【B站AI创造公开赛】".to_owned(),
+                    bounds: MonitorRect {
+                        origin_x: 620,
+                        origin_y: 200,
+                        width: 280,
+                        height: 40,
+                    },
+                },
+            ],
+            bounds: MonitorRect {
+                origin_x: 100,
+                origin_y: 200,
+                width: 800,
+                height: 40,
+            },
+        }],
+        elapsed_ms: 17.0,
+    }
+}
+
+#[tokio::test]
+async fn l1_5_ocr_hit_skips_l2_grounding_and_clicks_word_center() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let (grounding, grounding_calls, _started, _contexts) =
+        mock_grounding(Some(grounding_result(900.0, 900.0, None)), false);
+    let (high_res, _high_res_calls) = mock_high_res_with_raw(raw_bgra_frame(640, 400));
+    let (ocr, ocr_calls) = mock_ocr(title_ocr_page());
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            grounding: Some(grounding),
+            high_res_frame: Some(high_res),
+            ocr: Some(ocr),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "打开天道超视频").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_ocr_hit",
+                "desktop_click",
+                r#"{"target":"天道超"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_ocr_hit");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["x"], 560);
+        assert_eq!(output["y"], 220);
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("打开天道超视频"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(grounding_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        tools.input_calls.lock().expect("input calls").as_slice(),
+        &["click:560,220,Left".to_owned()]
+    );
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.localization_uia.ocr_l15, 1);
+    assert_eq!(snapshot.localization_uia.ocr_calls, 1);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn l1_5_ocr_miss_falls_back_to_l2_grounding() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let (grounding, grounding_calls, _started, _contexts) =
+        mock_grounding(Some(grounding_result(500.0, 500.0, None)), false);
+    let (high_res, _high_res_calls) = mock_high_res_with_raw(raw_bgra_frame(640, 400));
+    let page = OcrPageResult {
+        language: "zh-Hans-CN".to_owned(),
+        lines: vec![OcrLine {
+            text: "设置 关闭".to_owned(),
+            words: Vec::new(),
+            bounds: MonitorRect {
+                origin_x: 100,
+                origin_y: 100,
+                width: 200,
+                height: 40,
+            },
+        }],
+        elapsed_ms: 9.0,
+    };
+    let (ocr, ocr_calls) = mock_ocr(page);
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            grounding: Some(grounding),
+            high_res_frame: Some(high_res),
+            ocr: Some(ocr),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "点击图标").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_ocr_miss",
+                "desktop_click",
+                r#"{"target":"火星图标"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_ocr_miss");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["x"], 960);
+        assert_eq!(output["y"], 540);
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("点击图标"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(grounding_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        tools.input_calls.lock().expect("input calls").as_slice(),
+        &["click:960,540,Left".to_owned()]
+    );
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.localization_uia.ocr_l15, 0);
+    assert_eq!(snapshot.localization_uia.ocr_calls, 1);
+    assert_eq!(snapshot.localization_uia.grounding_l2, 1);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_read_screen_text_returns_image_xy_from_current_image_dims() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let (frame_tx, frame_rx) = LatestFrameChannel::new();
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let jpeg = Arc::new(jpeg_with_dimensions(1280, 800));
+    let watcher_force = Arc::clone(&force_encode);
+    let watcher_stop = Arc::clone(&stop);
+    let watcher_tx = frame_tx.clone();
+    let watcher = tokio::spawn(async move {
+        while !watcher_stop.load(Ordering::Acquire) {
+            if watcher_force.swap(false, Ordering::AcqRel) {
+                watcher_tx.publish(test_jpeg_frame(&jpeg));
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let (high_res, _high_res_calls) = mock_high_res_with_raw(raw_bgra_frame(640, 400));
+    let (ocr, ocr_calls) = mock_ocr(title_ocr_page());
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        Some(frame_rx),
+        Some(Arc::clone(&force_encode)),
+        0,
+        EngineTestExtras {
+            high_res_frame: Some(high_res),
+            ocr: Some(ocr),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) => {}
+                RealtimeCommand::SendText { text, .. } => {
+                    assert_eq!(text, "读取屏幕文字");
+                    break;
+                }
+                other => panic!("unexpected command before SendText: {other:?}"),
+            }
+        }
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_read_screen",
+                "desktop_read_screen_text",
+                r#"{"max_lines":10}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger) = expect_function_output_skipping_images(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_read_screen");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["language"], "zh-Hans-CN");
+        assert_eq!(output["image_dims"], serde_json::json!([1280, 800]));
+        assert_eq!(output["total_lines"], 1);
+        assert_eq!(output["returned_lines"], 1);
+        let lines = output["lines"].as_array().expect("lines array");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0]["text"],
+            "用 GPT 6.3 ASTRA 在 HTML5 网页游戏里还原天道超【B站AI创造公开赛】"
+        );
+        assert_eq!(lines[0]["image_xy"], serde_json::json!([333, 163]));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("读取屏幕文字"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    stop.store(true, Ordering::Release);
+    watcher.abort();
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.localization_uia.ocr_calls, 1);
+    assert_eq!(snapshot.tool.tools["desktop_read_screen_text"].calls, 1);
+    assert_eq!(snapshot.tool.tools["desktop_read_screen_text"].successes, 1);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_read_screen_text_privacy_window_blocks_without_ocr_text() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground(
+        "1Password - Vault",
+        "1Password.exe",
+    ));
+    let (executor, _tools) =
+        make_executor_with_window_manager(Vec::new(), false, Duration::ZERO, Some(manager));
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let filter = Arc::new(PrivacyFilter::from_patterns(&["(?i)1password"]).expect("filter"));
+    let secret = "SECRET_OCR_TITLE_NEVER_LEAK";
+    let page = OcrPageResult {
+        language: "zh-Hans-CN".to_owned(),
+        lines: vec![OcrLine {
+            text: secret.to_owned(),
+            words: Vec::new(),
+            bounds: MonitorRect {
+                origin_x: 100,
+                origin_y: 100,
+                width: 400,
+                height: 40,
+            },
+        }],
+        elapsed_ms: 5.0,
+    };
+    let (ocr, ocr_calls) = mock_ocr(page);
+    let (high_res, _high_res_calls) = mock_high_res_with_raw(raw_bgra_frame(640, 400));
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            privacy_filter: Some(filter),
+            high_res_frame: Some(high_res),
+            ocr: Some(ocr),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "读屏").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_read_private",
+                "desktop_read_screen_text",
+                r#"{}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_read_private");
+        assert!(trigger);
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["code"], "privacy_paused");
+        assert!(!output.to_string().contains(secret));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("读屏"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 0);
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.localization_uia.ocr_calls, 0);
+    assert_eq!(snapshot.tool.tools["desktop_read_screen_text"].failures, 1);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn confirmation_rejection_clears_overlay_highlight_immediately() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let overlay = Arc::new(MockOverlay::new(true));
+    let overlay_trait: Arc<dyn OverlayController> = overlay.clone();
+    let (executor, tools) = make_executor_with_overlay(saved_controls(), false, overlay_trait);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: false,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            overlay: Some(overlay.clone()),
+            cursor_glide_delay_ms: Some(0),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "删除").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_reject_delete",
+                "desktop_click",
+                r#"{"target":"删除按钮","approx_xy":[500,500]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_reject_delete");
+        assert!(!trigger);
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["code"], "user_rejected");
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("删除"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert!(tools.input_calls.lock().expect("input calls").is_empty());
+    let commands = overlay.commands();
+    let highlight_index = commands
+        .iter()
+        .position(|command| {
+            matches!(
+                command,
+                OverlayCommand::ShowTargetHighlight {
+                    is_high_risk: true,
+                    ..
+                }
+            )
+        })
+        .expect("confirmation highlight expected");
+    let clear_index = commands
+        .iter()
+        .position(|command| matches!(command, OverlayCommand::Clear))
+        .expect("rejection must clear overlay");
+    assert!(
+        highlight_index < clear_index,
+        "Clear must follow the highlight on rejection, got {commands:?}"
+    );
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cursor_glide_interrupted_by_kill_switch_aborts_without_click() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let overlay = Arc::new(MockOverlay::new(true));
+    let overlay_trait: Arc<dyn OverlayController> = overlay.clone();
+    let (executor, tools) = make_executor_with_overlay(saved_controls(), false, overlay_trait);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        Arc::clone(&factory),
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            overlay: Some(overlay.clone()),
+            cursor_glide_delay_ms: Some(200),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let _event_tx_keepalive = event_tx.clone();
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "点击保存").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_glide_abort",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+    });
+
+    let mut turn = Box::pin(engine.handle_user_text("点击保存"));
+    let moved = async {
+        loop {
+            if overlay
+                .commands()
+                .iter()
+                .any(|command| matches!(command, OverlayCommand::MoveCursor { .. }))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        result = &mut turn => panic!("turn ended before glide MoveCursor: {result:?}"),
+        _ = tokio::time::timeout(Duration::from_secs(2), moved) => {}
+    }
+    assert!(
+        overlay
+            .commands()
+            .iter()
+            .any(|command| matches!(command, OverlayCommand::MoveCursor { .. })),
+        "MoveCursor was not emitted before glide deadline"
+    );
+    factory.current_token().cancel();
+    tokio::time::timeout(Duration::from_secs(5), &mut turn)
+        .await
+        .expect("glide abort timed out")
+        .expect("glide abort should finish cleanly");
+    drop(turn);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    assert!(tools.input_calls.lock().expect("input calls").is_empty());
+    let commands = overlay.commands();
+    assert!(commands
+        .iter()
+        .any(|command| matches!(command, OverlayCommand::MoveCursor { .. })));
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, OverlayCommand::ShowClickRipple { .. })),
+        "interrupted glide must not click or ripple: {commands:?}"
+    );
+    assert!(commands.contains(&OverlayCommand::Clear));
     engine.shutdown().await.expect("shutdown");
 }

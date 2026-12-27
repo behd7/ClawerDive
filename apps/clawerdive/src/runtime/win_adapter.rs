@@ -13,7 +13,7 @@ use dive_capture::stream::{HighResFrameCache, LatestFrameChannel};
 use dive_capture::windows_backend::{
     CaptureEvent, CaptureEventHandler, CaptureSession, CaptureStreamOptions, WindowsFrameSource,
 };
-use dive_capture::{CaptureError, EncodedFrame};
+use dive_capture::{CaptureError, EncodedFrame, RawFrame};
 use dive_capture::{FrameSource, LatestFrameReceiver, LatestFrameSender};
 use dive_core::config::AppConfig;
 use dive_core::metrics::MetricsRegistry;
@@ -26,7 +26,8 @@ use dive_windows::win32::input::Win32InputController;
 use dive_windows::win32::uia::Win32UiaProvider;
 use dive_windows::win32::window::Win32WindowManager;
 use dive_windows::{
-    MonitorRect, NoopOverlayController, OverlayController, Win32Overlay, WindowsError,
+    MonitorRect, NoopOverlayController, OcrProvider, OverlayController, Win32OcrProvider,
+    Win32Overlay, WindowsError,
 };
 use tokio_util::sync::CancellationToken;
 use windows::core::PCWSTR;
@@ -407,6 +408,10 @@ impl HighResFrameSource for HighResCaptureSource {
     fn clear(&self) {
         self.cache.clear();
     }
+
+    fn latest_raw_frame(&self) -> Option<Arc<RawFrame>> {
+        self.cache.latest_frame()
+    }
 }
 
 /// Assembled Windows runtime pieces for the CLI session engine.
@@ -420,6 +425,8 @@ pub struct WindowsRuntimeParts {
     pub high_res_frame: Option<Arc<dyn HighResFrameSource>>,
     /// Overlay controller (Direct2D overlay when available, otherwise a no-op).
     pub overlay: Option<Arc<dyn OverlayController>>,
+    /// Optional Windows local OCR engine for L1.5/local text reading.
+    pub ocr: Option<Arc<dyn OcrProvider>>,
 }
 
 /// Try to start the Direct2D overlay; fall back to a no-op controller when no
@@ -561,6 +568,13 @@ pub fn build_runtime_parts(
         }
     };
     let overlay_controller = start_overlay_controller();
+    let ocr: Option<Arc<dyn OcrProvider>> = match Win32OcrProvider::new() {
+        Ok(provider) => Some(Arc::new(provider)),
+        Err(error) => {
+            tracing::warn!(%error, "Windows local OCR unavailable; L1.5/local text reading disabled");
+            None
+        }
+    };
     let executor = Arc::new(
         DesktopToolExecutor::new(
             Box::new(Win32InputController::new()),
@@ -601,6 +615,7 @@ pub fn build_runtime_parts(
         capture_signals,
         high_res_frame,
         overlay: Some(overlay_controller),
+        ocr,
     })
 }
 
