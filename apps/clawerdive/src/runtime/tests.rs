@@ -835,7 +835,7 @@ async fn start_engine_extended(
         max_tool_rounds: extras
             .max_tool_rounds
             .unwrap_or(dive_core::config::DEFAULT_MAX_TOOL_ROUNDS),
-        cursor_glide_delay_ms: extras.cursor_glide_delay_ms.unwrap_or(140),
+        cursor_glide_delay_ms: extras.cursor_glide_delay_ms.unwrap_or(360),
     };
     let session = RealtimeSessionConfig {
         modalities: vec![RealtimeModality::Text, RealtimeModality::Audio],
@@ -5478,7 +5478,7 @@ async fn overlay_receives_click_ripple_and_clears_on_abort_and_shutdown() {
     assert!(
         commands.iter().any(|command| matches!(
             command,
-            OverlayCommand::ShowClickRipple { point, duration_ms: 550, color }
+            OverlayCommand::ShowClickRipple { point, duration_ms: 700, color }
                 if *point == PhysicalPoint { x: 140, y: 215 }
                     && *color == OverlayColor::CLICK_RIPPLE_CYAN
         )),
@@ -5489,7 +5489,7 @@ async fn overlay_receives_click_ripple_and_clears_on_abort_and_shutdown() {
         .position(|command| {
             matches!(
                 command,
-                OverlayCommand::MoveCursor { to, duration_ms: 130, hold_ms: 1100, .. }
+                OverlayCommand::MoveCursor { to, duration_ms: 360, hold_ms: 1300, .. }
                     if *to == PhysicalPoint { x: 140, y: 215 }
             )
         })
@@ -5820,6 +5820,35 @@ fn title_ocr_page() -> OcrPageResult {
     }
 }
 
+fn home_ocr_page() -> OcrPageResult {
+    OcrPageResult {
+        language: "zh-Hans-CN".to_owned(),
+        lines: vec![
+            OcrLine {
+                text: "五条悟 vs 宿傩名场面".to_owned(),
+                words: Vec::new(),
+                bounds: MonitorRect {
+                    origin_x: 200,
+                    origin_y: 100,
+                    width: 600,
+                    height: 60,
+                },
+            },
+            OcrLine {
+                text: "火影忍者 天道超 精彩操作".to_owned(),
+                words: Vec::new(),
+                bounds: MonitorRect {
+                    origin_x: 200,
+                    origin_y: 240,
+                    width: 600,
+                    height: 60,
+                },
+            },
+        ],
+        elapsed_ms: 22.0,
+    }
+}
+
 #[tokio::test]
 async fn l1_5_ocr_hit_skips_l2_grounding_and_clicks_word_center() {
     let (provider, mut cmd_rx, event_tx) = mock_provider();
@@ -6066,6 +6095,9 @@ async fn desktop_read_screen_text_returns_image_xy_from_current_image_dims() {
         assert_eq!(output["image_dims"], serde_json::json!([1280, 800]));
         assert_eq!(output["total_lines"], 1);
         assert_eq!(output["returned_lines"], 1);
+        assert_eq!(output["query_matched"], 1);
+        assert_eq!(output["fallback_all_lines"], false);
+        assert!(output.get("hint").is_none());
         let lines = output["lines"].as_array().expect("lines array");
         assert_eq!(lines.len(), 1);
         assert_eq!(
@@ -6093,6 +6125,94 @@ async fn desktop_read_screen_text_returns_image_xy_from_current_image_dims() {
     let snapshot = metrics.snapshot();
     assert_eq!(snapshot.localization_uia.ocr_calls, 1);
     assert_eq!(snapshot.tool.tools["desktop_read_screen_text"].calls, 1);
+    assert_eq!(snapshot.tool.tools["desktop_read_screen_text"].successes, 1);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_read_screen_text_query_miss_falls_back_to_all_screen_lines() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let (high_res, _high_res_calls) = mock_high_res_with_raw(raw_bgra_frame(640, 400));
+    let (ocr, ocr_calls) = mock_ocr(home_ocr_page());
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            high_res_frame: Some(high_res),
+            ocr: Some(ocr),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "找咒术回战视频").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_read_fallback",
+                "desktop_read_screen_text",
+                r#"{"query":"咒术回战","max_lines":10}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_read_fallback");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["query_matched"], 0);
+        assert_eq!(output["fallback_all_lines"], true);
+        assert_eq!(output["total_lines"], 2);
+        assert_eq!(output["returned_lines"], 2);
+        assert!(
+            output["hint"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("已自动返回当前屏幕全部清晰文字行与坐标")),
+            "fallback hint missing: {output}"
+        );
+        let lines = output["lines"].as_array().expect("lines array");
+        assert_eq!(lines.len(), 2);
+        let texts: Vec<&str> = lines
+            .iter()
+            .filter_map(|line| line["text"].as_str())
+            .collect();
+        assert!(texts.contains(&"五条悟 vs 宿傩名场面"));
+        assert!(texts.contains(&"火影忍者 天道超 精彩操作"));
+        assert!(lines.iter().all(|line| line["image_xy"].is_array()));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("找咒术回战视频"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.localization_uia.ocr_calls, 1);
     assert_eq!(snapshot.tool.tools["desktop_read_screen_text"].successes, 1);
     engine.shutdown().await.expect("shutdown");
 }

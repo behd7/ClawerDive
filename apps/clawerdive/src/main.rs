@@ -21,6 +21,7 @@ USAGE:
     clawerdive --run-cli [--config <path>] [--provider <name>] [--text-only] [--dry-run] [--no-capture] [--trace-wire]
     clawerdive --bench-capture [frames] [--max-width <u32>] [--quality <u8>]
     clawerdive --ui-preview
+    clawerdive --test-overlay
     clawerdive --help
 
 OPTIONS:
@@ -39,6 +40,7 @@ OPTIONS:
     --max-width <u32>        Maximum benchmark output width (default: 1280)
     --quality <u8>           Benchmark JPEG quality, 1..=100 (default: 70)
     --ui-preview             Launch offline desktop UI preview (tray, global hotkey, capsule, settings; zero API calls)
+    --test-overlay           Run a ~2.2s offline visual self-test of the virtual cursor, comet trail, double-ring ripple and highlight (zero API/keyboard/mouse injection)
     --help                   Print this help message
 ";
 
@@ -55,6 +57,7 @@ enum Command {
         quality: u8,
     },
     UiPreview,
+    TestOverlay,
 }
 
 fn parse_command(args: &[String]) -> Result<Command> {
@@ -97,6 +100,12 @@ fn parse_command(args: &[String]) -> Result<Command> {
             }
             Ok(Command::UiPreview)
         }
+        "--test-overlay" => {
+            if args.len() != 1 {
+                bail!("--test-overlay does not accept arguments\n\n{HELP}");
+            }
+            Ok(Command::TestOverlay)
+        }
         other => bail!("unknown argument `{other}`\n\n{HELP}"),
     }
 }
@@ -117,6 +126,7 @@ fn run_command(command: Command) -> Result<()> {
             quality,
         } => bench::run_capture_bench(frames, max_width, quality),
         Command::UiPreview => ui::run_preview_ui(),
+        Command::TestOverlay => run_test_overlay(),
     }
 }
 
@@ -273,6 +283,120 @@ fn parse_run_cli_args(args: &[String]) -> Result<cli::RunCliOptions> {
     })
 }
 
+fn run_test_overlay() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        run_test_overlay_windows()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        bail!("--test-overlay is only supported on Windows (Unsupported)")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_test_overlay_windows() -> Result<()> {
+    use std::thread;
+    use std::time::Duration;
+
+    use dive_windows::win32::dpi::{try_enable_per_monitor_v2_dpi, virtual_desktop_rect};
+    use dive_windows::{MonitorRect, OverlayColor, OverlayCommand, PhysicalPoint, Win32Overlay};
+
+    try_enable_per_monitor_v2_dpi()
+        .map_err(|error| anyhow!("{error}"))
+        .context("failed to enable Per-Monitor V2 DPI awareness")?;
+    let desktop = virtual_desktop_rect()
+        .map_err(|error| anyhow!("{error}"))
+        .context("failed to read virtual desktop rect")?;
+    let overlay = Win32Overlay::start()
+        .map_err(|error| anyhow!("{error}"))
+        .context("failed to start overlay window")?;
+    println!(
+        "overlay_capture_excluded = {}",
+        overlay.is_capture_excluded()
+    );
+    println!(
+        "virtual_desktop = {}x{} at ({}, {})",
+        desktop.width, desktop.height, desktop.left, desktop.top
+    );
+
+    let demo = (|| -> Result<()> {
+        let center_x = desktop.left + i32::try_from(desktop.width / 2).unwrap_or(0);
+        let center_y = desktop.top + i32::try_from(desktop.height / 2).unwrap_or(0);
+        let span_x = i32::try_from((desktop.width / 6).clamp(180, 360)).unwrap_or(240);
+        let span_y = i32::try_from((desktop.height / 6).clamp(120, 220)).unwrap_or(160);
+        let start = PhysicalPoint {
+            x: center_x - span_x,
+            y: center_y - span_y,
+        };
+        let mid = PhysicalPoint {
+            x: center_x + span_x / 2,
+            y: center_y + span_y / 2,
+        };
+        let end = PhysicalPoint {
+            x: center_x + span_x,
+            y: center_y - span_y / 3,
+        };
+
+        overlay
+            .send(OverlayCommand::MoveCursor {
+                from: Some(start),
+                to: mid,
+                duration_ms: 360,
+                hold_ms: 1300,
+            })
+            .map_err(|error| anyhow!("failed to send first cursor glide: {error}"))?;
+        thread::sleep(Duration::from_millis(360));
+        overlay
+            .send(OverlayCommand::ShowClickRipple {
+                point: mid,
+                duration_ms: 700,
+                color: OverlayColor::CLICK_RIPPLE_CYAN,
+            })
+            .map_err(|error| anyhow!("failed to send first ripple: {error}"))?;
+        thread::sleep(Duration::from_millis(180));
+
+        overlay
+            .send(OverlayCommand::MoveCursor {
+                from: Some(mid),
+                to: end,
+                duration_ms: 360,
+                hold_ms: 1300,
+            })
+            .map_err(|error| anyhow!("failed to send second cursor glide: {error}"))?;
+        thread::sleep(Duration::from_millis(360));
+        overlay
+            .send(OverlayCommand::ShowClickRipple {
+                point: end,
+                duration_ms: 700,
+                color: OverlayColor::CLICK_RIPPLE_CYAN,
+            })
+            .map_err(|error| anyhow!("failed to send second ripple: {error}"))?;
+        overlay
+            .send(OverlayCommand::ShowTargetHighlight {
+                bounds: MonitorRect {
+                    origin_x: end.x - 90,
+                    origin_y: end.y - 60,
+                    width: 180,
+                    height: 120,
+                },
+                is_high_risk: false,
+                duration_ms: 1300,
+            })
+            .map_err(|error| anyhow!("failed to send target highlight: {error}"))?;
+        // Total demo runtime: 360 + 180 + 360 + 1300 = ~2.2s.
+        thread::sleep(Duration::from_millis(1300));
+        Ok(())
+    })();
+
+    // Always clear and shut down cleanly, even if a demo send failed.
+    let _ = overlay.send(OverlayCommand::Clear);
+    overlay.shutdown();
+    demo?;
+    println!("test_overlay_completed = true");
+    Ok(())
+}
+
 fn check_config(path: Option<&str>) -> Result<()> {
     init_tracing("info").context("failed to initialize tracing")?;
     let path = match path {
@@ -339,6 +463,7 @@ mod tests {
         assert!(HELP.contains("--check-config"));
         assert!(HELP.contains("--check-windows"));
         assert!(HELP.contains("--bench-capture"));
+        assert!(HELP.contains("--test-overlay"));
         assert!(matches!(
             parse_command(&args(&[])).expect("no args"),
             Command::RunUi(_)
@@ -351,6 +476,17 @@ mod tests {
             parse_command(&args(&["-h"])).expect("-h"),
             Command::Help
         ));
+    }
+
+    #[test]
+    fn test_overlay_argument_parses_and_rejects_extras() {
+        assert!(matches!(
+            parse_command(&args(&["--test-overlay"])).expect("test overlay"),
+            Command::TestOverlay
+        ));
+        let error = parse_command(&args(&["--test-overlay", "extra"]))
+            .expect_err("extras must be rejected");
+        assert!(error.to_string().contains("does not accept arguments"));
     }
 
     #[test]

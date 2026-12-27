@@ -14,11 +14,15 @@ pub const MAX_HIGHLIGHTS: usize = 8;
 /// Maximum number of trail dots emitted for cursor movement.
 pub const MAX_TRAIL_DOTS: usize = 16;
 /// Initial click ripple radius in physical/local pixels.
-pub const RIPPLE_START_RADIUS: f32 = 8.0;
+pub const RIPPLE_START_RADIUS: f32 = 10.0;
 /// Final click ripple radius before expiry in physical/local pixels.
-pub const RIPPLE_END_RADIUS: f32 = 46.0;
+pub const RIPPLE_END_RADIUS: f32 = 64.0;
 
-const TRAIL_SAMPLE_COUNT: usize = 10;
+const TRAIL_SAMPLE_COUNT: usize = 16;
+const TRAIL_START_RADIUS: f32 = 2.5;
+const TRAIL_END_RADIUS: f32 = 8.5;
+const TRAIL_START_ALPHA: f32 = 0.25;
+const TRAIL_END_ALPHA: f32 = 0.92;
 const CURSOR_HOLD_FADE_MS: f32 = 250.0;
 
 /// Straight-alpha RGBA color used by overlay primitives.
@@ -137,6 +141,16 @@ pub struct TrailDotPrimitive {
     pub alpha: f32,
 }
 
+/// One control point of the continuous comet trail path, ordered from the
+/// movement start anchor to the current cursor tip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrailPoint {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub alpha: f32,
+}
+
 /// Immutable snapshot consumed by the renderer.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OverlayRenderList {
@@ -144,6 +158,7 @@ pub struct OverlayRenderList {
     pub highlights: Vec<HighlightPrimitive>,
     pub cursor: Option<CursorPrimitive>,
     pub trail: Vec<TrailDotPrimitive>,
+    pub trail_path: Vec<TrailPoint>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -367,7 +382,7 @@ impl OverlayScene {
             })
             .collect();
 
-        let (cursor, trail) = if let Some(state) = self.cursor {
+        let (cursor, trail, trail_path) = if let Some(state) = self.cursor {
             let (cx, cy) = state.position_at(now_ms);
             let alpha = state.alpha_at(now_ms);
             let primitive = Some(CursorPrimitive {
@@ -376,36 +391,46 @@ impl OverlayScene {
                 alpha,
             });
             let mut dots = Vec::new();
+            let mut path = Vec::new();
             if state.sliding && alpha > 0.001 {
                 let dx = cx - state.start.0;
                 let dy = cy - state.start.1;
                 let distance = (dx * dx + dy * dy).sqrt();
                 if distance > 0.75 {
-                    let count = TRAIL_SAMPLE_COUNT.min(MAX_TRAIL_DOTS);
-                    let path_factor = 0.65 + 0.35 * state.progress(now_ms);
+                    let count = TRAIL_SAMPLE_COUNT.clamp(2, MAX_TRAIL_DOTS);
+                    // Uniform 16-point control polyline from the start anchor
+                    // to the current cursor position; radius and alpha taper
+                    // smoothly from start to tip and stay visible during hold.
                     for index in 0..count {
-                        // index 0 is nearest to the current cursor tip; later
-                        // dots are older/fainter and shrink smoothly while
-                        // keeping a small visible alpha until expiry.
-                        let decay = (1.0 - index as f32 / count as f32).clamp(0.05, 1.0);
-                        let frac = 1.0 - (index as f32 + 1.0) / (count as f32 + 1.0);
+                        let frac = index as f32 / (count - 1) as f32;
                         let px = state.start.0 + dx * frac;
                         let py = state.start.1 + dy * frac;
-                        let radius = 1.0 + 2.2 * decay;
-                        let dot_alpha =
-                            (0.45 * decay.powf(1.3) * alpha * path_factor).clamp(0.0, 0.75);
-                        dots.push(TrailDotPrimitive {
+                        let radius =
+                            TRAIL_START_RADIUS + (TRAIL_END_RADIUS - TRAIL_START_RADIUS) * frac;
+                        let base_alpha =
+                            TRAIL_START_ALPHA + (TRAIL_END_ALPHA - TRAIL_START_ALPHA) * frac;
+                        path.push(TrailPoint {
                             x: px - origin_x,
                             y: py - origin_y,
                             radius,
-                            alpha: dot_alpha,
+                            alpha: (base_alpha * alpha).clamp(0.0, 0.92),
+                        });
+                    }
+                    // Legacy dot list remains newest-to-oldest for consumers
+                    // and tests that inspect per-dot taper ordering.
+                    for point in path.iter().rev() {
+                        dots.push(TrailDotPrimitive {
+                            x: point.x,
+                            y: point.y,
+                            radius: point.radius,
+                            alpha: point.alpha,
                         });
                     }
                 }
             }
-            (primitive, dots)
+            (primitive, dots, path)
         } else {
-            (None, Vec::new())
+            (None, Vec::new(), Vec::new())
         };
 
         OverlayRenderList {
@@ -413,6 +438,7 @@ impl OverlayScene {
             highlights,
             cursor,
             trail,
+            trail_path,
         }
     }
 
@@ -560,6 +586,17 @@ mod tests {
         assert!(middle.trail[0].radius > middle.trail[middle.trail.len() - 1].radius);
         assert!(middle.trail.iter().all(|dot| dot.alpha > 0.0));
         assert!(middle.trail.iter().all(|dot| dot.x >= 0.0 && dot.y >= 0.0));
+        assert_eq!(middle.trail_path.len(), 16);
+        let path_start = middle.trail_path[0];
+        let path_tip = middle.trail_path[middle.trail_path.len() - 1];
+        assert!(path_start.x.abs() < 1e-3 && path_start.y.abs() < 1e-3);
+        assert!((path_start.radius - 2.5).abs() < 1e-4);
+        assert!((path_start.alpha - 0.25).abs() < 1e-4);
+        assert!((path_tip.x - mid.x).abs() < 1e-3 && (path_tip.y - mid.y).abs() < 1e-3);
+        assert!((path_tip.radius - 8.5).abs() < 1e-3);
+        assert!((path_tip.alpha - 0.92).abs() < 1e-3);
+        assert!(path_tip.radius > path_start.radius);
+        assert!(path_tip.alpha > path_start.alpha);
 
         let arrived = scene.step(1100);
         let end = arrived.cursor.expect("cursor at arrival");
@@ -567,6 +604,52 @@ mod tests {
         assert!((end.y - 600.0).abs() < 1e-3);
         assert!((end.alpha - 1.0).abs() < 1e-4);
         assert!(!arrived.trail.is_empty());
+        assert_eq!(arrived.trail_path.len(), 16);
+    }
+
+    #[test]
+    fn trail_path_has_16_tapered_points_and_remains_during_hold() {
+        let mut scene = OverlayScene::new(VirtualDesktopRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        });
+        scene.push_command(
+            OverlayCommand::MoveCursor {
+                from: Some(PhysicalPoint { x: 100, y: 100 }),
+                to: PhysicalPoint { x: 700, y: 100 },
+                duration_ms: 360,
+                hold_ms: 1300,
+            },
+            0,
+        );
+        let during = scene.step(180);
+        assert_eq!(during.trail_path.len(), 16);
+        let first = during.trail_path[0];
+        let last = during.trail_path[during.trail_path.len() - 1];
+        assert!((first.x - 100.0).abs() < 1e-3);
+        assert!((first.radius - 2.5).abs() < 1e-4);
+        assert!((first.alpha - 0.25).abs() < 1e-4);
+        assert!((last.radius - 8.5).abs() < 1e-4);
+        assert!((last.alpha - 0.92).abs() < 1e-4);
+        // Radius/alpha grow monotonically from the start anchor to the tip.
+        for pair in during.trail_path.windows(2) {
+            assert!(pair[1].radius > pair[0].radius);
+            assert!(pair[1].alpha > pair[0].alpha);
+        }
+        let hold_start = scene.step(360);
+        assert_eq!(hold_start.trail_path.len(), 16);
+        let hold_end = scene.step(900);
+        assert_eq!(hold_end.trail_path.len(), 16);
+        assert!((hold_end.trail_path[0].alpha - 0.25).abs() < 1e-4);
+        assert!((hold_end.trail_path[15].alpha - 0.92).abs() < 1e-4);
+        let fade_start = scene.step(1500);
+        assert!(fade_start.trail_path[15].alpha < 0.92);
+        assert!(fade_start.trail_path[15].alpha > 0.0);
+        let expired = scene.step(1660);
+        assert!(expired.trail_path.is_empty());
+        assert!(expired.trail.is_empty());
     }
 
     #[test]
@@ -589,18 +672,24 @@ mod tests {
         // Arrival at 100ms; hold runs until 400ms; last 250ms fades.
         let arrived = scene.step(100);
         assert!(!arrived.trail.is_empty());
+        assert_eq!(arrived.trail_path.len(), 16);
         let hold_mid = scene.step(250);
         let mid_alpha = hold_mid.cursor.expect("cursor during fade").alpha;
         assert!((mid_alpha - 0.6).abs() < 0.02);
+        assert_eq!(hold_mid.trail_path.len(), 16);
+        assert!(hold_mid.trail_path.iter().all(|point| point.alpha > 0.0));
+        assert!((hold_mid.trail_path[0].alpha - 0.25 * mid_alpha).abs() < 0.02);
         let almost = scene.step(399);
         let late = almost.cursor.expect("cursor near expiry");
         assert!(late.alpha > 0.0 && late.alpha < 0.02);
         assert!(almost.trail.iter().all(|dot| dot.alpha < 0.03));
+        assert!(almost.trail_path.iter().all(|point| point.alpha < 0.03));
         assert!(scene.has_active_animations());
 
         let expired = scene.step(400);
         assert!(expired.cursor.is_none());
         assert!(expired.trail.is_empty());
+        assert!(expired.trail_path.is_empty());
         assert!(!scene.has_active_animations());
     }
 
@@ -655,6 +744,7 @@ mod tests {
         let direct_cursor = direct.cursor.expect("direct cursor");
         assert_eq!((direct_cursor.x, direct_cursor.y), (300.0, 40.0));
         assert!(direct.trail.is_empty());
+        assert!(direct.trail_path.is_empty());
         scene.step(1100);
         assert!(!scene.has_active_animations());
     }
@@ -747,6 +837,7 @@ mod tests {
         assert!(rendered.highlights.is_empty());
         assert!(rendered.cursor.is_none());
         assert!(rendered.trail.is_empty());
+        assert!(rendered.trail_path.is_empty());
     }
 
     #[test]

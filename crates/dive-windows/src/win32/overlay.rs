@@ -38,18 +38,18 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, MSG, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::coords::VirtualDesktopRect;
 use crate::error::WindowsError;
 use crate::overlay::{
     CursorPrimitive, HighlightPrimitive, OverlayCommand, OverlayController, OverlayRenderList,
-    OverlayScene, RipplePrimitive, TrailDotPrimitive,
+    OverlayScene, RipplePrimitive, TrailDotPrimitive, TrailPoint,
 };
 use crate::win32::dpi::virtual_desktop_rect;
 
@@ -347,6 +347,7 @@ impl UiState {
         let now_ms = self.now_ms();
         let mut should_close = false;
         let mut changed = false;
+        let mut visual_command = false;
         loop {
             match self.command_rx.try_recv() {
                 Ok(OverlayCommand::Shutdown) => {
@@ -354,6 +355,9 @@ impl UiState {
                     break;
                 }
                 Ok(command) => {
+                    if !matches!(command, OverlayCommand::Clear | OverlayCommand::Shutdown) {
+                        visual_command = true;
+                    }
                     self.scene.push_command(command, now_ms);
                     changed = true;
                 }
@@ -371,6 +375,21 @@ impl UiState {
                 let _ = unsafe { DestroyWindow(self.hwnd) };
             }
         } else if changed {
+            if visual_command && !self.hwnd.0.is_null() {
+                if let Err(error) = unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                } {
+                    tracing::warn!(%error, "overlay SetWindowPos(HWND_TOPMOST) failed");
+                }
+            }
             self.render_now();
         }
     }
@@ -450,8 +469,12 @@ unsafe fn draw_contents(
         target.Clear(Some(&transparent));
         target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     }
-    for dot in &render_list.trail {
-        draw_trail_dot(target, *dot)?;
+    if !render_list.trail_path.is_empty() {
+        draw_trail_path(target, &render_list.trail_path)?;
+    } else {
+        for dot in &render_list.trail {
+            draw_trail_dot(target, *dot)?;
+        }
     }
     for highlight in &render_list.highlights {
         draw_highlight(target, *highlight)?;
@@ -461,6 +484,223 @@ unsafe fn draw_contents(
     }
     if let Some(cursor) = render_list.cursor {
         draw_cursor(factory, target, cursor)?;
+    }
+    Ok(())
+}
+
+unsafe fn fill_circle(
+    target: &ID2D1DCRenderTarget,
+    x: f32,
+    y: f32,
+    radius: f32,
+    color: D2D1_COLOR_F,
+) -> WinResult<()> {
+    let brush = unsafe { target.CreateSolidColorBrush(&color, None)? };
+    let mut ellipse = D2D1_ELLIPSE::default();
+    ellipse.point.X = x;
+    ellipse.point.Y = y;
+    let radius = radius.max(0.75);
+    ellipse.radiusX = radius;
+    ellipse.radiusY = radius;
+    unsafe {
+        target.FillEllipse(&ellipse, &brush);
+    }
+    Ok(())
+}
+
+unsafe fn stroke_circle(
+    target: &ID2D1DCRenderTarget,
+    x: f32,
+    y: f32,
+    radius: f32,
+    width: f32,
+    color: D2D1_COLOR_F,
+) -> WinResult<()> {
+    let brush = unsafe { target.CreateSolidColorBrush(&color, None)? };
+    let mut ellipse = D2D1_ELLIPSE::default();
+    ellipse.point.X = x;
+    ellipse.point.Y = y;
+    let radius = radius.max(1.0);
+    ellipse.radiusX = radius;
+    ellipse.radiusY = radius;
+    unsafe {
+        target.DrawEllipse(&ellipse, &brush, width, None::<&ID2D1StrokeStyle>);
+    }
+    Ok(())
+}
+
+unsafe fn draw_trail_path(target: &ID2D1DCRenderTarget, path: &[TrailPoint]) -> WinResult<()> {
+    if path.is_empty() {
+        return Ok(());
+    }
+    // Continuous three-layer comet streak: dark contrast underlay for white
+    // pages, neon electric cyan-blue band, and bright core highlight line.
+    for pair in path.windows(2) {
+        let p0 = pair[0];
+        let p1 = pair[1];
+        let seg_alpha = ((p0.alpha + p1.alpha) * 0.5).clamp(0.0, 1.0);
+        if seg_alpha <= 0.001 {
+            continue;
+        }
+        let start = vector2!(p0.x, p0.y);
+        let end = vector2!(p1.x, p1.y);
+        let shadow_color = D2D1_COLOR_F {
+            r: 0.04,
+            g: 0.12,
+            b: 0.28,
+            a: (0.38 * seg_alpha).clamp(0.0, 1.0),
+        };
+        let shadow_brush = unsafe { target.CreateSolidColorBrush(&shadow_color, None)? };
+        unsafe {
+            target.DrawLine(start, end, &shadow_brush, 12.0, None::<&ID2D1StrokeStyle>);
+        }
+        let neon_color = D2D1_COLOR_F {
+            r: 0.08,
+            g: 0.72,
+            b: 1.0,
+            a: (0.55 * seg_alpha).clamp(0.0, 1.0),
+        };
+        let neon_brush = unsafe { target.CreateSolidColorBrush(&neon_color, None)? };
+        unsafe {
+            target.DrawLine(start, end, &neon_brush, 8.0, None::<&ID2D1StrokeStyle>);
+        }
+        let core_color = D2D1_COLOR_F {
+            r: 0.78,
+            g: 0.97,
+            b: 1.0,
+            a: (0.95 * seg_alpha).clamp(0.0, 1.0),
+        };
+        let core_brush = unsafe { target.CreateSolidColorBrush(&core_color, None)? };
+        unsafe {
+            target.DrawLine(start, end, &core_brush, 3.2, None::<&ID2D1StrokeStyle>);
+        }
+    }
+    let last_index = path.len().saturating_sub(1).max(1) as f32;
+    for (index, point) in path.iter().enumerate() {
+        let alpha = point.alpha.clamp(0.0, 1.0);
+        if alpha <= 0.001 {
+            continue;
+        }
+        // Rounded joins make the polyline read as one smooth glowing tube.
+        fill_circle(
+            target,
+            point.x,
+            point.y,
+            6.0,
+            D2D1_COLOR_F {
+                r: 0.04,
+                g: 0.12,
+                b: 0.28,
+                a: (0.38 * alpha).clamp(0.0, 1.0),
+            },
+        )?;
+        fill_circle(
+            target,
+            point.x,
+            point.y,
+            4.0,
+            D2D1_COLOR_F {
+                r: 0.08,
+                g: 0.72,
+                b: 1.0,
+                a: (0.55 * alpha).clamp(0.0, 1.0),
+            },
+        )?;
+        fill_circle(
+            target,
+            point.x,
+            point.y,
+            1.6,
+            D2D1_COLOR_F {
+                r: 0.78,
+                g: 0.97,
+                b: 1.0,
+                a: (0.95 * alpha).clamp(0.0, 1.0),
+            },
+        )?;
+
+        // Tapered high-saturation electric violet-cyan tail dots with outer
+        // glow; radius/alpha grow smoothly toward the cursor tip.
+        let frac = (index as f32 / last_index).clamp(0.0, 1.0);
+        let mix = |start: f32, end: f32| start + (end - start) * frac;
+        fill_circle(
+            target,
+            point.x,
+            point.y,
+            (point.radius * 1.9).max(1.5),
+            D2D1_COLOR_F {
+                r: mix(0.55, 0.16),
+                g: mix(0.32, 0.80),
+                b: 1.0,
+                a: (alpha * 0.35).clamp(0.0, 1.0),
+            },
+        )?;
+        fill_circle(
+            target,
+            point.x,
+            point.y,
+            point.radius.max(0.8),
+            D2D1_COLOR_F {
+                r: mix(0.58, 0.10),
+                g: mix(0.36, 0.86),
+                b: 1.0,
+                a: (0.86 * alpha).clamp(0.0, 1.0),
+            },
+        )?;
+        fill_circle(
+            target,
+            point.x,
+            point.y,
+            (point.radius * 0.42).max(0.6),
+            D2D1_COLOR_F {
+                r: 0.82,
+                g: 0.98,
+                b: 1.0,
+                a: (0.95 * alpha).clamp(0.0, 1.0),
+            },
+        )?;
+    }
+    if let Some(start_anchor) = path.first() {
+        let base_alpha = start_anchor.alpha.clamp(0.0, 1.0);
+        if base_alpha > 0.001 {
+            let anchor_alpha = (base_alpha * 2.4).clamp(0.0, 0.95);
+            fill_circle(
+                target,
+                start_anchor.x,
+                start_anchor.y,
+                10.0,
+                D2D1_COLOR_F {
+                    r: 0.30,
+                    g: 0.62,
+                    b: 1.0,
+                    a: anchor_alpha * 0.38,
+                },
+            )?;
+            fill_circle(
+                target,
+                start_anchor.x,
+                start_anchor.y,
+                5.0,
+                D2D1_COLOR_F {
+                    r: 0.55,
+                    g: 0.92,
+                    b: 1.0,
+                    a: anchor_alpha,
+                },
+            )?;
+            fill_circle(
+                target,
+                start_anchor.x,
+                start_anchor.y,
+                2.2,
+                D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: anchor_alpha,
+                },
+            )?;
+        }
     }
     Ok(())
 }
@@ -507,55 +747,82 @@ unsafe fn draw_trail_dot(target: &ID2D1DCRenderTarget, dot: TrailDotPrimitive) -
 
 unsafe fn draw_ripple(target: &ID2D1DCRenderTarget, ripple: RipplePrimitive) -> WinResult<()> {
     let alpha = ripple.alpha.clamp(0.0, 1.0);
-    let ring_color = D2D1_COLOR_F {
-        r: ripple.color.r,
-        g: ripple.color.g,
-        b: ripple.color.b,
-        a: alpha,
-    };
-    let ring_brush = unsafe { target.CreateSolidColorBrush(&ring_color, None)? };
-    let mut ring = D2D1_ELLIPSE::default();
-    ring.point.X = ripple.x;
-    ring.point.Y = ripple.y;
-    ring.radiusX = ripple.radius.max(1.0);
-    ring.radiusY = ripple.radius.max(1.0);
-    unsafe {
-        target.DrawEllipse(&ring, &ring_brush, 3.5, None::<&ID2D1StrokeStyle>);
+    if alpha <= 0.001 {
+        return Ok(());
     }
-
-    let glow_color = D2D1_COLOR_F {
-        r: ripple.color.r,
-        g: ripple.color.g,
-        b: ripple.color.b,
-        a: (alpha * 0.16).clamp(0.0, 1.0),
-    };
-    let glow_brush = unsafe { target.CreateSolidColorBrush(&glow_color, None)? };
-    let mut glow = D2D1_ELLIPSE::default();
-    glow.point.X = ripple.x;
-    glow.point.Y = ripple.y;
-    let glow_radius = (ripple.radius * 0.55).max(2.0);
-    glow.radiusX = glow_radius;
-    glow.radiusY = glow_radius;
-    unsafe {
-        target.FillEllipse(&glow, &glow_brush);
-    }
-
-    let dot_color = D2D1_COLOR_F {
-        r: 0.55,
-        g: 0.96,
-        b: 1.0,
-        a: alpha,
-    };
-    let dot_brush = unsafe { target.CreateSolidColorBrush(&dot_color, None)? };
-    let mut dot = D2D1_ELLIPSE::default();
-    dot.point.X = ripple.x;
-    dot.point.Y = ripple.y;
-    let dot_radius = (ripple.radius * 0.22).max(2.5);
-    dot.radiusX = dot_radius;
-    dot.radiusY = dot_radius;
-    unsafe {
-        target.FillEllipse(&dot, &dot_brush);
-    }
+    let radius = ripple.radius.max(1.0);
+    // Dark contrast halo behind the bright outer ring so ripples pop on white
+    // web pages and dark windows alike.
+    stroke_circle(
+        target,
+        ripple.x,
+        ripple.y,
+        radius,
+        7.0,
+        D2D1_COLOR_F {
+            r: 0.04,
+            g: 0.12,
+            b: 0.28,
+            a: (alpha * 0.42).clamp(0.0, 1.0),
+        },
+    )?;
+    // Inner pale glow fill.
+    let glow_radius = (radius * 0.58).max(2.0);
+    fill_circle(
+        target,
+        ripple.x,
+        ripple.y,
+        glow_radius,
+        D2D1_COLOR_F {
+            r: ripple.color.r,
+            g: ripple.color.g,
+            b: ripple.color.b,
+            a: (alpha * 0.16).clamp(0.0, 1.0),
+        },
+    )?;
+    // Outer double-ring highlight: 4.5px bright cyan-blue outer ring.
+    stroke_circle(
+        target,
+        ripple.x,
+        ripple.y,
+        radius,
+        4.5,
+        D2D1_COLOR_F {
+            r: ripple.color.r,
+            g: ripple.color.g,
+            b: ripple.color.b,
+            a: alpha,
+        },
+    )?;
+    // Inner companion ring.
+    let inner_ring_radius = (radius * 0.56).max(3.0);
+    stroke_circle(
+        target,
+        ripple.x,
+        ripple.y,
+        inner_ring_radius,
+        2.2,
+        D2D1_COLOR_F {
+            r: 0.55,
+            g: 0.95,
+            b: 1.0,
+            a: (alpha * 0.72).clamp(0.0, 1.0),
+        },
+    )?;
+    // Bright center dot.
+    let dot_radius = (radius * 0.18).max(3.0);
+    fill_circle(
+        target,
+        ripple.x,
+        ripple.y,
+        dot_radius,
+        D2D1_COLOR_F {
+            r: 0.78,
+            g: 0.97,
+            b: 1.0,
+            a: alpha,
+        },
+    )?;
     Ok(())
 }
 
@@ -612,13 +879,15 @@ unsafe fn build_cursor_geometry(
     let geometry = unsafe { factory.CreatePathGeometry() }?;
     let sink = unsafe { geometry.Open() }?;
     let tip = vector2!(tip_x, tip_y);
+    // ~34 x 48 physical-pixel arrow with the tip anchored exactly at the
+    // target point (large enough to stay clear of the OS cursor).
     let points = [
-        vector2!(tip_x, tip_y + 28.0),
-        vector2!(tip_x + 7.0, tip_y + 22.0),
-        vector2!(tip_x + 12.0, tip_y + 32.0),
-        vector2!(tip_x + 17.0, tip_y + 30.0),
-        vector2!(tip_x + 12.0, tip_y + 20.0),
-        vector2!(tip_x + 22.0, tip_y + 20.0),
+        vector2!(tip_x, tip_y + 42.0),
+        vector2!(tip_x + 11.0, tip_y + 33.0),
+        vector2!(tip_x + 17.0, tip_y + 48.0),
+        vector2!(tip_x + 26.0, tip_y + 45.0),
+        vector2!(tip_x + 19.0, tip_y + 31.0),
+        vector2!(tip_x + 34.0, tip_y + 31.0),
     ];
     unsafe {
         sink.BeginFigure(tip, D2D1_FIGURE_BEGIN_FILLED);
@@ -640,6 +909,7 @@ unsafe fn draw_cursor(
     }
     let geometry = unsafe { build_cursor_geometry(factory, cursor.x, cursor.y) }?;
 
+    // 1) Outer 10px electric cyan-blue neon halo.
     let glow_color = D2D1_COLOR_F {
         r: 0.10,
         g: 0.75,
@@ -648,12 +918,25 @@ unsafe fn draw_cursor(
     };
     let glow_brush = unsafe { target.CreateSolidColorBrush(&glow_color, None)? };
     unsafe {
-        target.DrawGeometry(&geometry, &glow_brush, 7.0, None::<&ID2D1StrokeStyle>);
+        target.DrawGeometry(&geometry, &glow_brush, 10.0, None::<&ID2D1StrokeStyle>);
     }
 
+    // 2) High-contrast deep navy outer outline.
+    let outline_color = D2D1_COLOR_F {
+        r: 0.05,
+        g: 0.10,
+        b: 0.22,
+        a: alpha,
+    };
+    let outline_brush = unsafe { target.CreateSolidColorBrush(&outline_color, None)? };
+    unsafe {
+        target.DrawGeometry(&geometry, &outline_brush, 4.5, None::<&ID2D1StrokeStyle>);
+    }
+
+    // 3) Bright electric cyan-blue body fill.
     let fill_color = D2D1_COLOR_F {
         r: 0.06,
-        g: 0.72,
+        g: 0.76,
         b: 1.0,
         a: alpha,
     };
@@ -662,15 +945,16 @@ unsafe fn draw_cursor(
         target.FillGeometry(&geometry, &fill_brush, None::<&ID2D1Brush>);
     }
 
-    let outline_color = D2D1_COLOR_F {
+    // 4) Crisp pure-white inner stroke.
+    let inner_color = D2D1_COLOR_F {
         r: 1.0,
         g: 1.0,
         b: 1.0,
         a: alpha,
     };
-    let outline_brush = unsafe { target.CreateSolidColorBrush(&outline_color, None)? };
+    let inner_brush = unsafe { target.CreateSolidColorBrush(&inner_color, None)? };
     unsafe {
-        target.DrawGeometry(&geometry, &outline_brush, 2.0, None::<&ID2D1StrokeStyle>);
+        target.DrawGeometry(&geometry, &inner_brush, 2.0, None::<&ID2D1StrokeStyle>);
     }
     Ok(())
 }
@@ -748,20 +1032,22 @@ fn setup_window(
     desktop: VirtualDesktopRect,
     state: &mut UiState,
 ) -> Result<(), WindowsError> {
-    // Security red line: never expose a capturable overlay; enforce affinity
-    // before the window can become visible.
-    unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.map_err(|error| {
-        WindowsError::Platform(format!(
-            "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed: {error}"
-        ))
-    })?;
     let surface = DibSurface::new(desktop.width, desktop.height)?;
     let target = UiState::create_render_target(&state.factory, &surface)?;
     state.render_target = Some(target);
     state.surface = Some(surface);
-    // Commit an initial transparent layered surface while hidden.
+    // 1) Commit a fully transparent 0-alpha layered surface while hidden.
     state.render_now();
+    // 2) Show without activating once the layered surface is registered.
     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    // 3) Security red line: immediately exclude from capture after the window
+    // is displayed; any failure destroys the window before surfacing an error.
+    if let Err(error) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } {
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return Err(WindowsError::Platform(format!(
+            "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed: {error}"
+        )));
+    }
     Ok(())
 }
 
@@ -1081,6 +1367,7 @@ mod tests {
     use crate::coords::{MonitorRect, PhysicalPoint};
     use crate::overlay::{
         CursorPrimitive, NoopOverlayController, OverlayColor, RipplePrimitive, TrailDotPrimitive,
+        TrailPoint,
     };
     use std::time::Duration;
 
@@ -1133,21 +1420,45 @@ mod tests {
                 radius: 2.8,
                 alpha: 0.5,
             }],
+            trail_path: vec![
+                TrailPoint {
+                    x: 108.0,
+                    y: 102.0,
+                    radius: 2.5,
+                    alpha: 0.25,
+                },
+                TrailPoint {
+                    x: 120.0,
+                    y: 110.0,
+                    radius: 5.5,
+                    alpha: 0.6,
+                },
+                TrailPoint {
+                    x: 132.0,
+                    y: 118.0,
+                    radius: 8.5,
+                    alpha: 0.92,
+                },
+            ],
         };
         draw_overlay(&factory, &target, &list).expect("draw overlay frame");
         let pixels = surface.pixels();
         assert_eq!(pixels.len(), 320 * 240 * 4);
         assert!(
-            region_has_visible_pixel(pixels, 320, 240, 94, 94, 130, 140),
+            region_has_visible_pixel(pixels, 320, 240, 94, 94, 142, 158),
             "virtual cursor arrow should produce visible premultiplied pixels"
         );
         assert!(
-            region_has_visible_pixel(pixels, 320, 240, 150, 90, 210, 150),
-            "click ripple should produce visible premultiplied pixels"
+            region_has_visible_pixel(pixels, 320, 240, 148, 88, 214, 154),
+            "double-ring click ripple should produce visible premultiplied pixels"
+        );
+        assert!(
+            region_has_visible_pixel(pixels, 320, 240, 104, 100, 138, 124),
+            "continuous trail path should produce visible premultiplied pixels"
         );
         assert!(
             region_has_visible_pixel(pixels, 320, 240, 122, 104, 138, 120),
-            "trail dot should produce visible premultiplied pixels"
+            "comet trail dots should produce visible premultiplied pixels"
         );
 
         draw_overlay(&factory, &target, &OverlayRenderList::default())

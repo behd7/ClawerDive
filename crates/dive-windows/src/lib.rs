@@ -42,7 +42,8 @@ pub fn clipboard_retry_count() -> u64 {
 pub use overlay::{
     CursorPrimitive, HighlightPrimitive, NoopOverlayController, OverlayColor, OverlayCommand,
     OverlayController, OverlayRenderList, OverlayScene, RipplePrimitive, TrailDotPrimitive,
-    MAX_HIGHLIGHTS, MAX_RIPPLES, MAX_TRAIL_DOTS, RIPPLE_END_RADIUS, RIPPLE_START_RADIUS,
+    TrailPoint, MAX_HIGHLIGHTS, MAX_RIPPLES, MAX_TRAIL_DOTS, RIPPLE_END_RADIUS,
+    RIPPLE_START_RADIUS,
 };
 pub use uia::{
     is_interactive_control_type_name, is_valid_control_snapshot, uia_control_type_name,

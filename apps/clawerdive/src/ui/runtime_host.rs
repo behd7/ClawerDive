@@ -262,7 +262,7 @@ impl LiveRuntimeFactory {
                     .copied()
                     .unwrap_or(250),
                 max_tool_rounds: config.general.max_tool_rounds,
-                cursor_glide_delay_ms: 130,
+                cursor_glide_delay_ms: 360,
             };
             let engine = match SessionEngine::start(
                 provider.as_ref() as &dyn RealtimeProvider,

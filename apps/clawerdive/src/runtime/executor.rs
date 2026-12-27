@@ -25,7 +25,7 @@ const UIA_TARGET_LOOKUP_LIMIT: usize = 150;
 const APPROX_COORD_SCALE: f64 = 1000.0;
 const MAX_SHELL_OUTPUT_CHARS: usize = 4000;
 /// Duration of one click ripple shown by the overlay.
-const CLICK_RIPPLE_DURATION_MS: u64 = 550;
+const CLICK_RIPPLE_DURATION_MS: u64 = 700;
 
 /// Output of a synchronous system tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]

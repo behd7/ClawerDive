@@ -164,7 +164,7 @@ impl Default for EngineOptions {
             include_sensitive_content: false,
             verify_delay_ms: 250,
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
-            cursor_glide_delay_ms: 140,
+            cursor_glide_delay_ms: 360,
         }
     }
 }
@@ -1867,7 +1867,14 @@ impl SessionEngine {
             OcrRunOutcome::Page(page) => {
                 let elapsed = elapsed_ms(started);
                 self.metrics.record_ocr_call(elapsed);
-                let filtered = filter_ocr_lines(&page, query, max_lines);
+                let primary = filter_ocr_lines(&page, query, max_lines);
+                let query_matched = primary.len();
+                let (filtered, fallback_all_lines) =
+                    if query.is_some() && query_matched < 3 && !page.lines.is_empty() {
+                        (filter_ocr_lines(&page, None, max_lines), true)
+                    } else {
+                        (primary, false)
+                    };
                 let (mut image_width, mut image_height) = self.current_image_dims();
                 if image_width == 0 || image_height == 0 {
                     image_width = raw.width;
@@ -1888,15 +1895,22 @@ impl SessionEngine {
                         })
                     })
                     .collect();
-                let output = json!({
+                let mut output = json!({
                     "ok": true,
                     "language": page.language,
                     "elapsed_ms": ocr_elapsed_ms(&page, elapsed),
                     "image_dims": [image_width, image_height],
                     "total_lines": page.lines.len(),
                     "returned_lines": filtered.len(),
+                    "query_matched": query_matched,
+                    "fallback_all_lines": fallback_all_lines,
                     "lines": lines,
                 });
+                if fallback_all_lines {
+                    output["hint"] = json!(
+                        "字面关键词未直接命中，已自动返回当前屏幕全部清晰文字行与坐标，请结合语义（角色名/简称/相关词）直接识别目标并调用 desktop_click。"
+                    );
+                }
                 Ok(Some((true, output, None)))
             }
         }
@@ -2649,8 +2663,8 @@ impl SessionEngine {
                 self.send_overlay(OverlayCommand::MoveCursor {
                     from,
                     to: resolved.point,
-                    duration_ms: 130,
-                    hold_ms: 1100,
+                    duration_ms: 360,
+                    hold_ms: 1300,
                 });
                 let glide_delay = self.cursor_glide_delay_ms;
                 if glide_delay > 0 {

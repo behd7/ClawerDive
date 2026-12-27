@@ -437,21 +437,21 @@ pub fn core_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "desktop_read_screen_text".to_owned(),
-            description: "使用 Windows 本地中文/英文 OCR 读取当前高清屏幕上的所有清晰文字行及其截图坐标（image_xy）；当截图上视频标题、按钮或列表小字看不清，或需要按关键词/主题查找当前页面条目时优先调用，完全离线零费用。"
+            description: "使用 Windows 本地中文/英文 OCR 读取当前高清屏幕上的所有清晰文字行及其截图坐标（image_xy）；当截图上视频标题、按钮或列表小字看不清时优先调用，完全离线零费用。按作品/主题/人物查找页面内容时请省略 query（传 {}）以读取全屏全部清晰标题，结合常识识别角色名/简称；仅在查找精确字面按钮名时传 query。"
                 .to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "可选关键词/主题过滤，只返回最相关的文字行；省略或留空返回按阅读顺序排列的全部文字行。"
+                        "description": "可选精确字面关键词过滤（仅查找精确字面按钮名时传）；按作品/主题/人物查找时请省略或留空，读取全屏全部清晰标题。"
                     },
                     "max_lines": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 150,
-                        "default": 60,
-                        "description": "最多返回的文字行数（默认 60，钳制到 1..=150）。"
+                        "maximum": 200,
+                        "default": 100,
+                        "description": "最多返回的文字行数（默认 100，钳制到 1..=200）。"
                     }
                 }
             }),
@@ -787,11 +787,11 @@ pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall,
             let query = optional_string(&map, "query")?
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty());
-            let max_lines = optional_i64(&map, "max_lines")?.unwrap_or(60);
+            let max_lines = optional_i64(&map, "max_lines")?.unwrap_or(100);
             if max_lines <= 0 {
                 return Err("`max_lines` must be positive".to_owned());
             }
-            let max_lines = usize::try_from(max_lines.min(150)).unwrap_or(150);
+            let max_lines = usize::try_from(max_lines.min(200)).unwrap_or(200);
             Ok(DesktopToolCall::DesktopReadScreenText { query, max_lines })
         }
         "discover_mcp_tools" => {
@@ -1179,7 +1179,7 @@ mod tests {
         match defaulted {
             DesktopToolCall::DesktopReadScreenText { query, max_lines } => {
                 assert_eq!(query, None);
-                assert_eq!(max_lines, 60);
+                assert_eq!(max_lines, 100);
             }
             other => panic!("unexpected call: {other:?}"),
         }
@@ -1192,7 +1192,7 @@ mod tests {
         match trimmed {
             DesktopToolCall::DesktopReadScreenText { query, max_lines } => {
                 assert_eq!(query.as_deref(), Some("天道超"));
-                assert_eq!(max_lines, 150);
+                assert_eq!(max_lines, 200);
             }
             other => panic!("unexpected call: {other:?}"),
         }
@@ -1229,7 +1229,9 @@ mod tests {
             .expect("read screen text definition");
         assert!(def.description.contains("OCR"));
         assert!(def.description.contains("image_xy"));
-        assert_eq!(def.parameters["properties"]["max_lines"]["default"], 60);
+        assert!(def.description.contains("省略 query"));
+        assert_eq!(def.parameters["properties"]["max_lines"]["default"], 100);
+        assert_eq!(def.parameters["properties"]["max_lines"]["maximum"], 200);
     }
 
     #[test]
