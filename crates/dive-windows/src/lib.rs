@@ -118,6 +118,7 @@ pub use ocr::{
     filter_ocr_lines, match_ocr_target, normalize_cjk_text, normalize_ocr_for_match,
     rank_ocr_targets, OcrImageInput, OcrImageRef, OcrLine, OcrMatchKind, OcrMatchResult,
     OcrPageResult, OcrProvider, OcrWord, DEFAULT_OCR_CONFIDENCE_THRESHOLD,
+    MAX_OCR_HINT_OVERRIDE_DISTANCE_PX,
 };
 
 #[cfg(target_os = "windows")]

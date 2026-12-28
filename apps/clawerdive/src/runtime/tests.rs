@@ -543,6 +543,7 @@ impl WindowManager for MockWindowManager {
 }
 
 struct MockGroundingProvider {
+    model_name: String,
     result: Option<GroundingResult>,
     pending: bool,
     calls: Arc<AtomicUsize>,
@@ -557,7 +558,7 @@ impl GroundingProvider for MockGroundingProvider {
     }
 
     fn model_name(&self) -> &str {
-        "mock-grounding-model"
+        &self.model_name
     }
 
     fn ground<'a>(
@@ -2369,11 +2370,20 @@ type MockGroundingHandles = (
 );
 
 fn mock_grounding(result: Option<GroundingResult>, pending: bool) -> MockGroundingHandles {
+    mock_grounding_named(result, pending, "mock-grounding-model")
+}
+
+fn mock_grounding_named(
+    result: Option<GroundingResult>,
+    pending: bool,
+    model_name: &str,
+) -> MockGroundingHandles {
     let calls = Arc::new(AtomicUsize::new(0));
     let started = Arc::new(AtomicBool::new(false));
     let contexts = Arc::new(Mutex::new(Vec::new()));
     (
         Arc::new(MockGroundingProvider {
+            model_name: model_name.to_owned(),
             result,
             pending,
             calls: Arc::clone(&calls),
@@ -2485,6 +2495,123 @@ async fn desktop_focus_window_lists_and_focuses_with_mock_manager() {
     assert_eq!(snapshot.tool.tools["desktop_focus_window"].calls, 2);
     assert_eq!(snapshot.tool.tools["desktop_focus_window"].successes, 2);
     assert_eq!(snapshot.safety.risk_l0, 2);
+}
+
+#[tokio::test]
+async fn desktop_focus_window_miss_returns_open_windows_and_launch_hint() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    if let Ok(mut state) = manager.state.lock() {
+        state.windows.push(WindowInfo {
+            hwnd: 0x101,
+            pid: 5001,
+            title: "隐藏窗口".to_owned(),
+            process_name: "hidden.exe".to_owned(),
+            bounds: monitor(),
+            is_visible: false,
+            is_minimized: false,
+            is_foreground: false,
+        });
+        state.windows.push(WindowInfo {
+            hwnd: 0x102,
+            pid: 5002,
+            title: "最小化窗口".to_owned(),
+            process_name: "minimized.exe".to_owned(),
+            bounds: monitor(),
+            is_visible: true,
+            is_minimized: true,
+            is_foreground: false,
+        });
+        state.windows.push(WindowInfo {
+            hwnd: 0x103,
+            pid: 5003,
+            title: format!("超长标题应用{}", "测".repeat(120)),
+            process_name: "long.exe".to_owned(),
+            bounds: monitor(),
+            is_visible: true,
+            is_minimized: false,
+            is_foreground: false,
+        });
+    }
+    let (executor, _tools) = make_executor_with_window_manager(
+        Vec::new(),
+        false,
+        Duration::ZERO,
+        Some(Arc::clone(&manager)),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let mut engine = start_engine_with(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "切到 Photoshop").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_focus_miss",
+                "desktop_focus_window",
+                r#"{"action":"focus","query":"Photoshop"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_focus_miss");
+        assert!(trigger);
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["code"], "window_not_found");
+        let hint = output["hint"].as_str().expect("focus miss hint");
+        assert!(hint.contains("system_open_app"));
+        assert!(hint.contains("desktop_focus_window(list)"));
+        let open_windows = output["open_windows"]
+            .as_array()
+            .expect("open_windows array");
+        assert_eq!(open_windows.len(), 2);
+        assert!(open_windows
+            .iter()
+            .any(|window| window["title"] == "QQ Main" && window["process_name"] == "QQ.exe"));
+        assert!(open_windows
+            .iter()
+            .all(|window| window["title"] != "隐藏窗口" && window["title"] != "最小化窗口"));
+        let long_title = open_windows
+            .iter()
+            .filter_map(|window| window["title"].as_str())
+            .find(|title| title.starts_with("超长标题应用"))
+            .expect("truncated long title");
+        assert!(long_title.ends_with('…'));
+        assert!(long_title.chars().count() <= 81);
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("切到 Photoshop"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.tool.tools["desktop_focus_window"].calls, 1);
+    assert_eq!(snapshot.tool.tools["desktop_focus_window"].failures, 1);
+    engine.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -4628,7 +4755,7 @@ async fn repeated_identical_clicks_attach_stagnation_hint() {
 
     let server = tokio::spawn(async move {
         expect_send_text(&mut cmd_rx, "连续点击保存").await;
-        for index in 1..=3 {
+        for index in 1..=2 {
             send_event(
                 &event_tx,
                 function_call_done(
@@ -4646,12 +4773,15 @@ async fn repeated_identical_clicks_attach_stagnation_hint() {
             assert_eq!(output["ok"], true);
             assert_eq!(output["x"], 140);
             assert_eq!(output["y"], 215);
-            if index < 3 {
+            if index < 2 {
                 assert!(output.get("hint").is_none());
             } else {
-                let hint = output["hint"].as_str().expect("third click hint");
-                assert!(hint.contains("连续 3 次"));
-                assert!(hint.contains("target"));
+                let hint = output["hint"].as_str().expect("second click hint");
+                assert!(hint.contains("连续 2 次"));
+                assert!(hint.contains("double_left"));
+                assert!(hint.contains("Enter"));
+                assert!(hint.contains("Esc"));
+                assert!(hint.contains("image_xy"));
             }
         }
 
@@ -4703,7 +4833,6 @@ async fn repeated_identical_clicks_attach_stagnation_hint() {
     assert_eq!(
         tools.input_calls.lock().expect("input calls").as_slice(),
         &[
-            "click:140,215,Left".to_owned(),
             "click:140,215,Left".to_owned(),
             "click:140,215,Left".to_owned(),
             "click:140,215,Left".to_owned()
@@ -5847,6 +5976,213 @@ fn home_ocr_page() -> OcrPageResult {
         ],
         elapsed_ms: 22.0,
     }
+}
+
+#[tokio::test]
+async fn same_model_grounding_is_skipped_with_image_xy_but_used_without_it() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let (grounding, grounding_calls, _started, _contexts) = mock_grounding_named(
+        Some(grounding_result(500.0, 500.0, None)),
+        false,
+        "mock-model",
+    );
+    let (high_res, _high_res_calls) = mock_high_res();
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            grounding: Some(grounding),
+            high_res_frame: Some(high_res),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server_grounding_calls = Arc::clone(&grounding_calls);
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "同模型定位").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_same_model_with_hint",
+                "desktop_click",
+                r#"{"target":"未命中按钮","image_xy":[400,250]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_same_model_with_hint");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["x"], 400);
+        assert_eq!(output["y"], 250);
+        assert_eq!(
+            server_grounding_calls.load(Ordering::SeqCst),
+            0,
+            "same-model grounding must be skipped when image_xy is provided"
+        );
+
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_same_model_no_hint",
+                "desktop_click",
+                r#"{"target":"未命中按钮"}"#,
+                Some("resp_2"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_2")).await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_same_model_no_hint");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["x"], 960);
+        assert_eq!(output["y"], 540);
+        assert_eq!(
+            server_grounding_calls.load(Ordering::SeqCst),
+            1,
+            "same-model grounding must still run when image_xy is omitted"
+        );
+        send_event(&event_tx, response_done("resp_3")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("同模型定位"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(grounding_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        tools.input_calls.lock().expect("input calls").as_slice(),
+        &[
+            "click:400,250,Left".to_owned(),
+            "click:960,540,Left".to_owned()
+        ]
+    );
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.localization_uia.grounding_l2, 1);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn l1_5_ocr_match_more_than_220px_from_image_xy_is_rejected() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let (high_res, _high_res_calls) = mock_high_res_with_raw(raw_bgra_frame(640, 400));
+    let page = OcrPageResult {
+        language: "zh-Hans-CN".to_owned(),
+        lines: vec![OcrLine {
+            text: "保存".to_owned(),
+            words: vec![OcrWord {
+                text: "保存".to_owned(),
+                bounds: MonitorRect {
+                    origin_x: 680,
+                    origin_y: 280,
+                    width: 80,
+                    height: 40,
+                },
+            }],
+            bounds: MonitorRect {
+                origin_x: 680,
+                origin_y: 280,
+                width: 80,
+                height: 40,
+            },
+        }],
+        elapsed_ms: 12.0,
+    };
+    let (ocr, ocr_calls) = mock_ocr(page);
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            high_res_frame: Some(high_res),
+            ocr: Some(ocr),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "点击远处保存").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_far_ocr",
+                "desktop_click",
+                r#"{"target":"保存","image_xy":[400,300]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_far_ocr");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["x"], 400);
+        assert_eq!(output["y"], 300);
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("点击远处保存"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        tools.input_calls.lock().expect("input calls").as_slice(),
+        &["click:400,300,Left".to_owned()]
+    );
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.localization_uia.ocr_calls, 1);
+    assert_eq!(snapshot.localization_uia.ocr_l15, 0);
+    engine.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]

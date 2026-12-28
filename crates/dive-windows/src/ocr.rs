@@ -15,6 +15,21 @@ use crate::error::WindowsError;
 /// Default confidence threshold for auto-accepting an OCR (L1.5) match.
 pub const DEFAULT_OCR_CONFIDENCE_THRESHOLD: f32 = 0.78;
 
+/// Distance (physical px) within which a candidate OCR match near the model's
+/// `approx_hint` receives a strong spatial ranking bonus and beyond which
+/// candidates have their reported confidence decayed below
+/// [`DEFAULT_OCR_CONFIDENCE_THRESHOLD`], so a distant duplicate label can never
+/// hijack the hinted click target.
+pub const MAX_OCR_HINT_OVERRIDE_DISTANCE_PX: f64 = 220.0;
+/// Strong ranking bonus added to candidates within
+/// [`MAX_OCR_HINT_OVERRIDE_DISTANCE_PX`] of the hint (linear falloff to `0` at
+/// the radius boundary).
+const MAX_OCR_HINT_NEAR_BONUS: f32 = 0.20;
+/// Output-confidence cap for candidates farther than
+/// [`MAX_OCR_HINT_OVERRIDE_DISTANCE_PX`] from the hint; strictly below
+/// `DEFAULT_OCR_CONFIDENCE_THRESHOLD` so they are never auto-accepted.
+const MAX_OCR_HINT_FAR_CONFIDENCE: f32 = 0.72;
+
 /// Maximum number of `char`s per side scanned by the fuzzy missing-glyph
 /// matcher (keeps the DP table bounded for very long OCR lines).
 const FUZZY_MAX_CHARS: usize = 128;
@@ -562,26 +577,48 @@ fn fuzzy_match_candidate(
     })
 }
 
-fn spatial_bonus(point: PhysicalPoint, hint: Option<PhysicalPoint>) -> f32 {
-    let Some(hint) = hint else {
-        return 0.0;
+/// Apply `approx_hint` to one candidate's base `confidence`.
+///
+/// Returns `(rank_score, output_confidence)`:
+/// * without a hint: both equal `confidence` (all legacy scores unchanged);
+/// * within [`MAX_OCR_HINT_OVERRIDE_DISTANCE_PX`]: the rank score gets up to
+///   [`MAX_OCR_HINT_NEAR_BONUS`] (linear falloff to `0` at the radius
+///   boundary) while the reported confidence stays unchanged;
+/// * beyond the radius: both the rank score and the reported confidence are
+///   capped at [`MAX_OCR_HINT_FAR_CONFIDENCE`] (strictly below the auto-accept
+///   threshold) so a distant exact label can never override the hinted target.
+fn apply_spatial_hint(
+    point: PhysicalPoint,
+    confidence: f32,
+    approx_hint: Option<PhysicalPoint>,
+) -> (f32, f32) {
+    let Some(hint) = approx_hint else {
+        return (confidence, confidence);
     };
     let distance = point_distance(point, hint);
     if !distance.is_finite() {
-        return 0.0;
+        return (confidence, confidence);
     }
-    const MAX_HINT_DISTANCE: f64 = 800.0;
-    const MAX_HINT_BONUS: f32 = 0.06;
-    let closeness = (1.0 - distance / MAX_HINT_DISTANCE).clamp(0.0, 1.0) as f32;
-    MAX_HINT_BONUS * closeness
+    if distance <= MAX_OCR_HINT_OVERRIDE_DISTANCE_PX {
+        let closeness = (1.0 - distance / MAX_OCR_HINT_OVERRIDE_DISTANCE_PX).clamp(0.0, 1.0) as f32;
+        let rank = confidence + MAX_OCR_HINT_NEAR_BONUS * closeness;
+        (rank, confidence)
+    } else {
+        let decayed = confidence.min(MAX_OCR_HINT_FAR_CONFIDENCE);
+        (decayed, decayed)
+    }
 }
 
 /// Rank every candidate OCR match for `query`, best first.
 ///
-/// Ranking uses the match confidence plus a small spatial bonus (up to `0.06`)
-/// when `approx_hint` (for example the model's `image_xy`/`approx_xy` mapped
-/// to physical pixels) is closer to a candidate, so duplicate labels such as
-/// two "打开" buttons resolve to the one nearest the hint.
+/// Without `approx_hint` the order is purely by match confidence (ties keep
+/// the earlier line). With `approx_hint` (for example the model's
+/// `image_xy`/`approx_xy` mapped to physical pixels): candidates within
+/// [`MAX_OCR_HINT_OVERRIDE_DISTANCE_PX`] receive a strong spatial ranking
+/// bonus (up to [`MAX_OCR_HINT_NEAR_BONUS`]), while candidates beyond that
+/// radius have their reported `confidence` capped below
+/// [`DEFAULT_OCR_CONFIDENCE_THRESHOLD`] so duplicate labels resolve to the one
+/// nearest the hint and distant labels can never hijack the click.
 pub fn rank_ocr_targets(
     page: &OcrPageResult,
     query: &str,
@@ -602,7 +639,7 @@ pub fn rank_ocr_targets(
             continue;
         };
         let point = rect_center(candidate.bounds);
-        let rank = candidate.confidence + spatial_bonus(point, approx_hint);
+        let (rank, confidence) = apply_spatial_hint(point, candidate.confidence, approx_hint);
         ranked.push((
             rank,
             OcrMatchResult {
@@ -610,7 +647,7 @@ pub fn rank_ocr_targets(
                 matched_text: candidate.matched_text,
                 point,
                 bounds: candidate.bounds,
-                confidence: candidate.confidence,
+                confidence,
                 kind: candidate.kind,
             },
         ));
@@ -1026,10 +1063,11 @@ mod tests {
         assert!(outside.confidence < DEFAULT_OCR_CONFIDENCE_THRESHOLD);
         assert!((0.72..0.76).contains(&outside.confidence));
 
-        // No hint / far hint: stays in 0.72..0.76, below the acceptance threshold.
+        // No hint: stays in 0.72..0.76, below the acceptance threshold.
         let no_hint = match_ocr_target(&ocr_page, "天道超教学", None).expect("unhinted candidate");
         assert!(no_hint.confidence < DEFAULT_OCR_CONFIDENCE_THRESHOLD);
         assert!((0.72..0.76).contains(&no_hint.confidence));
+        // Far hint (> 220px): the far-distance decay caps confidence at <= 0.72.
         let far_hint = match_ocr_target(
             &ocr_page,
             "天道超教学",
@@ -1037,7 +1075,7 @@ mod tests {
         )
         .expect("far-hint candidate");
         assert!(far_hint.confidence < DEFAULT_OCR_CONFIDENCE_THRESHOLD);
-        assert!((0.72..0.76).contains(&far_hint.confidence));
+        assert!(far_hint.confidence <= 0.72);
 
         // 4-char query missing one char (ratio 3/4 = 0.75): only a near hint passes.
         let close_line = rect(600, 100, 120, 36);
@@ -1122,5 +1160,99 @@ mod tests {
         assert_eq!(ranked[0].line_index, 1);
         assert!(ranked[0].confidence >= DEFAULT_OCR_CONFIDENCE_THRESHOLD);
         assert!(ranked[1].confidence < DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+    }
+
+    #[test]
+    fn real_qq_scene_near_fuzzy_line_beats_far_exact_label() {
+        // Real QQ case: query "柏码闲聊群" is an Exact OCR hit ~318px away (chat
+        // history group), while the intended row lost its leading "柏" and sits
+        // only ~20px from the model's image_xy-derived approx_hint.
+        let near_fuzzy = rect(638, 480, 320, 44); // center (798, 502)
+        let far_exact = rect(686, 814, 120, 32); // center (746, 830)
+        let ocr_page = page(vec![
+            line("码闲聊群（1 542 人）", Vec::new(), near_fuzzy),
+            line("柏码闲聊群", Vec::new(), far_exact),
+        ]);
+        let hint = PhysicalPoint { x: 810, y: 518 };
+        assert_eq!(rect_center(near_fuzzy), PhysicalPoint { x: 798, y: 502 });
+        assert_eq!(rect_center(far_exact), PhysicalPoint { x: 746, y: 830 });
+        assert!(point_distance(rect_center(near_fuzzy), hint) <= 21.0);
+        assert!(point_distance(rect_center(far_exact), hint) > 220.0);
+
+        let matched = match_ocr_target(&ocr_page, "柏码闲聊群", Some(hint)).expect("match");
+        assert_eq!(matched.line_index, 0);
+        assert_eq!(matched.kind, OcrMatchKind::TokenOverlap);
+        assert_eq!(matched.point, PhysicalPoint { x: 798, y: 502 });
+        assert!(matched.confidence >= DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+        assert!((0.83..0.86).contains(&matched.confidence));
+        assert!(matched.matched_text.contains("码闲聊群"));
+
+        let ranked = rank_ocr_targets(&ocr_page, "柏码闲聊群", Some(hint));
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].line_index, 0);
+        assert!(ranked[0].confidence >= DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+        // The 318px-away Exact label is reported but decayed below acceptance.
+        assert_eq!(ranked[1].line_index, 1);
+        assert_eq!(ranked[1].kind, OcrMatchKind::Exact);
+        assert_eq!(ranked[1].confidence, 0.72);
+        assert!(ranked[1].confidence < DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+    }
+
+    #[test]
+    fn far_exact_label_beyond_override_distance_is_never_auto_accepted() {
+        let far_exact = rect(686, 814, 120, 32); // center (746, 830)
+        let ocr_page = page(vec![line("柏码闲聊群", Vec::new(), far_exact)]);
+        let hint = PhysicalPoint { x: 810, y: 518 };
+
+        let matched = match_ocr_target(&ocr_page, "柏码闲聊群", Some(hint)).expect("candidate");
+        assert_eq!(matched.line_index, 0);
+        assert_eq!(matched.kind, OcrMatchKind::Exact);
+        assert_eq!(matched.point, PhysicalPoint { x: 746, y: 830 });
+        assert!(matched.confidence <= 0.72);
+        assert!(matched.confidence < DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+
+        // Radius boundary: exactly 220px keeps full confidence, 221px is decayed.
+        let button = rect(50, 80, 120, 40); // center (110, 100)
+        let boundary_page = page(vec![line("打开", Vec::new(), button)]);
+        let at_radius = match_ocr_target(
+            &boundary_page,
+            "打开",
+            Some(PhysicalPoint { x: 330, y: 100 }),
+        )
+        .expect("at radius");
+        assert_eq!(at_radius.kind, OcrMatchKind::Exact);
+        assert_eq!(at_radius.confidence, 0.95);
+        let beyond_radius = match_ocr_target(
+            &boundary_page,
+            "打开",
+            Some(PhysicalPoint { x: 331, y: 100 }),
+        )
+        .expect("beyond radius");
+        assert!(beyond_radius.confidence <= 0.72);
+        assert!(beyond_radius.confidence < DEFAULT_OCR_CONFIDENCE_THRESHOLD);
+    }
+
+    #[test]
+    fn without_hint_far_exact_label_still_wins_with_legacy_scores() {
+        let near_fuzzy = rect(638, 480, 320, 44); // center (798, 502)
+        let far_exact = rect(686, 814, 120, 32); // center (746, 830)
+        let ocr_page = page(vec![
+            line("码闲聊群（1 542 人）", Vec::new(), near_fuzzy),
+            line("柏码闲聊群", Vec::new(), far_exact),
+        ]);
+
+        let matched = match_ocr_target(&ocr_page, "柏码闲聊群", None).expect("match");
+        assert_eq!(matched.line_index, 1);
+        assert_eq!(matched.kind, OcrMatchKind::Exact);
+        assert_eq!(matched.confidence, 0.95);
+        assert_eq!(matched.point, PhysicalPoint { x: 746, y: 830 });
+
+        let ranked = rank_ocr_targets(&ocr_page, "柏码闲聊群", None);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].line_index, 1);
+        assert_eq!(ranked[0].confidence, 0.95);
+        // Near fuzzy line keeps its unhinted moderate score (0.72..0.76).
+        assert_eq!(ranked[1].line_index, 0);
+        assert!((0.72..0.76).contains(&ranked[1].confidence));
     }
 }

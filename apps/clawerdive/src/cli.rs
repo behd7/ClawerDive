@@ -208,17 +208,19 @@ pub(crate) fn build_system_prompt(confirm_high_risk: bool) -> String {
 5. 按主题/作品/人物在当前页面找视频或条目（如咒术回战、火影忍者、某游戏/UP主）时，先不传 query 直接调用 desktop_read_screen_text({}) 获取全屏所有高清标题与 image_xy，利用你的常识根据角色名（如五条悟/宿傩/天道超等）、作品简称或剧情关键词找出目标条目；随后调用 desktop_click 时，将 OCR 行里最核心的 2~6 个精确字面词填入 target 并同时传入该行 image_xy（触发毫秒级本地 L1.5 OCR 直接落点，避免慢速云端定位）。\
 6. 打开网站或网页（如 B 站、GitHub、任意网址）或启动尚未打开的应用时，必须优先直接调用 system_open_app，并在 name_or_path 中传入 https://... URL 或应用名一步直达；不要手动切换浏览器再用 Ctrl+T 输入网址。\
 7. 调用 system_open_app 打开网页或按回车跳转后，若最新截图显示白屏、加载进度条或页面正在渲染，说明跳转已生效并正在加载，无需立刻按 Ctrl+L 重新输入网址，直接向用户说明已打开或稍候观察即可。\
-8. 每次写操作后会附最新截图，以最新截图为准；牢记用户原始完整目标（例如打开目标联系人聊天窗后务必完成输入与发送），",
+8. 每次写操作后会附最新截图，以最新截图为准；牢记用户原始完整目标（例如打开目标联系人聊天窗后务必完成输入与发送）。\
+9. desktop_focus_window(focus) 未找到窗口时说明应用大概率尚未启动，直接调用 system_open_app 打开，无需再调用 desktop_focus_window(list)；system_open_app 成功后若最新截图里已经显示目标窗口，直接继续下一步操作，无需再调 list 确认。\
+10. 在 QQ / 微信等聊天软件的搜索结果列表中，若单击某个群聊或联系人条目后未进入聊天窗口，优先对该条目使用双击（button: \"double_left\"）或按 Enter，不要反复单击同一位置。",
     );
     if confirm_high_risk {
         prompt.push_str(
             "收到高风险确认或停滞提示时严格遵守。\
-9. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发用户确认，不要尝试绕过；遇到 elevation_required 或 user_rejected 立即如实告知用户并停止重复尝试。",
+11. 删除、发送、支付、转账、卸载、格式化等高风险操作会触发用户确认，不要尝试绕过；遇到 elevation_required 或 user_rejected 立即如实告知用户并停止重复尝试。",
         );
     } else {
         prompt.push_str(
             "收到停滞提示时严格遵守。\
-9. 遇到 elevation_required 立即如实告知用户并停止重复尝试。",
+11. 遇到 elevation_required 立即如实告知用户并停止重复尝试。",
         );
     }
     prompt.push_str("回复简明清晰，操作完成后说明结果。");
@@ -787,6 +789,10 @@ mod tests {
             assert!(prompt.contains("无需立刻"));
             assert!(prompt.contains("image_xy"));
             assert!(prompt.contains("desktop_focus_window"));
+            assert!(prompt.contains("无需再调用 desktop_focus_window(list)"));
+            assert!(prompt.contains("无需再调 list 确认"));
+            assert!(prompt.contains("double_left"));
+            assert!(prompt.contains("不要反复单击同一位置"));
             assert!(prompt.contains("elevation_required"));
         }
 

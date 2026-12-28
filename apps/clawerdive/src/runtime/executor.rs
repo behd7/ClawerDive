@@ -392,7 +392,15 @@ impl DesktopToolExecutor {
             )
             .await;
         let (success, output) = match result {
-            Ok(value) => (true, value),
+            Ok(value) => {
+                let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                if !ok {
+                    if let Some(code) = value.get("code").and_then(Value::as_str) {
+                        trace.error_code = Some(code.to_owned());
+                    }
+                }
+                (ok, value)
+            }
             Err((mut code, message)) => {
                 if call.tool_name() == "system_shell" && message.contains("timed out") {
                     code = "shell_timeout".to_owned();
@@ -667,12 +675,38 @@ impl DesktopToolExecutor {
                             json!({"ok": true, "windows": items})
                         }),
                         WindowFocusAction::Focus => {
-                            let window = if let Some(handle) = hwnd {
-                                manager.focus_window(handle)?
+                            let focus_result = if let Some(handle) = hwnd {
+                                manager.focus_window(handle)
                             } else {
-                                manager.focus_by_query(query.as_deref().unwrap_or(""))?
+                                manager.focus_by_query(query.as_deref().unwrap_or(""))
                             };
-                            Ok(json!({"ok": true, "window": window_info_to_json(&window)}))
+                            match focus_result {
+                                Ok(window) => {
+                                    Ok(json!({"ok": true, "window": window_info_to_json(&window)}))
+                                }
+                                Err(error) => {
+                                    let query_miss = hwnd.is_none()
+                                        && query
+                                            .as_deref()
+                                            .is_some_and(|value| !value.trim().is_empty())
+                                        && matches!(error, WindowsError::InvalidInput(_));
+                                    if query_miss {
+                                        let open_windows = summarize_open_windows(manager.as_ref());
+                                        Ok(json!({
+                                            "ok": false,
+                                            "code": "window_not_found",
+                                            "message": format!(
+                                                "no matching window found for `{}`",
+                                                query.as_deref().unwrap_or("")
+                                            ),
+                                            "open_windows": open_windows,
+                                            "hint": "未找到匹配窗口，说明该应用大概率尚未启动；请直接调用 system_open_app 打开，无需再调用 desktop_focus_window(list)。",
+                                        }))
+                                    } else {
+                                        Err(error)
+                                    }
+                                }
+                            }
                         }
                     }
                 })
@@ -965,6 +999,41 @@ pub fn find_matching_control_point(
     } else {
         None
     }
+}
+
+const OPEN_WINDOWS_SUMMARY_LIMIT: usize = 12;
+const OPEN_WINDOW_TITLE_MAX_CHARS: usize = 80;
+
+fn compact_window_title(title: &str) -> String {
+    let normalized = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let prefix: String = chars.by_ref().take(OPEN_WINDOW_TITLE_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn summarize_open_windows(manager: &dyn WindowManager) -> Vec<Value> {
+    manager
+        .list_windows()
+        .map(|windows| {
+            windows
+                .into_iter()
+                .filter(|window| {
+                    window.is_visible && !window.is_minimized && !window.title.trim().is_empty()
+                })
+                .take(OPEN_WINDOWS_SUMMARY_LIMIT)
+                .map(|window| {
+                    json!({
+                        "title": compact_window_title(&window.title),
+                        "process_name": window.process_name,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn window_info_to_json(window: &WindowInfo) -> Value {

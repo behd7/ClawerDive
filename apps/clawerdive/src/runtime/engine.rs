@@ -258,6 +258,10 @@ struct LocalizationFailure {
     uia_trace: Option<UiaLocalizationTrace>,
 }
 
+/// Maximum distance between a provided `image_xy` hint and an L1.5 OCR
+/// match before the OCR override is rejected to prevent cross-screen clicks.
+const OCR_L15_MAX_HINT_DISTANCE_PX: f64 = 220.0;
+
 #[derive(Debug, Clone, Default)]
 struct CallLocalization {
     resolved: Option<ResolvedTarget>,
@@ -309,6 +313,7 @@ pub struct SessionEngine {
     telemetry: Option<Arc<TelemetryWriter>>,
     session_id: SessionId,
     model_name: String,
+    realtime_model_name: String,
     session_started: Instant,
     turn_ids: TurnIdGenerator,
     state_entered_at: Instant,
@@ -364,6 +369,7 @@ impl SessionEngine {
             .unwrap_or_else(|| Arc::new(MetricsRegistry::new()));
         let session_id = SessionId::generate();
         let model_name = provider.model_name().to_owned();
+        let realtime_model_name = provider.model_name().to_owned();
         let telemetry = deps.telemetry;
         let redactor = deps
             .redactor
@@ -416,6 +422,7 @@ impl SessionEngine {
             telemetry,
             session_id,
             model_name,
+            realtime_model_name,
             session_started: Instant::now(),
             turn_ids: TurnIdGenerator::new(),
             state_entered_at: Instant::now(),
@@ -2007,6 +2014,19 @@ impl SessionEngine {
                 });
                 if let Some(matched) = match_ocr_target(&page, target, approx_hint) {
                     if matched.confidence >= DEFAULT_OCR_CONFIDENCE_THRESHOLD {
+                        if let Some(hint) = image_point {
+                            let dx = f64::from(matched.point.x) - f64::from(hint.x);
+                            let dy = f64::from(matched.point.y) - f64::from(hint.y);
+                            let distance = (dx * dx + dy * dy).sqrt();
+                            if distance > OCR_L15_MAX_HINT_DISTANCE_PX {
+                                tracing::debug!(
+                                    target = %target,
+                                    distance_px = distance,
+                                    "rejecting distant L1.5 OCR match; keeping image_xy hint"
+                                );
+                                return Ok(None);
+                            }
+                        }
                         if let Ok(point) = clamp_point_to_monitor(matched.point, monitor) {
                             return Ok(Some(LocalizationPlan::Proceed(Some(ResolvedTarget {
                                 point,
@@ -2490,6 +2510,20 @@ impl SessionEngine {
             tracing::debug!(target = %target, "no grounding provider configured; using fallback");
             return Ok(self.fallback_after_grounding(target, approx_xy, image_point, trace));
         };
+        if image_point.is_some()
+            && !self.realtime_model_name.trim().is_empty()
+            && grounding
+                .model_name()
+                .trim()
+                .eq_ignore_ascii_case(self.realtime_model_name.trim())
+        {
+            tracing::debug!(
+                target = %target,
+                model = %grounding.model_name(),
+                "skipping redundant same-model L2 grounding because image_xy was already provided"
+            );
+            return Ok(self.fallback_after_grounding(target, approx_xy, image_point, trace));
+        }
         self.transition_to(SessionState::Grounding)?;
         if let Some(signals) = &self.capture_signals {
             signals.force_high_res.store(true, Ordering::Release);
@@ -2783,40 +2817,20 @@ impl SessionEngine {
                     (Some(x), Some(y)) => {
                         if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) {
                             self.recent_click_points.push((x, y));
-                            if self.recent_click_points.len() > 3 {
-                                let overflow = self.recent_click_points.len() - 3;
+                            if self.recent_click_points.len() > 2 {
+                                let overflow = self.recent_click_points.len() - 2;
                                 self.recent_click_points.drain(..overflow);
                             }
-                            if self.recent_click_points.len() == 3 {
-                                let min_x = self
-                                    .recent_click_points
-                                    .iter()
-                                    .map(|p| p.0)
-                                    .min()
-                                    .unwrap_or(x);
-                                let max_x = self
-                                    .recent_click_points
-                                    .iter()
-                                    .map(|p| p.0)
-                                    .max()
-                                    .unwrap_or(x);
-                                let min_y = self
-                                    .recent_click_points
-                                    .iter()
-                                    .map(|p| p.1)
-                                    .min()
-                                    .unwrap_or(y);
-                                let max_y = self
-                                    .recent_click_points
-                                    .iter()
-                                    .map(|p| p.1)
-                                    .max()
-                                    .unwrap_or(y);
-                                if max_x - min_x <= 24 && max_y - min_y <= 24 {
+                            if self.recent_click_points.len() >= 2 {
+                                let sample =
+                                    &self.recent_click_points[self.recent_click_points.len() - 2..];
+                                let (x1, y1) = sample[0];
+                                let (x2, y2) = sample[1];
+                                if x1.abs_diff(x2) <= 24 && y1.abs_diff(y2) <= 24 {
                                     if let Some(object) = output_value.as_object_mut() {
                                         object.insert(
                                             "hint".to_owned(),
-                                            json!("你已连续 3 次点击几乎相同位置，请勿继续盲点：优先改传 target 语义定位或使用快捷键（如 Ctrl+F 搜索），若界面无响应请直接向用户说明情况。"),
+                                            json!("你已连续 2 次点击几乎相同位置，请勿继续重复单击：聊天/搜索列表条目请改用双击（button: \"double_left\"）或按 Enter；若误入搜索弹窗请按 Esc 返回；或改用更精确的 image_xy/目标，仍无响应请向用户说明情况。"),
                                         );
                                     }
                                 }
