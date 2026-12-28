@@ -21,7 +21,7 @@ use crate::ui::bridge::{
     preview_launch_config, MockUiBackend, UiCommand, UiLaunchConfig, UiUpdate,
 };
 use crate::ui::capsule::{
-    desired_height, show_capsule_with_before_submit, CapsuleUiOutcome, UiAppState,
+    desired_height, show_capsule_with_before_action, CapsuleUiOutcome, UiAppState,
 };
 use crate::ui::fonts::configure_cjk_fonts;
 use crate::ui::hotkey::GlobalHotkeyHandle;
@@ -294,10 +294,12 @@ impl eframe::App for DesktopUiApp {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 panel.show(ui, |ui| {
-                    capsule_outcome =
-                        show_capsule_with_before_submit(&mut self.state, ui, &self.cmd_tx, || {
-                            restore_external_focus_hwnd(restore_hwnd, "submit")
-                        });
+                    capsule_outcome = show_capsule_with_before_action(
+                        &mut self.state,
+                        ui,
+                        &self.cmd_tx,
+                        |reason| restore_external_focus_hwnd(restore_hwnd, reason),
+                    );
                 });
             });
         if capsule_outcome.hidden {

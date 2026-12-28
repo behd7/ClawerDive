@@ -345,6 +345,13 @@ privacy_window_patterns = ["(?i)1password", "(?i)bitwarden", "(?i)keepass"]
 - [ ] 主人实机验收：脱离终端默认 `--run-ui` / 独立 `.exe` 常驻空闲内存 < 40MB、真实多 Provider 切换与 MCP 挂载、Overlay/DPI/托盘/热键交互体验实测（离线单测与 Release 构建已覆盖）
 - **验收标准**：脱离终端独立运行 `.exe`，常驻空闲内存 < 40MB；支持 UI 内切换模型与挂载外部 MCP Server。
 
+### Phase 4A：GUI 优先多步批执行、任务规划板与优雅续跑（已完成离线总装）
+- [x] `desktop_scroll` 补齐 `image_xy` 直传定位，复用 L1/L1.5/同模型跳过冗余 L2 链路
+- [x] 新增第 12 个核心工具 `desktop_batch`（1~10 步可见 GUI 键鼠批执行，批内 180ms 滑行 + 120ms 可中断步间延迟，逐步急停/隐私、安全门控、前台漂移熔断、Fail-Fast 与整批统一 1 次验证帧）
+- [x] 新增第 13 个核心工具 `task_update_plan` 轻量规划板（1~8 步），通过 `NextRequestOptions.observation_note` 注入紧凑进度，不改静态 System Prompt 保护 KV Cache
+- [x] 动态思考与决策轮次预算：`should_enable_initial_thinking` 仅复杂长任务首轮/批熔断/停滞/连续失败/继续执行时一次性 `thinking=enabled`；按 `response_id` 统计决策轮次，剩余 ≤3 轮预警，触顶后发 `disable_tools=true` 收尾总结并发布 `TurnBudgetReached`
+- [x] 胶囊桌面 UI 新增「继续执行」按钮与任务进度行、`ContinueTask` 续跑入口，保留任务规划板并清空预算状态；`config.example.toml` 默认示例更新为 `max_tool_rounds = 25`
+
 ### Phase 4：全双工语音打磨与 Guide 模式（后续演进）
 - [ ] 集成回声消除（WebRTC AEC）与本地 Silero VAD，实现外放扬声器场景下的自然插话打断
 - [ ] 完善长连接自动续传（Session Rollover）与 Token/费用实时统计面板

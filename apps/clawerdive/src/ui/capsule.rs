@@ -111,6 +111,8 @@ pub struct CapsuleUiOutcome {
     pub submitted: bool,
     /// The user clicked the hide-to-tray button.
     pub hidden: bool,
+    /// The user clicked the continue-task button and ContinueTask was queued.
+    pub continued: bool,
 }
 
 /// Last tool activity displayed in the compact capsule.
@@ -158,6 +160,8 @@ pub struct UiAppState {
     pub hotkey_status: String,
     pub hotkey_registered: bool,
     pub settings: SettingsState,
+    pub task_plan_summary: Option<String>,
+    pub turn_budget_reached: Option<(usize, usize)>,
 }
 
 impl UiAppState {
@@ -191,6 +195,8 @@ impl UiAppState {
             hotkey_status: "未注册".to_owned(),
             hotkey_registered: false,
             settings,
+            task_plan_summary: None,
+            turn_budget_reached: None,
         }
     }
 
@@ -230,6 +236,17 @@ impl UiAppState {
                 }
                 if state == SessionState::Listening {
                     self.input_error = None;
+                }
+                if matches!(
+                    state,
+                    SessionState::Thinking
+                        | SessionState::ToolRouting
+                        | SessionState::Grounding
+                        | SessionState::Confirming
+                        | SessionState::Acting
+                        | SessionState::Verifying
+                ) {
+                    self.turn_budget_reached = None;
                 }
                 if matches!(
                     state,
@@ -310,7 +327,18 @@ impl UiAppState {
                 if !grounding.trim().is_empty() {
                     self.active_grounding = grounding.clone();
                 }
+                self.turn_budget_reached = None;
+                self.task_plan_summary = None;
                 self.settings.apply_provider_switched(&realtime, &grounding);
+            }
+            UiUpdate::TaskPlanUpdated(summary) => {
+                self.task_plan_summary = summary;
+            }
+            UiUpdate::TurnBudgetReached {
+                completed_rounds,
+                max_rounds,
+            } => {
+                self.turn_budget_reached = Some((completed_rounds, max_rounds));
             }
         }
     }
@@ -337,6 +365,7 @@ impl UiAppState {
             Ok(()) => {
                 self.input_text.clear();
                 self.input_error = None;
+                self.turn_budget_reached = None;
                 true
             }
             Err(error) => {
@@ -352,6 +381,27 @@ impl UiAppState {
             Ok(()) => {
                 self.state = SessionState::Aborted;
                 self.pending_confirmation = None;
+                self.input_error = None;
+                self.turn_budget_reached = None;
+                true
+            }
+            Err(error) => {
+                self.error_banner = Some(error);
+                false
+            }
+        }
+    }
+
+    /// Click the compact "继续执行" button after a graceful round-budget
+    /// wrap-up: clears the budget banner and queues `UiCommand::ContinueTask`.
+    pub fn continue_current_task(&mut self, cmd_tx: &SyncSender<UiCommand>) -> bool {
+        if self.is_busy() {
+            self.input_error = Some("正在执行中，请稍候或先点击“停止”".to_owned());
+            return false;
+        }
+        match send_ui_command(cmd_tx, UiCommand::ContinueTask) {
+            Ok(()) => {
+                self.turn_budget_reached = None;
                 self.input_error = None;
                 true
             }
@@ -451,6 +501,15 @@ pub fn desired_height(app: &UiAppState) -> f32 {
             34.0
         };
     }
+    if app.task_plan_summary.is_some() {
+        height += 20.0;
+    }
+    if app.turn_budget_reached.is_some()
+        && app.state == SessionState::Listening
+        && app.pending_confirmation.is_none()
+    {
+        height += 30.0;
+    }
     if app.show_settings {
         height += 462.0;
     }
@@ -476,6 +535,19 @@ pub fn show_capsule_with_before_submit<F: FnMut()>(
     cmd_tx: &SyncSender<UiCommand>,
     mut before_submit: F,
 ) -> CapsuleUiOutcome {
+    show_capsule_with_before_action(app, ui, cmd_tx, move |_reason| before_submit())
+}
+
+/// Reason-aware variant of [`show_capsule_with_before_submit`]. The callback
+/// runs strictly before either `SubmitText` (`"submit"`) or `ContinueTask`
+/// (`"continue"`) is enqueued, so foreground restoration happens once with the
+/// matching reason before the runtime can observe the command.
+pub fn show_capsule_with_before_action<F: FnMut(&'static str)>(
+    app: &mut UiAppState,
+    ui: &mut egui::Ui,
+    cmd_tx: &SyncSender<UiCommand>,
+    mut before_submit: F,
+) -> CapsuleUiOutcome {
     // Draggable top grip.
     let (grip_rect, grip_response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 5.0),
@@ -494,6 +566,8 @@ pub fn show_capsule_with_before_submit<F: FnMut()>(
     let mut submit_now = false;
     let mut submitted = false;
     let mut hidden = false;
+    let mut continued = false;
+    let mut continue_clicked = false;
     let mut abort_clicked = false;
     let mut settings_clicked = false;
     let mut hide_clicked = false;
@@ -619,12 +693,57 @@ pub fn show_capsule_with_before_submit<F: FnMut()>(
         }
     });
 
+    if let Some(summary) = app
+        .task_plan_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        ui.label(
+            egui::RichText::new(format!("📋 {summary}"))
+                .size(10.0)
+                .color(egui::Color32::from_rgb(170, 205, 245)),
+        );
+    }
+    let show_continue = app.turn_budget_reached.is_some()
+        && app.state == SessionState::Listening
+        && app.pending_confirmation.is_none();
+    if show_continue {
+        let (completed, max_rounds) = app.turn_budget_reached.unwrap_or((0, 0));
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("已完成 {completed}/{max_rounds} 轮决策"))
+                    .size(10.5)
+                    .color(egui::Color32::from_rgb(255, 220, 130)),
+            );
+            let continue_button = egui::Button::new(
+                egui::RichText::new("▶ 继续执行")
+                    .strong()
+                    .size(12.0)
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(egui::Color32::from_rgb(36, 120, 210))
+            .corner_radius(8.0);
+            if ui.add(continue_button).clicked() {
+                continue_clicked = true;
+            }
+        });
+    }
     if submit_now {
         if !app.is_busy() && !app.input_text.trim().is_empty() {
-            before_submit();
+            before_submit("submit");
         }
         submitted = app.submit_current_input(cmd_tx);
         if submitted || app.input_error.is_some() {
+            ui.ctx().request_repaint();
+        }
+    }
+    if continue_clicked {
+        if !app.is_busy() {
+            before_submit("continue");
+        }
+        continued = app.continue_current_task(cmd_tx);
+        if continued {
             ui.ctx().request_repaint();
         }
     }
@@ -806,7 +925,11 @@ pub fn show_capsule_with_before_submit<F: FnMut()>(
         ui.separator();
         settings::show_settings_panel(ui, app, cmd_tx);
     }
-    CapsuleUiOutcome { submitted, hidden }
+    CapsuleUiOutcome {
+        submitted,
+        hidden,
+        continued,
+    }
 }
 
 #[cfg(test)]
@@ -1111,6 +1234,7 @@ mod tests {
         );
         let callback_saw_empty_queue = std::cell::Cell::new(false);
         let callback_calls = std::cell::Cell::new(0u32);
+        let callback_reason = std::cell::Cell::new(None::<&'static str>);
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen_rect),
@@ -1126,14 +1250,16 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    show_capsule_with_before_submit(&mut app, ui, &cmd_tx, || {
+                    show_capsule_with_before_action(&mut app, ui, &cmd_tx, |reason| {
                         callback_calls.set(callback_calls.get() + 1);
+                        callback_reason.set(Some(reason));
                         callback_saw_empty_queue.set(cmd_rx.try_recv().is_err());
                     });
                 });
             },
         );
         assert_eq!(callback_calls.get(), 1);
+        assert_eq!(callback_reason.get(), Some("submit"));
         assert!(
             callback_saw_empty_queue.get(),
             "callback must run before SubmitText is queued"
@@ -1159,6 +1285,19 @@ mod tests {
         });
         assert!(desired_height(&app) > base);
         app.pending_confirmation = None;
+        app.apply_update(UiUpdate::StateChanged(SessionState::Listening));
+        app.apply_update(UiUpdate::TaskPlanUpdated(Some(
+            "进度 1/2 · 测试计划".to_owned(),
+        )));
+        let with_plan = desired_height(&app);
+        assert!((with_plan - (base + 20.0)).abs() < 0.1);
+        app.apply_update(UiUpdate::TurnBudgetReached {
+            completed_rounds: 25,
+            max_rounds: 25,
+        });
+        assert!((desired_height(&app) - (with_plan + 30.0)).abs() < 0.1);
+        app.apply_update(UiUpdate::TaskPlanUpdated(None));
+        app.apply_update(UiUpdate::StateChanged(SessionState::Thinking));
         app.show_settings = true;
         assert!(desired_height(&app) > base + 400.0);
     }
@@ -1172,5 +1311,210 @@ mod tests {
             reason: "test".to_owned(),
         });
         assert_eq!(app.current_visual().label, "隐私暂停中");
+    }
+    #[test]
+    fn turn_budget_and_task_plan_state_clear_rules() {
+        let (backend, channels) = MockUiBackend::new();
+        let mut app = UiAppState::new(preview_launch_config());
+        app.apply_update(UiUpdate::StateChanged(SessionState::Listening));
+        app.apply_update(UiUpdate::TaskPlanUpdated(Some(
+            "进度 2/4 · 排版".to_owned(),
+        )));
+        assert_eq!(app.task_plan_summary.as_deref(), Some("进度 2/4 · 排版"));
+        app.apply_update(UiUpdate::TaskPlanUpdated(None));
+        assert!(app.task_plan_summary.is_none());
+
+        app.apply_update(UiUpdate::TurnBudgetReached {
+            completed_rounds: 25,
+            max_rounds: 25,
+        });
+        assert_eq!(app.turn_budget_reached, Some((25, 25)));
+        assert!(app.continue_current_task(&channels.command_tx));
+        assert!(app.turn_budget_reached.is_none());
+        assert_eq!(backend.try_recv_command(), Some(UiCommand::ContinueTask));
+
+        // SubmitText clears the continue button.
+        app.apply_update(UiUpdate::TurnBudgetReached {
+            completed_rounds: 25,
+            max_rounds: 25,
+        });
+        app.input_text = "新指令".to_owned();
+        assert!(app.submit_current_input(&channels.command_tx));
+        assert!(app.turn_budget_reached.is_none());
+        assert_eq!(
+            backend.try_recv_command(),
+            Some(UiCommand::SubmitText("新指令".to_owned()))
+        );
+
+        // Abort clears the continue button.
+        app.apply_update(UiUpdate::TurnBudgetReached {
+            completed_rounds: 25,
+            max_rounds: 25,
+        });
+        assert!(app.request_abort(&channels.command_tx));
+        assert!(app.turn_budget_reached.is_none());
+        assert_eq!(backend.try_recv_command(), Some(UiCommand::Abort));
+
+        // Active execution state clears the continue button.
+        app.apply_update(UiUpdate::TurnBudgetReached {
+            completed_rounds: 25,
+            max_rounds: 25,
+        });
+        app.apply_update(UiUpdate::StateChanged(SessionState::Thinking));
+        assert!(app.turn_budget_reached.is_none());
+
+        // Provider switch clears both the continue button and any stale plan summary.
+        app.apply_update(UiUpdate::StateChanged(SessionState::Listening));
+        app.apply_update(UiUpdate::TaskPlanUpdated(Some(
+            "进度 1/3 · 旧任务".to_owned(),
+        )));
+        app.apply_update(UiUpdate::TurnBudgetReached {
+            completed_rounds: 25,
+            max_rounds: 25,
+        });
+        app.apply_update(UiUpdate::ProviderSwitched {
+            realtime: "deepseek_official".to_owned(),
+            grounding: "deepseek_gui".to_owned(),
+        });
+        assert!(app.turn_budget_reached.is_none());
+        assert!(
+            app.task_plan_summary.is_none(),
+            "provider switch must clear stale task plan summary"
+        );
+    }
+
+    fn find_text_center(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(text) if text.galley.text().contains(needle) => {
+                Some(text.visual_bounding_rect().center())
+            }
+            egui::epaint::Shape::Vec(shapes) => shapes
+                .iter()
+                .find_map(|shape| find_text_center(shape, needle)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn turn_budget_continue_button_renders_clicks_and_clears_task_plan_renders() {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<UiCommand>(32);
+        let mut app = UiAppState::new(preview_launch_config());
+        app.apply_update(UiUpdate::StateChanged(SessionState::Listening));
+        app.apply_update(UiUpdate::TaskPlanUpdated(Some(
+            "进度 2/4 · 切换设计主题配色".to_owned(),
+        )));
+        app.apply_update(UiUpdate::TurnBudgetReached {
+            completed_rounds: 25,
+            max_rounds: 25,
+        });
+        let ctx = egui::Context::default();
+        let screen_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(580.0, 180.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_capsule(&mut app, ui, &cmd_tx);
+                });
+            },
+        );
+        let mut continue_center = None;
+        let mut saw_plan = false;
+        for clipped in &output.shapes {
+            if find_text_center(&clipped.shape, "继续执行").is_some() {
+                continue_center = find_text_center(&clipped.shape, "继续执行");
+            }
+            if find_text_center(&clipped.shape, "进度 2/4 · 切换设计主题配色").is_some()
+            {
+                saw_plan = true;
+            }
+        }
+        assert!(saw_plan, "task plan summary must render in compact capsule");
+        let center = continue_center.expect("continue button text should render");
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.05),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_capsule(&mut app, ui, &cmd_tx);
+                });
+            },
+        );
+        let callback_calls = std::cell::Cell::new(0u32);
+        let callback_saw_empty_queue = std::cell::Cell::new(false);
+        let callback_reason = std::cell::Cell::new(None::<&'static str>);
+        let mut outcome = CapsuleUiOutcome::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.1),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    outcome = show_capsule_with_before_action(&mut app, ui, &cmd_tx, |reason| {
+                        callback_calls.set(callback_calls.get() + 1);
+                        callback_reason.set(Some(reason));
+                        callback_saw_empty_queue.set(cmd_rx.try_recv().is_err());
+                    });
+                });
+            },
+        );
+        assert!(
+            outcome.continued,
+            "continue click must set outcome.continued"
+        );
+        assert_eq!(callback_calls.get(), 1);
+        assert_eq!(
+            callback_reason.get(),
+            Some("continue"),
+            "continue button must restore foreground focus once with reason continue"
+        );
+        assert!(callback_saw_empty_queue.get());
+        assert!(app.turn_budget_reached.is_none());
+        assert_eq!(cmd_rx.try_recv(), Ok(UiCommand::ContinueTask));
+
+        // Clearing the task plan removes the rendered progress line.
+        app.apply_update(UiUpdate::TaskPlanUpdated(None));
+        let cleared = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.15),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_capsule(&mut app, ui, &cmd_tx);
+                });
+            },
+        );
+        assert!(!cleared.shapes.iter().any(|clipped| {
+            find_text_center(&clipped.shape, "进度 2/4 · 切换设计主题配色").is_some()
+        }));
     }
 }

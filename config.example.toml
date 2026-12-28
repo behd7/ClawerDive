@@ -2,7 +2,7 @@
 mode = "drive"                     # "drive" | "ask" | "guide"
 hotkey_toggle = "Ctrl+Shift+Space"
 language = "zh-CN"
-# max_tool_rounds = 15  # 单轮对话最大工具调用步数上限（防止死循环消耗额度）
+# max_tool_rounds = 25  # 单轮对话最大决策轮次上限（防止死循环消耗额度；desktop_batch 一批算 1 轮决策）
 
 [realtime]
 active_provider = "dashscope"

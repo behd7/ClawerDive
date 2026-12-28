@@ -254,12 +254,17 @@ impl DesktopToolExecutor {
     /// Query the current foreground window title/process name without
     /// blocking the Tokio worker thread.
     pub async fn foreground_window_context(&self) -> Option<(String, String)> {
+        self.foreground_window_info()
+            .await
+            .map(|window| (window.title, window.process_name))
+    }
+
+    /// Query the current foreground native window metadata without blocking
+    /// the Tokio worker thread.
+    pub async fn foreground_window_info(&self) -> Option<WindowInfo> {
         let manager = Arc::clone(&self.window_manager);
         let joined = tokio::task::spawn_blocking(move || manager.foreground_window()).await;
-        joined
-            .ok()?
-            .ok()?
-            .map(|window| (window.title, window.process_name))
+        joined.ok()?.ok()?
     }
 
     /// Run the L1 UIA pass for a semantic target.
@@ -564,13 +569,14 @@ impl DesktopToolExecutor {
                 direction,
                 amount,
                 target,
+                image_xy,
             } => {
-                let point = if target.is_some() {
+                let point = if target.is_some() || image_xy.is_some() {
                     Some(
                         self.resolve_call_point(
                             target.as_deref(),
                             None,
-                            None,
+                            *image_xy,
                             trace,
                             resolved_target,
                             allow_internal_localization,
@@ -727,6 +733,16 @@ impl DesktopToolExecutor {
             DesktopToolCall::DesktopReadScreenText { .. } => Err((
                 "unsupported".to_owned(),
                 "desktop_read_screen_text is handled by the session engine, not the desktop executor"
+                    .to_owned(),
+            )),
+            DesktopToolCall::DesktopBatch { .. } => Err((
+                "unsupported".to_owned(),
+                "desktop_batch is handled by the session engine, not the desktop executor"
+                    .to_owned(),
+            )),
+            DesktopToolCall::TaskUpdatePlan { .. } => Err((
+                "unsupported".to_owned(),
+                "task_update_plan is handled by the session engine, not the desktop executor"
                     .to_owned(),
             )),
             DesktopToolCall::SystemShell { command, cwd } => {
@@ -900,13 +916,15 @@ pub fn is_write_like(call: &DesktopToolCall) -> bool {
         | DesktopToolCall::DesktopType { .. }
         | DesktopToolCall::DesktopHotkey { .. }
         | DesktopToolCall::DesktopScroll { .. }
+        | DesktopToolCall::DesktopBatch { .. }
         | DesktopToolCall::SystemOpenApp { .. }
         | DesktopToolCall::SystemShell { .. } => true,
         DesktopToolCall::SystemClipboard { action, .. } => *action == ClipboardAction::Write,
         DesktopToolCall::DesktopInspectUi { .. }
         | DesktopToolCall::DesktopFocusWindow { .. }
         | DesktopToolCall::DiscoverMcpTools { .. }
-        | DesktopToolCall::DesktopReadScreenText { .. } => false,
+        | DesktopToolCall::DesktopReadScreenText { .. }
+        | DesktopToolCall::TaskUpdatePlan { .. } => false,
     }
 }
 

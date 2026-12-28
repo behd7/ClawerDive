@@ -93,6 +93,13 @@ pub enum RuntimeEvent {
         paused: bool,
         reason: String,
     },
+    TaskPlanUpdated {
+        summary: Option<String>,
+    },
+    TurnBudgetReached {
+        completed_rounds: usize,
+        max_rounds: usize,
+    },
     SessionStopped,
 }
 
@@ -168,6 +175,21 @@ impl fmt::Debug for RuntimeEvent {
                 .debug_struct("PrivacyPauseChanged")
                 .field("paused", paused)
                 .field("reason_preview", &preview(reason, 120))
+                .finish(),
+            Self::TaskPlanUpdated { summary } => f
+                .debug_struct("TaskPlanUpdated")
+                .field(
+                    "summary_preview",
+                    &summary.as_deref().map(|value| preview(value, 120)),
+                )
+                .finish(),
+            Self::TurnBudgetReached {
+                completed_rounds,
+                max_rounds,
+            } => f
+                .debug_struct("TurnBudgetReached")
+                .field("completed_rounds", completed_rounds)
+                .field("max_rounds", max_rounds)
                 .finish(),
             Self::SessionStopped => f.write_str("SessionStopped"),
         }
@@ -246,5 +268,32 @@ mod tests {
         // Publishing with no receivers succeeds as a no-op.
         drop(receiver);
         assert_eq!(bus.publish(RuntimeEvent::SessionStopped), 0);
+    }
+
+    #[test]
+    fn task_plan_and_budget_events_debug_are_bounded_and_redacted() {
+        let long = format!("{}SECRET_PLAN_VALUE", "长".repeat(160));
+        let plan = RuntimeEvent::TaskPlanUpdated {
+            summary: Some(long.clone()),
+        };
+        let plan_debug = format!("{plan:?}");
+        assert!(plan_debug.contains("TaskPlanUpdated"));
+        assert!(plan_debug.contains("summary_preview"));
+        assert!(plan_debug.contains("..."));
+        assert!(!plan_debug.contains(&long));
+        assert!(!plan_debug.contains("SECRET_PLAN_VALUE"));
+
+        let budget = RuntimeEvent::TurnBudgetReached {
+            completed_rounds: 25,
+            max_rounds: 25,
+        };
+        assert_eq!(
+            format!("{budget:?}"),
+            "TurnBudgetReached { completed_rounds: 25, max_rounds: 25 }"
+        );
+        assert_eq!(
+            format!("{:?}", RuntimeEvent::TaskPlanUpdated { summary: None }),
+            "TaskPlanUpdated { summary_preview: None }"
+        );
     }
 }

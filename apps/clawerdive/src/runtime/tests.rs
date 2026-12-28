@@ -15,8 +15,8 @@ use dive_mcp::{
     make_wire_name, CallToolResult, McpClient, McpError, McpToolDescriptor, McpToolRouter,
 };
 use dive_providers::realtime::{
-    BoxFuture, FunctionCallRequest, RealtimeCommand, RealtimeConnection, RealtimeEvent,
-    RealtimeModality, RealtimeProvider, RealtimeSessionConfig, TokenUsage,
+    BoxFuture, FunctionCallRequest, NextRequestOptions, RealtimeCommand, RealtimeConnection,
+    RealtimeEvent, RealtimeModality, RealtimeProvider, RealtimeSessionConfig, TokenUsage,
 };
 use dive_providers::{
     GroundingProvider, GroundingRequest, GroundingResult, NormalizedPoint as GroundingPoint,
@@ -151,6 +151,42 @@ async fn expect_function_output(rx: &mut mpsc::Receiver<RealtimeCommand>) -> (St
             (output.call_id, parsed, trigger_response)
         }
         other => panic!("expected SendFunctionCallOutput, got {other:?}"),
+    }
+}
+
+async fn expect_send_text_with_options(
+    rx: &mut mpsc::Receiver<RealtimeCommand>,
+) -> (String, bool, Option<NextRequestOptions>) {
+    let mut options = None;
+    loop {
+        match recv_command(rx).await {
+            RealtimeCommand::SetNextRequestOptions(value) => options = Some(value),
+            RealtimeCommand::SendText {
+                text,
+                trigger_response,
+            } => return (text, trigger_response, options),
+            other => panic!("expected SendText, got {other:?}"),
+        }
+    }
+}
+
+async fn expect_function_output_with_options(
+    rx: &mut mpsc::Receiver<RealtimeCommand>,
+) -> (String, Value, bool, Option<NextRequestOptions>) {
+    let mut options = None;
+    loop {
+        match recv_command(rx).await {
+            RealtimeCommand::SetNextRequestOptions(value) => options = Some(value),
+            RealtimeCommand::SendFunctionCallOutput {
+                output,
+                trigger_response,
+            } => {
+                let parsed: Value =
+                    serde_json::from_str(&output.output).expect("function output must be JSON");
+                return (output.call_id, parsed, trigger_response, options);
+            }
+            other => panic!("expected SendFunctionCallOutput, got {other:?}"),
+        }
     }
 }
 
@@ -4625,7 +4661,16 @@ async fn max_tool_rounds_stops_runaway_loop_cleanly_and_allows_next_turn() {
     let mut events_rx = engine.subscribe_events();
 
     let server = tokio::spawn(async move {
-        expect_send_text(&mut cmd_rx, "第一轮").await;
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "第一轮");
+        assert!(trigger);
+        let options = options.expect("initial remaining-budget warning");
+        assert!(!options.disable_tools);
+        assert!(options
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("剩余 2 轮决策预算")));
+
         send_event(
             &event_tx,
             function_call_done(
@@ -4637,9 +4682,17 @@ async fn max_tool_rounds_stops_runaway_loop_cleanly_and_allows_next_turn() {
         )
         .await;
         send_event(&event_tx, response_done("resp_1")).await;
-        let (call_id, output, _) = expect_function_output(&mut cmd_rx).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
         assert_eq!(call_id, "call_1");
+        assert!(trigger);
         assert_eq!(output["ok"], true);
+        let options = options.expect("remaining-1 warning before call_1 output");
+        assert!(!options.disable_tools);
+        assert!(options
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("剩余 1 轮决策预算")));
 
         send_event(
             &event_tx,
@@ -4652,27 +4705,39 @@ async fn max_tool_rounds_stops_runaway_loop_cleanly_and_allows_next_turn() {
         )
         .await;
         send_event(&event_tx, response_done("resp_2")).await;
-        let (call_id, output, _) = expect_function_output(&mut cmd_rx).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
         assert_eq!(call_id, "call_2");
+        assert!(trigger);
         assert_eq!(output["ok"], true);
+        let options = options.expect("graceful wrap-up options at round cap");
+        assert!(options.disable_tools);
+        assert!(options.thinking.is_none());
+        let note = options.observation_note.as_deref().unwrap_or("");
+        assert!(note.contains("收尾提示"));
+        assert!(note.contains("最大决策轮次（2 轮）"));
+        assert!(note.contains("继续执行"));
 
+        // Provider honors disable_tools and returns a concise progress summary.
         send_event(
             &event_tx,
-            function_call_done(
-                "call_3",
-                "desktop_inspect_ui",
-                r#"{"limit":5}"#,
-                Some("resp_3"),
-            ),
+            RealtimeEvent::TextDone {
+                text: "已完成第一轮操作并汇总剩余待办，可点击继续执行。".to_owned(),
+                response_id: Some("resp_wrap".to_owned()),
+            },
         )
         .await;
-        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
-        assert_eq!(call_id, "call_3");
-        assert!(!trigger);
-        assert_eq!(output["ok"], false);
-        assert_eq!(output["code"], "max_tool_rounds_reached");
+        send_event(&event_tx, response_done("resp_wrap")).await;
 
-        expect_send_text(&mut cmd_rx, "第二轮").await;
+        // New user task resets the budget and emits the remaining budget warning again.
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "第二轮");
+        assert!(trigger);
+        assert!(options
+            .expect("second turn warning")
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("剩余 2 轮决策预算")));
         send_event(
             &event_tx,
             function_call_done(
@@ -4684,9 +4749,16 @@ async fn max_tool_rounds_stops_runaway_loop_cleanly_and_allows_next_turn() {
         )
         .await;
         send_event(&event_tx, response_done("resp_4")).await;
-        let (call_id, output, _) = expect_function_output(&mut cmd_rx).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
         assert_eq!(call_id, "call_4");
+        assert!(trigger);
         assert_eq!(output["ok"], true);
+        assert!(options
+            .expect("remaining-1 warning second turn")
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("剩余 1 轮决策预算")));
         send_event(&event_tx, response_done("resp_5")).await;
     });
 
@@ -4698,8 +4770,15 @@ async fn max_tool_rounds_stops_runaway_loop_cleanly_and_allows_next_turn() {
     let events = drain_events(&mut events_rx);
     assert!(events.iter().any(|event| matches!(
         event,
+        RuntimeEvent::TurnBudgetReached {
+            completed_rounds: 2,
+            max_rounds: 2
+        }
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
         RuntimeEvent::AssistantTextDone { text }
-            if text.contains("最大操作步数上限（2 步）")
+            if text.contains("已完成第一轮操作并汇总剩余待办")
     )));
 
     tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("第二轮"))
@@ -4767,7 +4846,8 @@ async fn repeated_identical_clicks_attach_stagnation_hint() {
             )
             .await;
             send_event(&event_tx, response_done(&format!("resp_{index}"))).await;
-            let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
             assert_eq!(call_id, format!("call_click_{index}"));
             assert!(trigger);
             assert_eq!(output["ok"], true);
@@ -4775,7 +4855,11 @@ async fn repeated_identical_clicks_attach_stagnation_hint() {
             assert_eq!(output["y"], 215);
             if index < 2 {
                 assert!(output.get("hint").is_none());
+                assert!(options.is_none());
             } else {
+                let options = options.expect("stagnation should enable one-shot thinking");
+                assert_eq!(options.thinking.as_deref(), Some("enabled"));
+                assert!(!options.disable_tools);
                 let hint = output["hint"].as_str().expect("second click hint");
                 assert!(hint.contains("连续 2 次"));
                 assert!(hint.contains("double_left"));
@@ -4796,10 +4880,12 @@ async fn repeated_identical_clicks_attach_stagnation_hint() {
         )
         .await;
         send_event(&event_tx, response_done("resp_4")).await;
-        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
         assert_eq!(call_id, "call_other");
         assert!(trigger);
         assert_eq!(output["ok"], true);
+        assert!(options.is_none());
 
         send_event(
             &event_tx,
@@ -4812,10 +4898,12 @@ async fn repeated_identical_clicks_attach_stagnation_hint() {
         )
         .await;
         send_event(&event_tx, response_done("resp_5")).await;
-        let (call_id, output, trigger) = expect_function_output(&mut cmd_rx).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
         assert_eq!(call_id, "call_click_after_reset");
         assert!(trigger);
         assert!(output.get("hint").is_none());
+        assert!(options.is_none());
         send_event(&event_tx, response_done("resp_6")).await;
     });
 
@@ -4868,8 +4956,16 @@ async fn max_tool_rounds_drops_remaining_parallel_function_calls_from_same_respo
     )
     .await;
 
+    let mut events_rx = engine.subscribe_events();
     let server = tokio::spawn(async move {
-        expect_send_text(&mut cmd_rx, "第一轮").await;
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "第一轮");
+        assert!(trigger);
+        assert!(options
+            .expect("initial remaining-1 warning")
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("剩余 1 轮决策预算")));
         send_event(
             &event_tx,
             function_call_done(
@@ -4881,13 +4977,16 @@ async fn max_tool_rounds_drops_remaining_parallel_function_calls_from_same_respo
         )
         .await;
         send_event(&event_tx, response_done("resp_1")).await;
-        let (call_id, output, _) = expect_function_output(&mut cmd_rx).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
         assert_eq!(call_id, "call_1");
+        assert!(trigger);
         assert_eq!(output["ok"], true);
+        assert!(options.expect("round-cap wrap-up options").disable_tools);
 
-        // Two parallel calls share the same response id; the first one hits the
-        // per-turn round cap and the second one must be dropped as a late call
-        // from that ignored response instead of running on the next turn.
+        // A misbehaving provider ignores disable_tools and sends another
+        // response's tool calls: the engine must keep the hard fallback and
+        // drop the parallel sibling via ignored_response_ids.
         send_event(
             &event_tx,
             function_call_done(
@@ -4914,7 +5013,14 @@ async fn max_tool_rounds_drops_remaining_parallel_function_calls_from_same_respo
         assert_eq!(output["ok"], false);
         assert_eq!(output["code"], "max_tool_rounds_reached");
 
-        expect_send_text(&mut cmd_rx, "第二轮").await;
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "第二轮");
+        assert!(trigger);
+        assert!(options
+            .expect("second turn warning")
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("剩余 1 轮决策预算")));
         send_event(
             &event_tx,
             function_call_done(
@@ -4926,9 +5032,12 @@ async fn max_tool_rounds_drops_remaining_parallel_function_calls_from_same_respo
         )
         .await;
         send_event(&event_tx, response_done("resp_3")).await;
-        let (call_id, output, _) = expect_function_output(&mut cmd_rx).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
         assert_eq!(call_id, "call_3");
+        assert!(trigger);
         assert_eq!(output["ok"], true);
+        assert!(options.expect("wrap-up options").disable_tools);
         send_event(&event_tx, response_done("resp_4")).await;
     });
 
@@ -4937,6 +5046,19 @@ async fn max_tool_rounds_drops_remaining_parallel_function_calls_from_same_respo
         .expect("first turn timed out")
         .expect("first turn succeeded");
     assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    let events = drain_events(&mut events_rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RuntimeEvent::TurnBudgetReached {
+            completed_rounds: 1,
+            max_rounds: 1
+        }
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RuntimeEvent::AssistantTextDone { text }
+            if text.contains("最大操作步数上限（1 步）")
+    )));
 
     tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("第二轮"))
         .await
@@ -5347,7 +5469,7 @@ async fn discover_mcp_tools_activates_and_updates_session_tools_then_calls_mcp_t
         assert!(tool_names.contains(&"mcp__mock__read_note"));
         assert!(tool_names.contains(&"discover_mcp_tools"));
         assert!(tool_names.contains(&"desktop_click"));
-        assert_eq!(tool_names.len(), 12);
+        assert_eq!(tool_names.len(), 14);
 
         // 3. The activated tool is now callable and returns structured output.
         send_event(
@@ -6816,5 +6938,2034 @@ async fn cursor_glide_interrupted_by_kill_switch_aborts_without_click() {
         "interrupted glide must not click or ripple: {commands:?}"
     );
     assert!(commands.contains(&OverlayCommand::Clear));
+    engine.shutdown().await.expect("shutdown");
+}
+
+fn set_mock_foreground(manager: &Arc<MockWindowManager>, hwnd: isize, title: &str, process: &str) {
+    if let Ok(mut state) = manager.state.lock() {
+        state.windows = vec![WindowInfo {
+            hwnd,
+            pid: 4321,
+            title: title.to_owned(),
+            process_name: process.to_owned(),
+            bounds: monitor(),
+            is_visible: true,
+            is_minimized: false,
+            is_foreground: true,
+        }];
+    }
+}
+
+fn make_executor_with_overlay_and_window_manager(
+    controls: Vec<UiaControlSnapshot>,
+    dry_run: bool,
+    overlay: Arc<dyn OverlayController>,
+    manager: Arc<MockWindowManager>,
+) -> (Arc<DesktopToolExecutor>, MockTools) {
+    let input_calls = Arc::new(Mutex::new(Vec::new()));
+    let uia_calls = Arc::new(AtomicUsize::new(0));
+    let clipboard = MockClipboard {
+        state: Arc::new(Mutex::new(Some("original-clipboard".to_owned()))),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let system_calls = Arc::new(Mutex::new(Vec::new()));
+    let input = Box::new(MockInput {
+        calls: Arc::clone(&input_calls),
+        click_delay: Duration::ZERO,
+    });
+    let uia: Arc<dyn UiaProvider + Send + Sync> = Arc::new(MockUia {
+        controls,
+        calls: Arc::clone(&uia_calls),
+        delay: Duration::ZERO,
+    });
+    let clipboard_trait: Arc<dyn ClipboardProvider + Send + Sync> = Arc::new(clipboard.clone());
+    let system: Arc<dyn SystemToolRunner + Send + Sync> = Arc::new(MockSystem {
+        calls: Arc::clone(&system_calls),
+    });
+    let executor =
+        DesktopToolExecutor::new(input, uia, clipboard_trait, system, monitor(), dry_run)
+            .with_window_manager(manager)
+            .with_overlay(overlay);
+    (
+        Arc::new(executor),
+        MockTools {
+            input_calls,
+            uia_calls,
+            clipboard,
+            system_calls,
+        },
+    )
+}
+
+fn high_risk_delete_controls() -> Vec<UiaControlSnapshot> {
+    vec![UiaControlSnapshot {
+        name: "删除".to_owned(),
+        automation_id: "btn_delete".to_owned(),
+        control_type: "Button".to_owned(),
+        bounds: MonitorRect {
+            origin_x: 200,
+            origin_y: 300,
+            width: 100,
+            height: 40,
+        },
+        is_enabled: true,
+        is_offscreen: false,
+    }]
+}
+
+#[tokio::test]
+async fn desktop_scroll_image_xy_skips_same_model_grounding() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let (grounding, grounding_calls, _started, _contexts) = mock_grounding_named(
+        Some(grounding_result(900.0, 900.0, None)),
+        false,
+        "mock-model",
+    );
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            grounding: Some(grounding),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "滚动列表").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_scroll_img",
+                "desktop_scroll",
+                r#"{"direction":"down","amount":2,"target":"未命中按钮","image_xy":[500,400]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_scroll_img");
+        assert!(trigger);
+        assert!(options.is_none());
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["amount"], 2);
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("滚动列表"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(grounding_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        tools.input_calls.lock().expect("input calls").as_slice(),
+        &["scroll:Down:2:Some(PhysicalPoint { x: 500, y: 400 })".to_owned()]
+    );
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn task_update_plan_injects_observation_note_and_new_task_clears_it() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+    )
+    .await;
+    let mut events_rx = engine.subscribe_events();
+
+    let server = tokio::spawn(async move {
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "做任务规划");
+        assert!(trigger);
+        assert!(options.is_none());
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_plan",
+                "task_update_plan",
+                r#"{"goal":"制作封面","steps":[{"title":"收集素材","status":"done"},{"title":"切换设计主题配色","status":"in_progress"},{"title":"导出","status":"done"}],"note":"保持配色统一"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_plan");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["completed"], 2);
+        assert_eq!(output["total"], 3);
+        let options = options.expect("active plan must be injected before next request");
+        assert!(!options.disable_tools);
+        assert!(options.thinking.is_none());
+        let note = options.observation_note.as_deref().unwrap_or("");
+        assert!(note.contains("[当前任务进度] 目标：制作封面"));
+        assert!(note.contains("1.[x] 收集素材"));
+        assert!(note.contains("2.[>] 切换设计主题配色"));
+        assert!(note.contains("3.[x] 导出"));
+        assert!(note.contains("保持配色统一"));
+        send_event(&event_tx, response_done("resp_2")).await;
+
+        // New user task clears the plan (TaskPlanUpdated(None)) and sends no plan note.
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "新任务");
+        assert!(trigger);
+        assert!(options.is_none());
+        send_event(&event_tx, response_done("resp_3")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("做任务规划"),
+    )
+    .await
+    .expect("first turn timed out")
+    .expect("first turn succeeded");
+    let instructions = provider
+        .last_session
+        .lock()
+        .expect("session lock")
+        .as_ref()
+        .and_then(|session| session.instructions.clone());
+    assert_eq!(
+        instructions.as_deref(),
+        Some("test session"),
+        "task plan must never mutate static system prompt/session instructions"
+    );
+    let first_events = drain_events(&mut events_rx);
+    assert!(first_events.iter().any(|event| matches!(
+        event,
+        RuntimeEvent::TaskPlanUpdated { summary: Some(summary) }
+            if summary == "进度 2/3 · 切换设计主题配色"
+    )));
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("新任务"))
+        .await
+        .expect("second turn timed out")
+        .expect("second turn succeeded");
+    let second_events = drain_events(&mut events_rx);
+    assert!(second_events
+        .iter()
+        .any(|event| matches!(event, RuntimeEvent::TaskPlanUpdated { summary: None })));
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn continue_current_task_preserves_plan_and_enables_thinking() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "做任务规划");
+        assert!(trigger);
+        assert!(options.is_none());
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_plan",
+                "task_update_plan",
+                r#"{"goal":"撰写报告","steps":[{"title":"整理大纲","status":"done"},{"title":"撰写正文","status":"in_progress"}]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_plan");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert!(options
+            .and_then(|value| value.observation_note)
+            .is_some_and(|note| note.contains("[当前任务进度]")));
+        send_event(&event_tx, response_done("resp_2")).await;
+
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert!(text.contains("继续"));
+        assert!(trigger);
+        let options = options.expect("continue should enable thinking and keep task plan");
+        assert_eq!(options.thinking.as_deref(), Some("enabled"));
+        assert!(!options.disable_tools);
+        let note = options.observation_note.as_deref().unwrap_or("");
+        assert!(note.contains("[当前任务进度] 目标：撰写报告"));
+        assert!(note.contains("1.[x] 整理大纲"));
+        assert!(note.contains("2.[>] 撰写正文"));
+        send_event(&event_tx, response_done("resp_3")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("做任务规划"),
+    )
+    .await
+    .expect("first turn timed out")
+    .expect("first turn succeeded");
+    let mut events_rx = engine.subscribe_events();
+    tokio::time::timeout(Duration::from_secs(5), engine.continue_current_task())
+        .await
+        .expect("continue timed out")
+        .expect("continue succeeded");
+    let events = drain_events(&mut events_rx);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RuntimeEvent::TaskPlanUpdated { summary: None })),
+        "continue_current_task must preserve the active plan"
+    );
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn initial_complex_task_enables_thinking_once_while_short_task_stays_fast() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert!(text.contains("制作一页"));
+        assert!(trigger);
+        let options = options.expect("complex initial task should request one-shot thinking");
+        assert_eq!(options.thinking.as_deref(), Some("enabled"));
+        assert!(!options.disable_tools);
+        send_event(&event_tx, response_done("resp_1")).await;
+
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "打开B站");
+        assert!(trigger);
+        assert!(
+            options.is_none(),
+            "short simple tasks must not emit options"
+        );
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("请帮我制作一页介绍人工智能的PPT并生成封面"),
+    )
+    .await
+    .expect("first turn timed out")
+    .expect("first turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("打开B站"))
+        .await
+        .expect("second turn timed out")
+        .expect("second turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn decision_rounds_count_parallel_calls_from_same_response_once() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let metrics = Arc::new(MetricsRegistry::new());
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            max_tool_rounds: Some(2),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let mut events_rx = engine.subscribe_events();
+
+    let server = tokio::spawn(async move {
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "并行调用");
+        assert!(trigger);
+        assert!(options
+            .expect("initial remaining warning")
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("剩余 2 轮决策预算")));
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_1a",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_1b",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let mut call_ids = Vec::new();
+        for _ in 0..2 {
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert!(trigger);
+            assert_eq!(output["ok"], true);
+            let note = options
+                .expect("parallel calls still share one decision round")
+                .observation_note
+                .unwrap_or_default();
+            assert!(note.contains("剩余 1 轮决策预算"));
+            call_ids.push(call_id);
+        }
+        assert_eq!(call_ids, vec!["call_1a".to_owned(), "call_1b".to_owned()]);
+
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_2",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_2"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_2")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_2");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        let options = options.expect("second decision round hits graceful wrap-up");
+        assert!(options.disable_tools);
+        assert!(options.thinking.is_none());
+        assert!(options
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("收尾提示")));
+        send_event(&event_tx, response_done("resp_wrap")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("并行调用"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    let events = drain_events(&mut events_rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RuntimeEvent::TurnBudgetReached {
+            completed_rounds: 2,
+            max_rounds: 2
+        }
+    )));
+    assert_eq!(metrics.snapshot().tool.tools["desktop_inspect_ui"].calls, 3);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_batch_runs_multiple_steps_with_fast_glide_and_one_verification() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let overlay = Arc::new(MockOverlay::new(true));
+    let overlay_trait: Arc<dyn OverlayController> = overlay.clone();
+    let (executor, tools) = make_executor_with_overlay_and_window_manager(
+        saved_controls(),
+        false,
+        Arc::clone(&overlay_trait),
+        Arc::clone(&manager),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            overlay: Some(overlay_trait),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let mut events_rx = engine.subscribe_events();
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "批量操作").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_batch",
+                "desktop_batch",
+                r#"{"goal":"批量保存并滚动","steps":[{"op":"click","target":"保存"},{"op":"scroll","direction":"down","amount":2,"image_xy":[500,600]},{"op":"wait","ms":50}]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_batch");
+        assert!(trigger);
+        assert!(options.is_none());
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["partial"], false);
+        assert_eq!(output["goal"], "批量保存并滚动");
+        assert_eq!(output["completed_steps"], 3);
+        assert_eq!(output["total_steps"], 3);
+        assert!(output["stopped_at_step"].is_null());
+        assert!(output["stopped_reason"].is_null());
+        assert_eq!(output["foreground_window"]["hwnd"], 0x100);
+        assert_eq!(output["foreground_window"]["title"], "QQ Main");
+        let steps = output["steps"].as_array().expect("steps array");
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["op"], "click");
+        assert_eq!(steps[0]["ok"], true);
+        assert_eq!(steps[1]["op"], "scroll");
+        assert_eq!(steps[1]["ok"], true);
+        assert_eq!(steps[2]["op"], "wait");
+        assert_eq!(steps[2]["output"]["waited_ms"], 50);
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("批量操作"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    let calls = tools.input_calls.lock().expect("input calls").clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], "click:140,215,Left");
+    assert_eq!(
+        calls[1],
+        "scroll:Down:2:Some(PhysicalPoint { x: 500, y: 600 })"
+    );
+    let commands = overlay.commands();
+    let batch_moves: Vec<_> = commands
+        .iter()
+        .filter_map(|command| match command {
+            OverlayCommand::MoveCursor {
+                to,
+                duration_ms,
+                hold_ms,
+                ..
+            } if *duration_ms == 180 && *hold_ms == 600 => Some(*to),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        batch_moves,
+        vec![
+            PhysicalPoint { x: 140, y: 215 },
+            PhysicalPoint { x: 500, y: 600 }
+        ]
+    );
+    assert!(
+        !commands.iter().any(|command| matches!(
+            command,
+            OverlayCommand::MoveCursor {
+                duration_ms: 360,
+                ..
+            }
+        )),
+        "batch clicks must not use standalone 360ms glide: {commands:?}"
+    );
+    let events = drain_events(&mut events_rx);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                RuntimeEvent::StateChanged {
+                    to: dive_core::SessionState::Verifying,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "batch must perform one unified verification"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                RuntimeEvent::ToolStarted { tool_name, .. } if tool_name == "desktop_batch"
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                RuntimeEvent::ToolFinished { tool_name, success: true, .. }
+                    if tool_name == "desktop_batch"
+            ))
+            .count(),
+        1
+    );
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_batch_stops_on_foreground_window_drift_and_enables_thinking() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, tools) = make_executor_with_window_manager(
+        saved_controls(),
+        false,
+        Duration::ZERO,
+        Some(Arc::clone(&manager)),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+    )
+    .await;
+    let switch_manager = Arc::clone(&manager);
+
+    let server = tokio::spawn(async move {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            set_mock_foreground(&switch_manager, 0x777, "Explorer", "explorer.exe");
+        });
+        expect_send_text(&mut cmd_rx, "切窗熔断").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_batch_drift",
+                "desktop_batch",
+                r#"{"goal":"防漂移","steps":[{"op":"wait","ms":200},{"op":"click","target":"保存"}]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_batch_drift");
+        assert!(trigger);
+        let options = options.expect("drift stop should enable next-round thinking");
+        assert_eq!(options.thinking.as_deref(), Some("enabled"));
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["partial"], true);
+        assert_eq!(output["completed_steps"], 1);
+        assert_eq!(output["total_steps"], 2);
+        assert_eq!(output["stopped_at_step"], 2);
+        assert_eq!(output["stopped_reason"], "foreground_window_changed");
+        assert_eq!(output["foreground_window"]["hwnd"], 0x777);
+        assert_eq!(output["foreground_window"]["title"], "Explorer");
+        assert_eq!(output["steps"].as_array().map(Vec::len), Some(1));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("切窗熔断"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert!(tools.input_calls.lock().expect("input calls").is_empty());
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_batch_fail_fast_on_localization_failure() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "批量失败").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_batch_fail",
+                "desktop_batch",
+                r#"{"goal":"失败即停","steps":[{"op":"click","target":"不存在按钮"},{"op":"click","target":"保存"}]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_batch_fail");
+        assert!(trigger);
+        let options = options.expect("step failure should enable next-round thinking");
+        assert_eq!(options.thinking.as_deref(), Some("enabled"));
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["partial"], true);
+        assert_eq!(output["completed_steps"], 0);
+        assert_eq!(output["total_steps"], 2);
+        assert_eq!(output["stopped_at_step"], 1);
+        assert_eq!(output["stopped_reason"], "step_failed");
+        assert_eq!(output["error_code"], "target_not_found");
+        let steps = output["steps"].as_array().expect("steps array");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["ok"], false);
+        assert_eq!(steps[0]["output"]["code"], "target_not_found");
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("批量失败"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert!(tools.input_calls.lock().expect("input calls").is_empty());
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_batch_stops_immediately_on_privacy_window() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, tools) = make_executor_with_window_manager(
+        saved_controls(),
+        false,
+        Duration::ZERO,
+        Some(Arc::clone(&manager)),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let privacy_filter =
+        Arc::new(PrivacyFilter::from_patterns(&["(?i)1password"]).expect("filter"));
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            privacy_filter: Some(privacy_filter),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let switch_manager = Arc::clone(&manager);
+
+    let server = tokio::spawn(async move {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            set_mock_foreground(&switch_manager, 0x444, "1Password - Vault", "1Password.exe");
+        });
+        expect_send_text(&mut cmd_rx, "隐私中止").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_batch_privacy",
+                "desktop_batch",
+                r#"{"goal":"隐私中止","steps":[{"op":"wait","ms":200},{"op":"click","target":"保存"}]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_batch_privacy");
+        assert!(trigger);
+        assert_eq!(
+            options
+                .expect("privacy stop should enable next-round thinking")
+                .thinking
+                .as_deref(),
+            Some("enabled")
+        );
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["partial"], true);
+        assert_eq!(output["completed_steps"], 1);
+        assert_eq!(output["stopped_at_step"], 2);
+        assert_eq!(output["stopped_reason"], "privacy_paused");
+        assert_eq!(output["foreground_window"]["hwnd"], 0x444);
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("隐私中止"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert!(tools.input_calls.lock().expect("input calls").is_empty());
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_batch_confirmation_approved_continues_and_rearmed() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, tools) = make_executor_with_window_manager(
+        high_risk_delete_controls(),
+        false,
+        Duration::ZERO,
+        Some(Arc::clone(&manager)),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation_calls = Arc::new(Mutex::new(Vec::new()));
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::clone(&confirmation_calls),
+    });
+    let mut engine = start_engine_with(
+        &provider,
+        executor,
+        confirmation,
+        Arc::clone(&factory),
+        ExecutionMode::Drive,
+        None,
+        None,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "批量删除").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_batch_confirm",
+                "desktop_batch",
+                r#"{"goal":"确认后继续","steps":[{"op":"click","target":"删除"}]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_batch_confirm");
+        assert!(trigger);
+        assert!(options.is_none());
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["completed_steps"], 1);
+        assert_eq!(output["steps"][0]["ok"], true);
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("批量删除"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(confirmation_calls.lock().expect("confirm calls").len(), 1);
+    assert!(factory.arm_count() >= 2, "approval must re-arm kill switch");
+    assert_eq!(
+        tools.input_calls.lock().expect("input calls").as_slice(),
+        &["click:250,320,Left".to_owned()]
+    );
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_batch_confirmation_rejected_clears_overlay_and_stops_turn() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let overlay = Arc::new(MockOverlay::new(true));
+    let overlay_trait: Arc<dyn OverlayController> = overlay.clone();
+    let (executor, tools) = make_executor_with_overlay_and_window_manager(
+        high_risk_delete_controls(),
+        false,
+        Arc::clone(&overlay_trait),
+        Arc::clone(&manager),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: false,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            overlay: Some(overlay_trait),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "批量删除").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_batch_reject",
+                "desktop_batch",
+                r#"{"goal":"拒绝中止","steps":[{"op":"click","target":"删除"},{"op":"click","target":"删除"}]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_batch_reject");
+        assert!(!trigger);
+        assert!(options.is_none());
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["partial"], true);
+        assert_eq!(output["completed_steps"], 0);
+        assert_eq!(output["total_steps"], 2);
+        assert_eq!(output["stopped_at_step"], 1);
+        assert_eq!(output["stopped_reason"], "user_rejected");
+        assert_eq!(output["code"], "user_rejected");
+        assert_eq!(output["steps"].as_array().map(Vec::len), Some(1));
+        assert_eq!(output["steps"][0]["ok"], false);
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("批量删除"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert!(tools.input_calls.lock().expect("input calls").is_empty());
+    assert!(overlay.commands().contains(&OverlayCommand::Clear));
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn consecutive_two_failed_tools_enable_next_round_thinking() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "连续失败").await;
+        for index in 1..=2 {
+            send_event(
+                &event_tx,
+                function_call_done(
+                    &format!("call_fail_{index}"),
+                    "desktop_click",
+                    r#"{"target":"永不存在的按钮"}"#,
+                    Some(&format!("resp_{index}")),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done(&format!("resp_{index}"))).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, format!("call_fail_{index}"));
+            assert!(trigger);
+            assert_eq!(output["ok"], false);
+            if index < 2 {
+                assert!(options.is_none());
+            } else {
+                assert_eq!(
+                    options
+                        .expect("two consecutive tool failures should enable thinking")
+                        .thinking
+                        .as_deref(),
+                    Some("enabled")
+                );
+            }
+        }
+        send_event(&event_tx, response_done("resp_3")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("连续失败"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_batch_counts_as_one_decision_round() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            max_tool_rounds: Some(1),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let mut events_rx = engine.subscribe_events();
+
+    let server = tokio::spawn(async move {
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "批量等待");
+        assert!(trigger);
+        assert!(options
+            .expect("max-1 initial warning")
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("剩余 1 轮决策预算")));
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_batch_round",
+                "desktop_batch",
+                r#"{"goal":"两步只算一轮","steps":[{"op":"wait","ms":50},{"op":"wait","ms":50}]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_batch_round");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["completed_steps"], 2);
+        let options = options.expect("multi-step batch must hit round cap after one round");
+        assert!(options.disable_tools);
+        assert!(options
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("最大决策轮次（1 轮）")));
+        send_event(&event_tx, response_done("resp_wrap")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("批量等待"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    let events = drain_events(&mut events_rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RuntimeEvent::TurnBudgetReached {
+            completed_rounds: 1,
+            max_rounds: 1
+        }
+    )));
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn unused_pending_request_options_are_cleared_after_parallel_rejection() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, _tools) = make_executor_with_window_manager(
+        high_risk_delete_controls(),
+        false,
+        Duration::ZERO,
+        Some(Arc::clone(&manager)),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: false,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "并行拒绝").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_plan_parallel",
+                "task_update_plan",
+                r#"{"goal":"并行计划","steps":[{"title":"步骤一","status":"in_progress"}]}"#,
+                Some("resp_parallel"),
+            ),
+        )
+        .await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_reject_parallel",
+                "desktop_click",
+                r#"{"target":"删除"}"#,
+                Some("resp_parallel"),
+            ),
+        )
+        .await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_plan_parallel");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        let plan_options = options.expect("plan output should send pending options");
+        assert!(!plan_options.disable_tools);
+        assert!(plan_options
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("[当前任务进度]")));
+
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_reject_parallel");
+        assert!(!trigger);
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["code"], "user_rejected");
+        let cleared = options.expect("rejection must explicitly clear pending provider options");
+        assert!(
+            cleared.is_empty(),
+            "clear command must use default NextRequestOptions, got {cleared:?}"
+        );
+
+        // A brand-new task must not inherit any stale options from the rejected parallel batch.
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "新任务");
+        assert!(trigger);
+        assert!(options.is_none());
+        send_event(&event_tx, response_done("resp_new")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("并行拒绝"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("新任务"))
+        .await
+        .expect("new turn timed out")
+        .expect("new turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn sticky_thinking_survives_parallel_tool_options_rebuild() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, _tools) = make_executor_with_window_manager(
+        Vec::new(),
+        false,
+        Duration::ZERO,
+        Some(Arc::clone(&manager)),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+    )
+    .await;
+    let mut events_rx = engine.subscribe_events();
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "并行思考").await;
+        for call_id in ["call_fail_1", "call_fail_2"] {
+            send_event(
+                &event_tx,
+                function_call_done(
+                    call_id,
+                    "desktop_click",
+                    r#"{"target":"永不存在的按钮"}"#,
+                    Some("resp_parallel"),
+                ),
+            )
+            .await;
+        }
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_plan_after_failures",
+                "task_update_plan",
+                r#"{"goal":"并行修复计划","steps":[{"title":"重试步骤","status":"in_progress"}]}"#,
+                Some("resp_parallel"),
+            ),
+        )
+        .await;
+
+        let (call_id, output, _, options) = expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_fail_1");
+        assert_eq!(output["ok"], false);
+        assert!(options.is_none());
+
+        let (call_id, output, _, options) = expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_fail_2");
+        assert_eq!(output["ok"], false);
+        let options = options.expect("second failure enables thinking");
+        assert_eq!(options.thinking.as_deref(), Some("enabled"));
+
+        let (call_id, output, _, options) = expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_plan_after_failures");
+        assert_eq!(output["ok"], true);
+        let sticky = options.expect("plan output keeps sticky options");
+        assert_eq!(
+            sticky.thinking.as_deref(),
+            Some("enabled"),
+            "parallel plan rebuild must not overwrite thinking=true: {sticky:?}"
+        );
+        assert!(sticky
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("[当前任务进度] 目标：并行修复计划")));
+        send_event(&event_tx, response_done("resp_parallel")).await;
+        send_event(&event_tx, response_done("resp_done")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("并行思考"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    let events = drain_events(&mut events_rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RuntimeEvent::TaskPlanUpdated { summary: Some(summary) }
+            if summary.contains("重试步骤")
+    )));
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn parallel_sibling_rejection_at_round_cap_does_not_mark_budget_error() {
+    let dir = std::env::temp_dir().join(format!(
+        "clawerdive-sibling-reject-test-{}-{}",
+        std::process::id(),
+        now_epoch_ms()
+    ));
+    let logging_config = LoggingConfig {
+        dir: dir.to_string_lossy().into_owned(),
+        enable_metrics_jsonl: true,
+        trace_wire: false,
+        ..LoggingConfig::default()
+    };
+    let metrics = Arc::new(MetricsRegistry::new());
+    let telemetry = Arc::new(
+        TelemetryWriter::open(&logging_config, &[], Arc::clone(&metrics)).expect("telemetry open"),
+    );
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, _tools) = make_executor_with_window_manager(
+        high_risk_delete_controls(),
+        false,
+        Duration::ZERO,
+        Some(Arc::clone(&manager)),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: false,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        Some(Arc::clone(&telemetry)),
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            max_tool_rounds: Some(1),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let mut events_rx = engine.subscribe_events();
+
+    let server = tokio::spawn(async move {
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "并行拒绝");
+        assert!(trigger);
+        assert!(options
+            .expect("initial max-1 warning")
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("剩余 1 轮决策预算")));
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_inspect_ok",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_cap"),
+            ),
+        )
+        .await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_reject_sibling",
+                "desktop_click",
+                r#"{"target":"删除"}"#,
+                Some("resp_cap"),
+            ),
+        )
+        .await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_inspect_ok");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert!(options.expect("round-cap options").disable_tools);
+
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_reject_sibling");
+        assert!(!trigger);
+        assert_eq!(output["code"], "user_rejected");
+        let cleared = options.expect("sibling rejection clears pending wrap-up options");
+        assert!(cleared.is_empty());
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("并行拒绝"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    let events = drain_events(&mut events_rx);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RuntimeEvent::TurnBudgetReached { .. })),
+        "sibling rejection ends turn before wrap-up, so no budget-reached event"
+    );
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+    telemetry.flush();
+    let path = telemetry
+        .metrics_path()
+        .expect("metrics path")
+        .to_path_buf();
+    let contents = std::fs::read_to_string(&path).expect("read metrics");
+    let summaries: Vec<Value> = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["event"] == "turn_summary")
+        .collect();
+    assert!(!summaries.is_empty());
+    assert!(
+        summaries[0]["error"].is_null(),
+        "sibling rejection must not report max_tool_rounds_reached: {:?}",
+        summaries[0]
+    );
+    telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn budget_wrapup_provider_error_still_publishes_turn_budget_reached() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            max_tool_rounds: Some(1),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let mut events_rx = engine.subscribe_events();
+
+    let server = tokio::spawn(async move {
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "收尾报错");
+        assert!(trigger);
+        assert!(options
+            .expect("initial budget warning")
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("剩余 1 轮决策预算")));
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_cap",
+                "desktop_inspect_ui",
+                r#"{"limit":5}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_cap");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert!(options.expect("wrap-up options").disable_tools);
+        send_event(
+            &event_tx,
+            RealtimeEvent::Error {
+                code: Some("server_error".to_owned()),
+                message: "wrapup failed".to_owned(),
+            },
+        )
+        .await;
+    });
+
+    let result = tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("收尾报错"))
+        .await
+        .expect("turn timed out");
+    assert!(result.is_err(), "provider error should surface from turn");
+    let events = drain_events(&mut events_rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RuntimeEvent::TurnBudgetReached {
+            completed_rounds: 1,
+            max_rounds: 1
+        }
+    )));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, RuntimeEvent::ProviderError { .. })));
+    tokio::time::timeout(Duration::from_secs(1), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(engine.state(), dive_core::SessionState::Listening);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn task_update_plan_guide_mode_returns_guide_only_without_plan_or_event() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Guide,
+    )
+    .await;
+    let mut events_rx = engine.subscribe_events();
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "做任务规划").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_plan_guide",
+                "task_update_plan",
+                r#"{"goal":"Guide 计划","steps":[{"title":"步骤一","status":"pending"}]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_plan_guide");
+        assert!(trigger);
+        assert!(options.is_none());
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["guide_only"], true);
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("做任务规划"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    let events = drain_events(&mut events_rx);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RuntimeEvent::TaskPlanUpdated { summary: Some(_) })),
+        "guide mode must not update the active plan"
+    );
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_batch_first_write_failure_does_not_request_verification_frame() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let (frame_tx, frame_rx) = LatestFrameChannel::new();
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let watcher_force = Arc::clone(&force_encode);
+    let watcher_stop = Arc::clone(&stop);
+    let watcher_tx = frame_tx.clone();
+    let watcher = tokio::spawn(async move {
+        while !watcher_stop.load(Ordering::Acquire) {
+            if watcher_force.swap(false, Ordering::AcqRel) {
+                watcher_tx.publish(test_jpeg_frame(b"INITIAL_FRAME"));
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        Some(frame_rx),
+        Some(Arc::clone(&force_encode)),
+        0,
+        EngineTestExtras::default(),
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        let mut images = 0usize;
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) => images += 1,
+                RealtimeCommand::SendText { text, .. } => {
+                    assert_eq!(text, "首步失败");
+                    break;
+                }
+                other => panic!("unexpected command before SendText: {other:?}"),
+            }
+        }
+        assert_eq!(images, 1, "initial turn-start frame expected");
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_batch_first_fail",
+                "desktop_batch",
+                r#"{"goal":"首步失败不验证","steps":[{"op":"focus_window","hwnd":999}]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let mut options = None;
+        let (call_id, output, trigger) = loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) => images += 1,
+                RealtimeCommand::SetNextRequestOptions(value) => options = Some(value),
+                RealtimeCommand::SendFunctionCallOutput {
+                    output,
+                    trigger_response,
+                } => {
+                    let parsed: Value = serde_json::from_str(&output.output).expect("json output");
+                    break (output.call_id, parsed, trigger_response);
+                }
+                other => panic!("unexpected command while waiting batch output: {other:?}"),
+            }
+        };
+        assert_eq!(call_id, "call_batch_first_fail");
+        assert!(trigger);
+        assert!(
+            options
+                .expect("failed batch should enable next-round thinking")
+                .thinking
+                .as_deref()
+                == Some("enabled")
+        );
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["partial"], true);
+        assert_eq!(output["completed_steps"], 0);
+        assert_eq!(output["stopped_at_step"], 1);
+        assert_eq!(output["stopped_reason"], "step_failed");
+        assert_eq!(
+            images, 1,
+            "first-step execution failure with no prior successful write must skip verification frame"
+        );
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("首步失败"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    stop.store(true, Ordering::Release);
+    watcher.abort();
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_batch_open_app_rebaselines_async_window_once_then_catches_later_drift() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, tools) = make_executor_with_window_manager(
+        saved_controls(),
+        false,
+        Duration::ZERO,
+        Some(Arc::clone(&manager)),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+    )
+    .await;
+    let switch_one = Arc::clone(&manager);
+    let switch_two = Arc::clone(&manager);
+
+    let server = tokio::spawn(async move {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            set_mock_foreground(&switch_one, 0x888, "Notepad", "notepad.exe");
+        });
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            set_mock_foreground(&switch_two, 0x999, "Chrome", "chrome.exe");
+        });
+        expect_send_text(&mut cmd_rx, "异步切窗").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_batch_open",
+                "desktop_batch",
+                r#"{"goal":"异步切窗重基线","steps":[{"op":"open_app","name_or_path":"notepad.exe"},{"op":"wait","ms":400},{"op":"click","target":"保存"},{"op":"wait","ms":400},{"op":"click","target":"保存"}]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_batch_open");
+        assert!(trigger);
+        assert_eq!(
+            options
+                .expect("later drift should enable thinking")
+                .thinking
+                .as_deref(),
+            Some("enabled")
+        );
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["partial"], true);
+        assert_eq!(output["completed_steps"], 4);
+        assert_eq!(output["total_steps"], 5);
+        assert_eq!(output["stopped_at_step"], 5);
+        assert_eq!(output["stopped_reason"], "foreground_window_changed");
+        assert_eq!(output["foreground_window"]["hwnd"], 0x999);
+        assert_eq!(output["steps"].as_array().map(Vec::len), Some(4));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("异步切窗"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(
+        tools.system_calls.lock().expect("system calls").as_slice(),
+        &["open:notepad.exe:".to_owned()]
+    );
+    assert_eq!(
+        tools.input_calls.lock().expect("input calls").as_slice(),
+        &["click:140,215,Left".to_owned()]
+    );
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_batch_confirmation_approval_rechecks_privacy_and_drift() {
+    for scenario in ["privacy", "drift"] {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+        let (executor, tools) = make_executor_with_window_manager(
+            high_risk_delete_controls(),
+            false,
+            Duration::ZERO,
+            Some(Arc::clone(&manager)),
+        );
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let (started_tx, mut started_rx) = mpsc::channel::<()>(4);
+        let (decision_tx, decision_rx) = mpsc::channel::<bool>(1);
+        let confirmation = Arc::new(ControlledConfirmationHandler {
+            started_tx,
+            decision_rx: Arc::new(tokio::sync::Mutex::new(Some(decision_rx))),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let privacy_filter = if scenario == "privacy" {
+            Some(Arc::new(
+                PrivacyFilter::from_patterns(&["(?i)1password"]).expect("filter"),
+            ))
+        } else {
+            None
+        };
+        let mut engine = start_engine_extended(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+            None,
+            None,
+            None,
+            None,
+            0,
+            EngineTestExtras {
+                privacy_filter,
+                ..EngineTestExtras::default()
+            },
+        )
+        .await;
+        let switch_manager = Arc::clone(&manager);
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut cmd_rx, "确认后复查").await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_batch_recheck",
+                    "desktop_batch",
+                    r#"{"goal":"确认后复查","steps":[{"op":"click","target":"删除"}]}"#,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            started_rx.recv().await.expect("confirmation should start");
+            if scenario == "privacy" {
+                set_mock_foreground(&switch_manager, 0x444, "1Password - Vault", "1Password.exe");
+            } else {
+                set_mock_foreground(&switch_manager, 0x777, "Explorer", "explorer.exe");
+            }
+            decision_tx.send(true).await.expect("send approval");
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_batch_recheck");
+            assert!(trigger);
+            assert_eq!(
+                options
+                    .expect("stop should enable thinking")
+                    .thinking
+                    .as_deref(),
+                Some("enabled")
+            );
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["partial"], true);
+            assert_eq!(output["completed_steps"], 0);
+            assert_eq!(output["stopped_at_step"], 1);
+            let expected_reason = if scenario == "privacy" {
+                "privacy_paused"
+            } else {
+                "foreground_window_changed"
+            };
+            assert_eq!(output["stopped_reason"], expected_reason);
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.handle_user_text("确认后复查"),
+        )
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert!(
+            tools.input_calls.lock().expect("input calls").is_empty(),
+            "approved step must not execute after {scenario} change"
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn desktop_batch_records_l1_5_localization_metrics_per_step() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, tools) = make_executor_with_window_manager(
+        Vec::new(),
+        false,
+        Duration::ZERO,
+        Some(Arc::clone(&manager)),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let (high_res, _high_res_calls) = mock_high_res_with_raw(raw_bgra_frame(640, 400));
+    let (ocr, ocr_calls) = mock_ocr(title_ocr_page());
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            high_res_frame: Some(high_res),
+            ocr: Some(ocr),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "批量识别").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_batch_ocr",
+                "desktop_batch",
+                r#"{"goal":"批量 OCR 定位","steps":[{"op":"click","target":"天道超","image_xy":[560,220]}]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_batch_ocr");
+        assert!(trigger);
+        assert!(options.is_none());
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["steps"][0]["ok"], true);
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("批量识别"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.localization_uia.ocr_calls, 1);
+    assert_eq!(snapshot.localization_uia.ocr_l15, 1);
+    assert_eq!(
+        tools.input_calls.lock().expect("input calls").as_slice(),
+        &["click:560,220,Left".to_owned()]
+    );
     engine.shutdown().await.expect("shutdown");
 }

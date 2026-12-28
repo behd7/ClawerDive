@@ -23,8 +23,8 @@ use dive_core::telemetry::{now_epoch_ms, SessionId, TelemetryWriter, TurnId, Tur
 use dive_mcp::McpError;
 use dive_providers::grounding::{GroundingProvider, GroundingRequest};
 use dive_providers::realtime::{
-    FunctionCallOutput, FunctionCallRequest, RealtimeEvent, RealtimeEventStream, RealtimeProvider,
-    RealtimeSender, RealtimeSessionConfig,
+    FunctionCallOutput, FunctionCallRequest, NextRequestOptions, RealtimeEvent,
+    RealtimeEventStream, RealtimeProvider, RealtimeSender, RealtimeSessionConfig,
 };
 use dive_safety::{
     classify_tool_action_with_context, evaluate, ActionContext, GateDecision, PrivacyFilter,
@@ -34,7 +34,7 @@ use dive_windows::coords::normalized_to_physical;
 use dive_windows::{
     clamp_point_to_monitor, current_cursor_position, filter_ocr_lines, match_ocr_target,
     MonitorRect, NormalizedPoint as WindowsNormalizedPoint, OcrImageRef, OcrPageResult,
-    OcrProvider, OverlayCommand, OverlayController, PhysicalPoint,
+    OcrProvider, OverlayCommand, OverlayController, PhysicalPoint, WindowInfo,
     DEFAULT_OCR_CONFIDENCE_THRESHOLD,
 };
 use serde_json::json;
@@ -47,8 +47,8 @@ use super::executor::{
     ResolvedTarget, ToolExecutionOutcome, UiaLocalizationTrace,
 };
 use super::tools::{
-    core_tool_definitions, mcp_descriptors_to_tool_definitions, parse_tool_call, DesktopToolCall,
-    WindowFocusAction,
+    core_tool_definitions, mcp_descriptors_to_tool_definitions, parse_tool_call, DesktopBatchStep,
+    DesktopToolCall, TaskPlanStatus, TaskPlanStep, WindowFocusAction,
 };
 
 /// Structured physical abort metadata from a kill switch.
@@ -273,6 +273,13 @@ enum CallLocalizationOutcome {
     Aborted,
 }
 
+#[derive(Debug, Clone)]
+struct TaskPlanState {
+    goal: String,
+    steps: Vec<TaskPlanStep>,
+    note: Option<String>,
+}
+
 /// End-to-end realtime orchestration engine.
 pub struct SessionEngine {
     sender: RealtimeSender,
@@ -334,6 +341,15 @@ pub struct SessionEngine {
     mcp_router: Option<Arc<tokio::sync::Mutex<dive_mcp::McpToolRouter>>>,
     overlay: Option<Arc<dyn OverlayController>>,
     session_config: RealtimeSessionConfig,
+    active_plan: Option<TaskPlanState>,
+    next_turn_needs_thinking: bool,
+    counted_tool_response_ids: HashSet<String>,
+    consecutive_tool_failures: u32,
+    turn_budget_exhausted: bool,
+    turn_budget_reached_published: bool,
+    provider_has_pending_request_options: bool,
+    pending_request_thinking: bool,
+    pending_request_disable_tools: bool,
 }
 
 impl SessionEngine {
@@ -443,6 +459,15 @@ impl SessionEngine {
             mcp_router: deps.mcp_router,
             overlay: deps.overlay,
             session_config,
+            active_plan: None,
+            next_turn_needs_thinking: false,
+            counted_tool_response_ids: HashSet::new(),
+            consecutive_tool_failures: 0,
+            turn_budget_exhausted: false,
+            turn_budget_reached_published: false,
+            provider_has_pending_request_options: false,
+            pending_request_thinking: false,
+            pending_request_disable_tools: false,
         };
 
         if let Some(frames) = deps.frames {
@@ -662,6 +687,201 @@ impl SessionEngine {
         }
     }
 
+    fn task_plan_observation_note(&self) -> Option<String> {
+        let plan = self.active_plan.as_ref()?;
+        let mut text = format!("[当前任务进度] 目标：{}", plan.goal);
+        for (index, step) in plan.steps.iter().enumerate() {
+            text.push_str(&format!(
+                " | {}.{} {}",
+                index + 1,
+                step.status.marker(),
+                step.title
+            ));
+        }
+        if let Some(note) = plan
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            text.push_str(&format!(" | 备注：{note}"));
+        }
+        Some(text)
+    }
+
+    fn build_next_request_options(&mut self) -> NextRequestOptions {
+        let max_rounds = self.max_tool_rounds;
+        let max_rounds_u64 = u64::try_from(max_rounds).unwrap_or(u64::MAX);
+        let budget_now = max_rounds > 0 && self.turn_tool_rounds >= max_rounds_u64;
+        if budget_now || self.turn_budget_exhausted {
+            self.turn_budget_exhausted = true;
+            self.pending_request_disable_tools = true;
+            let mut note = format!(
+                "[收尾提示] 已达本轮最大决策轮次（{max_rounds} 轮），工具已暂停，请勿再调用工具，直接用简明中文汇报：① 已完成的具体操作；② 当前屏幕/窗口状态；③ 剩余待办，并提示用户可点击「继续执行」继续。"
+            );
+            if let Some(plan_note) = self.task_plan_observation_note() {
+                note.push('\n');
+                note.push_str(&plan_note);
+            }
+            return NextRequestOptions {
+                thinking: None,
+                disable_tools: true,
+                observation_note: Some(note),
+            };
+        }
+        if self.next_turn_needs_thinking {
+            self.pending_request_thinking = true;
+            self.next_turn_needs_thinking = false;
+        }
+        let mut note_parts = Vec::new();
+        if let Some(plan_note) = self.task_plan_observation_note() {
+            note_parts.push(plan_note);
+        }
+        if max_rounds > 0 {
+            let remaining = max_rounds
+                .saturating_sub(usize::try_from(self.turn_tool_rounds).unwrap_or(usize::MAX));
+            if (1..=3).contains(&remaining) {
+                note_parts.push(format!(
+                    "[步数提醒] 本轮剩余 {remaining} 轮决策预算，请优先用 desktop_batch 合并剩余可视化操作并尽快完成收尾。"
+                ));
+            }
+        }
+        let thinking = if self.pending_request_thinking && !self.pending_request_disable_tools {
+            Some("enabled".to_owned())
+        } else {
+            None
+        };
+        NextRequestOptions {
+            thinking,
+            disable_tools: false,
+            observation_note: if note_parts.is_empty() {
+                None
+            } else {
+                Some(note_parts.join("\n"))
+            },
+        }
+    }
+
+    async fn apply_next_request_options_before_trigger(&mut self) -> Result<(), EngineError> {
+        let options = self.build_next_request_options();
+        if !options.is_empty() {
+            self.sender
+                .set_next_request_options(options)
+                .await
+                .map_err(|error| EngineError::Provider(error.to_string()))?;
+            self.provider_has_pending_request_options = true;
+            return Ok(());
+        }
+        if self.provider_has_pending_request_options {
+            self.sender
+                .set_next_request_options(NextRequestOptions::default())
+                .await
+                .map_err(|error| EngineError::Provider(error.to_string()))?;
+            self.provider_has_pending_request_options = false;
+        }
+        Ok(())
+    }
+
+    async fn clear_pending_request_options(&mut self) {
+        if self.provider_has_pending_request_options {
+            let _ = self
+                .sender
+                .set_next_request_options(NextRequestOptions::default())
+                .await;
+            self.provider_has_pending_request_options = false;
+        }
+    }
+
+    async fn finish_turn_ended_cleanup(&mut self) {
+        self.clear_pending_request_options().await;
+        self.pending_request_thinking = false;
+        self.pending_request_disable_tools = false;
+        self.turn_budget_exhausted = false;
+        self.next_turn_needs_thinking = false;
+    }
+
+    fn publish_turn_budget_reached(&mut self) {
+        if self.turn_budget_reached_published {
+            return;
+        }
+        self.turn_budget_reached_published = true;
+        if self.turn_error.is_none() {
+            self.turn_error = Some("max_tool_rounds_reached".to_owned());
+        }
+        self.event_bus.publish(RuntimeEvent::TurnBudgetReached {
+            completed_rounds: usize::try_from(self.turn_tool_rounds).unwrap_or(usize::MAX),
+            max_rounds: self.max_tool_rounds,
+        });
+    }
+
+    async fn send_function_output(
+        &mut self,
+        call_id: &str,
+        output: String,
+        trigger_response: bool,
+    ) -> Result<(), EngineError> {
+        if trigger_response {
+            self.apply_next_request_options_before_trigger().await?;
+        }
+        self.sender
+            .send_function_call_output(
+                FunctionCallOutput {
+                    call_id: call_id.to_owned(),
+                    output,
+                },
+                trigger_response,
+            )
+            .await
+            .map_err(|error| EngineError::Provider(error.to_string()))
+    }
+
+    fn note_tool_outcome_for_thinking(&mut self, success: bool) {
+        if success {
+            self.consecutive_tool_failures = 0;
+            return;
+        }
+        self.consecutive_tool_failures = self.consecutive_tool_failures.saturating_add(1);
+        if self.consecutive_tool_failures >= 2 {
+            self.next_turn_needs_thinking = true;
+            self.consecutive_tool_failures = 0;
+        }
+    }
+
+    /// Update recent click history (window length 2) and return true when the
+    /// second click lands within 24px, attaching the actionable hint to output.
+    fn record_click_stagnation(&mut self, output_value: &mut serde_json::Value) -> bool {
+        let x = output_value.get("x").and_then(serde_json::Value::as_i64);
+        let y = output_value.get("y").and_then(serde_json::Value::as_i64);
+        let (Some(x), Some(y)) = (x, y) else {
+            self.recent_click_points.clear();
+            return false;
+        };
+        let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) else {
+            self.recent_click_points.clear();
+            return false;
+        };
+        self.recent_click_points.push((x, y));
+        if self.recent_click_points.len() > 2 {
+            let overflow = self.recent_click_points.len() - 2;
+            self.recent_click_points.drain(..overflow);
+        }
+        if self.recent_click_points.len() >= 2 {
+            let sample = &self.recent_click_points[self.recent_click_points.len() - 2..];
+            let (x1, y1) = sample[0];
+            let (x2, y2) = sample[1];
+            if x1.abs_diff(x2) <= 24 && y1.abs_diff(y2) <= 24 {
+                if let Some(object) = output_value.as_object_mut() {
+                    object.insert(
+                        "hint".to_owned(),
+                        json!("你已连续 2 次点击几乎相同位置，请勿继续重复单击：聊天/搜索列表条目请改用双击（button: \"double_left\"）或按 Enter；若误入搜索弹窗请按 Esc 返回；或改用更精确的 image_xy/目标，仍无响应请向用户说明情况。"),
+                    );
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     fn risk_label(risk: RiskLevel) -> u8 {
         match risk {
             RiskLevel::L0ReadOnly => 0,
@@ -748,16 +968,49 @@ impl SessionEngine {
             .await
     }
 
+    /// Continue the current task after a graceful round-budget wrap-up or a
+    /// user pause, preserving the active task plan and enabling one-shot
+    /// thinking on the first continuation request.
+    pub async fn continue_current_task(&mut self) -> Result<(), EngineError> {
+        if self.state.state() != SessionState::Listening {
+            return Err(EngineError::InvalidState(format!(
+                "cannot continue task while in {}",
+                self.state.state()
+            )));
+        }
+        let turn_id = self.turn_ids.next_id();
+        let span = tracing::info_span!(
+            "turn",
+            session_id = %self.session_id,
+            turn_id = turn_id.0
+        );
+        self.drive_turn(CONTINUE_TASK_PROMPT, turn_id, false, true)
+            .instrument(span)
+            .await
+    }
+
     async fn handle_user_text_with_turn(
         &mut self,
         text: &str,
         turn_id: TurnId,
+    ) -> Result<(), EngineError> {
+        self.drive_turn(text, turn_id, true, false).await
+    }
+
+    async fn drive_turn(
+        &mut self,
+        text: &str,
+        turn_id: TurnId,
+        clear_plan: bool,
+        continue_first: bool,
     ) -> Result<(), EngineError> {
         let input_preview =
             format_sensitive_text(text, self.include_sensitive_content, 160, &self.redactor);
         tracing::info!(
             input = %input_preview,
             chars = text.chars().count(),
+            clear_plan,
+            continue_first,
             "user input received"
         );
         let mut kill_token = self.arm_round()?;
@@ -771,6 +1024,24 @@ impl SessionEngine {
         self.turn_error = None;
         self.recent_click_points.clear();
         self.response_tool_counts.clear();
+        self.counted_tool_response_ids.clear();
+        self.consecutive_tool_failures = 0;
+        self.turn_budget_exhausted = false;
+        self.turn_budget_reached_published = false;
+        self.pending_request_thinking = false;
+        self.pending_request_disable_tools = false;
+        if clear_plan {
+            self.active_plan = None;
+            self.event_bus
+                .publish(RuntimeEvent::TaskPlanUpdated { summary: None });
+        }
+        self.next_turn_needs_thinking = if continue_first {
+            true
+        } else if clear_plan {
+            should_enable_initial_thinking(text)
+        } else {
+            false
+        };
         if self.frame_refresh.is_some() {
             let refresh = self
                 .request_frame_refresh(true, 150, 0, 0, 0, 0, &kill_token)
@@ -784,6 +1055,17 @@ impl SessionEngine {
             }
         }
         self.transition_to(SessionState::Thinking)?;
+        if let Err(error) = self.apply_next_request_options_before_trigger().await {
+            self.event_bus.publish(RuntimeEvent::ProviderError {
+                message: error.to_string(),
+            });
+            self.handle_abort("send_failed").await?;
+            self.end_round();
+            let elapsed_ms = self.current_turn_started.map(elapsed_ms).unwrap_or(0);
+            self.finalize_turn(turn_id, elapsed_ms, Some(&error.to_string()));
+            self.abort_signal = CancellationToken::new();
+            return Err(error);
+        }
         if let Err(error) = self.sender.send_text(text.to_owned(), true).await {
             self.event_bus.publish(RuntimeEvent::ProviderError {
                 message: error.to_string(),
@@ -860,11 +1142,17 @@ impl SessionEngine {
 
             match signal {
                 TurnSignal::Abort(reason) => {
+                    if self.turn_budget_exhausted {
+                        self.publish_turn_budget_reached();
+                    }
                     self.remember_ignored_response_ids(&mut tool_response_ids);
                     self.handle_abort(reason).await?;
                     return Ok(());
                 }
                 TurnSignal::Event(None) => {
+                    if self.turn_budget_exhausted {
+                        self.publish_turn_budget_reached();
+                    }
                     self.event_bus.publish(RuntimeEvent::ProviderError {
                         message: "realtime connection closed".to_owned(),
                     });
@@ -946,6 +1234,12 @@ impl SessionEngine {
                             Some(code) => format!("{code}: {message}"),
                             None => message,
                         };
+                        if self.turn_budget_exhausted {
+                            self.publish_turn_budget_reached();
+                        }
+                        self.provider_has_pending_request_options = false;
+                        self.pending_request_thinking = false;
+                        self.pending_request_disable_tools = false;
                         self.event_bus.publish(RuntimeEvent::ProviderError {
                             message: message.clone(),
                         });
@@ -971,9 +1265,16 @@ impl SessionEngine {
                             );
                             continue;
                         }
+                        let response_already_counted = request
+                            .response_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .is_some_and(|id| self.counted_tool_response_ids.contains(id));
                         if self.max_tool_rounds > 0
                             && self.turn_tool_rounds
                                 >= u64::try_from(self.max_tool_rounds).unwrap_or(u64::MAX)
+                            && !response_already_counted
                         {
                             let limit_text = format!(
                                 "已达到单轮最大操作步数上限（{} 步），已自动停止以防止死循环；请查看当前界面状态后再继续下达指令。",
@@ -999,7 +1300,8 @@ impl SessionEngine {
                                 self.remember_ignored_response_id(Some(id));
                             }
                             self.remember_ignored_response_ids(&mut tool_response_ids);
-                            self.turn_error = Some("max_tool_rounds_reached".to_owned());
+                            self.turn_budget_exhausted = true;
+                            self.publish_turn_budget_reached();
                             self.event_bus
                                 .publish(RuntimeEvent::AssistantTextDone { text: limit_text });
                             if self.state.state() == SessionState::Thinking {
@@ -1017,8 +1319,19 @@ impl SessionEngine {
                             .clone()
                             .unwrap_or_else(|| "__none__".to_owned());
                         *self.response_tool_counts.entry(count_key).or_insert(0) += 1;
-                        self.turn_tool_rounds = self.turn_tool_rounds.saturating_add(1);
-                        self.metrics.record_tool_round();
+                        let count_decision_round = match request
+                            .response_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        {
+                            Some(id) => self.counted_tool_response_ids.insert(id.to_owned()),
+                            None => true,
+                        };
+                        if count_decision_round {
+                            self.turn_tool_rounds = self.turn_tool_rounds.saturating_add(1);
+                            self.metrics.record_tool_round();
+                        }
                         match &request.response_id {
                             Some(id) => {
                                 tool_response_ids.insert(id.clone());
@@ -1035,6 +1348,7 @@ impl SessionEngine {
                                 return Ok(());
                             }
                             ToolOutcome::TurnEnded => {
+                                self.finish_turn_ended_cleanup().await;
                                 self.remember_ignored_response_ids(&mut tool_response_ids);
                                 return Ok(());
                             }
@@ -1049,6 +1363,9 @@ impl SessionEngine {
                                 continue;
                             }
                         }
+                        self.provider_has_pending_request_options = false;
+                        self.pending_request_thinking = false;
+                        self.pending_request_disable_tools = false;
                         let request_ms =
                             self.current_request_elapsed_ms.take().unwrap_or_else(|| {
                                 self.llm_request_started.map(elapsed_ms).unwrap_or(0)
@@ -1128,6 +1445,9 @@ impl SessionEngine {
                             }
                         };
                         if !is_tool_response {
+                            if self.turn_budget_exhausted {
+                                self.publish_turn_budget_reached();
+                            }
                             if self.state.state() == SessionState::Thinking {
                                 self.transition_to(SessionState::Listening)?;
                             } else {
@@ -1204,6 +1524,28 @@ impl SessionEngine {
         if matches!(parsed, DesktopToolCall::DesktopReadScreenText { .. }) {
             return self
                 .handle_read_screen_text(action_id, request, &parsed, kill_token)
+                .await;
+        }
+        if let DesktopToolCall::TaskUpdatePlan { goal, steps, note } = &parsed {
+            return self
+                .handle_task_update_plan(action_id, request, goal, steps, note.as_deref())
+                .await;
+        }
+        if let DesktopToolCall::DesktopBatch {
+            goal,
+            stop_on_window_change,
+            steps,
+        } = &parsed
+        {
+            return self
+                .handle_desktop_batch(
+                    action_id,
+                    request,
+                    goal.as_deref(),
+                    *stop_on_window_change,
+                    steps,
+                    kill_token,
+                )
                 .await;
         }
 
@@ -1333,6 +1675,7 @@ impl SessionEngine {
                         "code": "user_rejected",
                         "message": "User rejected this high-risk operation.",
                     });
+                    self.finish_turn_ended_cleanup().await;
                     self.sender
                         .send_function_call_output(
                             FunctionCallOutput {
@@ -1394,16 +1737,8 @@ impl SessionEngine {
                     "message": "Guide mode never executes actions; provide step-by-step guidance to the user.",
                 });
                 self.transition_to(SessionState::Acting)?;
-                self.sender
-                    .send_function_call_output(
-                        FunctionCallOutput {
-                            call_id: request.call_id.clone(),
-                            output: guide.to_string(),
-                        },
-                        true,
-                    )
-                    .await
-                    .map_err(|error| EngineError::Provider(error.to_string()))?;
+                self.send_function_output(&request.call_id, guide.to_string(), true)
+                    .await?;
                 self.transition_to(SessionState::Verifying)?;
                 self.transition_to(SessionState::Thinking)?;
                 Ok(ToolOutcome::Continue)
@@ -1443,22 +1778,15 @@ impl SessionEngine {
                 );
             }
         }
+        self.note_tool_outcome_for_thinking(false);
         let output = json!({
             "ok": false,
             "code": "invalid_arguments",
             "message": message,
         });
         self.transition_to(SessionState::Acting)?;
-        self.sender
-            .send_function_call_output(
-                FunctionCallOutput {
-                    call_id: request.call_id.clone(),
-                    output: output.to_string(),
-                },
-                true,
-            )
-            .await
-            .map_err(|error| EngineError::Provider(error.to_string()))?;
+        self.send_function_output(&request.call_id, output.to_string(), true)
+            .await?;
         self.transition_to(SessionState::Verifying)?;
         self.transition_to(SessionState::Thinking)?;
         Ok(ToolOutcome::Continue)
@@ -1485,6 +1813,13 @@ impl SessionEngine {
                 approx_xy: Some(point),
                 ..
             } => self.executor.resolve_approx_point(*point).ok(),
+            DesktopToolCall::DesktopScroll {
+                image_xy: Some(point),
+                ..
+            } => {
+                let dims = self.current_image_dims();
+                self.executor.resolve_image_point(*point, dims).ok()
+            }
             _ => None,
         };
         if let Some(point) = point {
@@ -1549,16 +1884,8 @@ impl SessionEngine {
                 "message": "Guide mode never executes actions; provide step-by-step guidance to the user.",
             });
             self.transition_to(SessionState::Acting)?;
-            self.sender
-                .send_function_call_output(
-                    FunctionCallOutput {
-                        call_id: request.call_id.clone(),
-                        output: guide.to_string(),
-                    },
-                    true,
-                )
-                .await
-                .map_err(|error| EngineError::Provider(error.to_string()))?;
+            self.send_function_output(&request.call_id, guide.to_string(), true)
+                .await?;
             self.transition_to(SessionState::Verifying)?;
             self.transition_to(SessionState::Thinking)?;
             return Ok(ToolOutcome::Continue);
@@ -1659,16 +1986,8 @@ impl SessionEngine {
             elapsed_ms: elapsed,
         });
         self.transition_to(SessionState::Acting)?;
-        self.sender
-            .send_function_call_output(
-                FunctionCallOutput {
-                    call_id: request.call_id.clone(),
-                    output: output.to_string(),
-                },
-                true,
-            )
-            .await
-            .map_err(|error| EngineError::Provider(error.to_string()))?;
+        self.send_function_output(&request.call_id, output.to_string(), true)
+            .await?;
         self.transition_to(SessionState::Verifying)?;
         self.transition_to(SessionState::Thinking)?;
         Ok(ToolOutcome::Continue)
@@ -1712,16 +2031,8 @@ impl SessionEngine {
                 "message": "Guide mode never executes actions; provide step-by-step guidance to the user.",
             });
             self.transition_to(SessionState::Acting)?;
-            self.sender
-                .send_function_call_output(
-                    FunctionCallOutput {
-                        call_id: request.call_id.clone(),
-                        output: guide.to_string(),
-                    },
-                    true,
-                )
-                .await
-                .map_err(|error| EngineError::Provider(error.to_string()))?;
+            self.send_function_output(&request.call_id, guide.to_string(), true)
+                .await?;
             self.transition_to(SessionState::Verifying)?;
             self.transition_to(SessionState::Thinking)?;
             return Ok(ToolOutcome::Continue);
@@ -1737,6 +2048,7 @@ impl SessionEngine {
         else {
             return Ok(ToolOutcome::Aborted);
         };
+        self.note_tool_outcome_for_thinking(success);
         let elapsed = elapsed_ms(started);
         self.metrics
             .record_tool_exec(tool_name, success, elapsed, false, false);
@@ -1763,16 +2075,8 @@ impl SessionEngine {
             elapsed_ms: elapsed,
         });
         self.transition_to(SessionState::Acting)?;
-        self.sender
-            .send_function_call_output(
-                FunctionCallOutput {
-                    call_id: request.call_id.clone(),
-                    output: output.to_string(),
-                },
-                true,
-            )
-            .await
-            .map_err(|error| EngineError::Provider(error.to_string()))?;
+        self.send_function_output(&request.call_id, output.to_string(), true)
+            .await?;
         self.transition_to(SessionState::Verifying)?;
         self.transition_to(SessionState::Thinking)?;
         Ok(ToolOutcome::Continue)
@@ -2091,16 +2395,8 @@ impl SessionEngine {
                     "message": "Guide mode never executes actions; provide step-by-step guidance to the user.",
                 });
                 self.transition_to(SessionState::Acting)?;
-                self.sender
-                    .send_function_call_output(
-                        FunctionCallOutput {
-                            call_id: request.call_id.clone(),
-                            output: guide.to_string(),
-                        },
-                        true,
-                    )
-                    .await
-                    .map_err(|error| EngineError::Provider(error.to_string()))?;
+                self.send_function_output(&request.call_id, guide.to_string(), true)
+                    .await?;
                 self.transition_to(SessionState::Verifying)?;
                 self.transition_to(SessionState::Thinking)?;
                 return Ok(ToolOutcome::Continue);
@@ -2166,6 +2462,7 @@ impl SessionEngine {
                         "code": "user_rejected",
                         "message": "User rejected this high-risk operation.",
                     });
+                    self.finish_turn_ended_cleanup().await;
                     self.sender
                         .send_function_call_output(
                             FunctionCallOutput {
@@ -2258,6 +2555,7 @@ impl SessionEngine {
                 (output, false, Some(code))
             }
         };
+        self.note_tool_outcome_for_thinking(success);
         self.metrics
             .record_tool_exec(&request.name, success, elapsed, false, false);
         if let Some(writer) = &self.telemetry {
@@ -2282,16 +2580,8 @@ impl SessionEngine {
             success,
             elapsed_ms: elapsed,
         });
-        self.sender
-            .send_function_call_output(
-                FunctionCallOutput {
-                    call_id: request.call_id.clone(),
-                    output: output.to_string(),
-                },
-                true,
-            )
-            .await
-            .map_err(|error| EngineError::Provider(error.to_string()))?;
+        self.send_function_output(&request.call_id, output.to_string(), true)
+            .await?;
         self.transition_to(SessionState::Verifying)?;
         self.transition_to(SessionState::Thinking)?;
         Ok(ToolOutcome::Continue)
@@ -2315,9 +2605,8 @@ impl SessionEngine {
                 ..
             } => (Some(target.as_str()), None, None),
             DesktopToolCall::DesktopScroll {
-                target: Some(target),
-                ..
-            } => (Some(target.as_str()), None, None),
+                target, image_xy, ..
+            } => (target.as_deref(), None, *image_xy),
             _ => (None, None, None),
         };
         let image_dims = self.current_image_dims();
@@ -2524,7 +2813,9 @@ impl SessionEngine {
             );
             return Ok(self.fallback_after_grounding(target, approx_xy, image_point, trace));
         }
-        self.transition_to(SessionState::Grounding)?;
+        if self.state.state() != SessionState::Acting {
+            self.transition_to(SessionState::Grounding)?;
+        }
         if let Some(signals) = &self.capture_signals {
             signals.force_high_res.store(true, Ordering::Release);
         }
@@ -2658,6 +2949,854 @@ impl SessionEngine {
         }
     }
 
+    fn stamp_action_seq(&mut self) -> u64 {
+        if let Some(signals) = &self.capture_signals {
+            self.next_action_seq = self.next_action_seq.saturating_add(1).max(1);
+            let seq = self.next_action_seq;
+            signals
+                .action_epoch_ms
+                .store(now_epoch_ms(), Ordering::Release);
+            signals.action_seq.store(seq, Ordering::Release);
+            seq
+        } else {
+            0
+        }
+    }
+
+    async fn finish_batch_frame_verification(
+        &mut self,
+        action_seq: u64,
+        kill_token: &CancellationToken,
+    ) -> Result<bool, EngineError> {
+        let action_finished_ms = now_epoch_ms();
+        self.transition_to(SessionState::Verifying)?;
+        if self.frame_refresh.is_some() {
+            if self.capture_signals.is_some() {
+                let timeout = if self.verify_delay_ms > 0 {
+                    self.verify_delay_ms.max(250).saturating_add(120)
+                } else {
+                    0
+                };
+                let first = self
+                    .request_frame_refresh(
+                        false,
+                        timeout,
+                        action_seq,
+                        action_finished_ms,
+                        80,
+                        220,
+                        kill_token,
+                    )
+                    .await?;
+                if first == RefreshOutcome::Aborted {
+                    return Ok(false);
+                }
+                if first == RefreshOutcome::NeedsFallback {
+                    let fallback = self
+                        .request_frame_refresh(
+                            true,
+                            200,
+                            action_seq,
+                            action_finished_ms,
+                            0,
+                            0,
+                            kill_token,
+                        )
+                        .await?;
+                    if fallback == RefreshOutcome::Aborted {
+                        return Ok(false);
+                    }
+                }
+            } else {
+                let first_timeout = if self.verify_delay_ms > 0 {
+                    self.verify_delay_ms.saturating_add(120)
+                } else {
+                    0
+                };
+                let first = self
+                    .request_frame_refresh(false, first_timeout, 0, 0, 0, 0, kill_token)
+                    .await?;
+                if first == RefreshOutcome::Aborted {
+                    return Ok(false);
+                }
+                if matches!(
+                    first,
+                    RefreshOutcome::TimedOut | RefreshOutcome::NeedsFallback
+                ) {
+                    let fallback = self
+                        .request_frame_refresh(true, 200, 0, 0, 0, 0, kill_token)
+                        .await?;
+                    if fallback == RefreshOutcome::Aborted {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn ensure_batch_state(&mut self, target: SessionState) -> Result<(), EngineError> {
+        let current = self.state.state();
+        if current == target {
+            return Ok(());
+        }
+        if current == SessionState::Acting
+            && matches!(target, SessionState::Confirming | SessionState::Grounding)
+        {
+            // Acting cannot legally jump directly to Confirming/Grounding;
+            // cycle through a no-capture routing path without touching frames.
+            self.transition_to(SessionState::Verifying)?;
+            self.transition_to(SessionState::Thinking)?;
+            self.transition_to(SessionState::ToolRouting)?;
+        }
+        self.transition_to(target)?;
+        Ok(())
+    }
+
+    fn batch_foreground_brief(window: Option<&WindowInfo>) -> serde_json::Value {
+        match window {
+            Some(window) => json!({
+                "hwnd": window.hwnd,
+                "title": window.title,
+                "process_name": window.process_name,
+            }),
+            None => serde_json::Value::Null,
+        }
+    }
+
+    async fn handle_task_update_plan(
+        &mut self,
+        action_id: dive_core::ActionId,
+        request: &FunctionCallRequest,
+        goal: &str,
+        steps: &[TaskPlanStep],
+        note: Option<&str>,
+    ) -> Result<ToolOutcome, EngineError> {
+        let started = Instant::now();
+        let risk = RiskLevel::L0ReadOnly;
+        let decision = evaluate(self.mode, risk, self.confirm_high_risk);
+        self.metrics.record_safety_risk(Self::risk_label(risk));
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_safety_decision(
+                    &self.session_id,
+                    turn_id,
+                    "task_update_plan",
+                    "L0",
+                    decision_label(decision),
+                );
+            }
+        }
+        if decision == GateDecision::GuideOnly {
+            let guide = json!({
+                "ok": false,
+                "guide_only": true,
+                "message": "Guide mode never executes actions; provide step-by-step guidance to the user.",
+            });
+            self.transition_to(SessionState::Acting)?;
+            self.send_function_output(&request.call_id, guide.to_string(), true)
+                .await?;
+            self.transition_to(SessionState::Verifying)?;
+            self.transition_to(SessionState::Thinking)?;
+            return Ok(ToolOutcome::Continue);
+        }
+        self.event_bus.publish(RuntimeEvent::ToolStarted {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: "task_update_plan".to_owned(),
+        });
+        let done_count = steps
+            .iter()
+            .filter(|step| step.status == TaskPlanStatus::Done)
+            .count();
+        let total = steps.len();
+        let focus_title = steps
+            .iter()
+            .find(|step| step.status == TaskPlanStatus::InProgress)
+            .or_else(|| {
+                steps
+                    .iter()
+                    .find(|step| step.status != TaskPlanStatus::Done)
+            })
+            .or_else(|| steps.last())
+            .map(|step| step.title.clone())
+            .unwrap_or_else(|| goal.to_owned());
+        let summary = format!("进度 {done_count}/{total} · {focus_title}");
+        self.active_plan = Some(TaskPlanState {
+            goal: goal.to_owned(),
+            steps: steps.to_vec(),
+            note: note.map(str::to_owned),
+        });
+        self.event_bus.publish(RuntimeEvent::TaskPlanUpdated {
+            summary: Some(summary),
+        });
+        let output = json!({
+            "ok": true,
+            "completed": done_count,
+            "total": total,
+        });
+        self.transition_to(SessionState::Acting)?;
+        let elapsed = elapsed_ms(started);
+        self.metrics
+            .record_tool_exec("task_update_plan", true, elapsed, false, false);
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_tool_exec(
+                    &self.session_id,
+                    turn_id,
+                    Some(action_id.get()),
+                    "task_update_plan",
+                    &request.call_id,
+                    true,
+                    elapsed,
+                    None,
+                    None,
+                );
+            }
+        }
+        self.note_tool_outcome_for_thinking(true);
+        self.event_bus.publish(RuntimeEvent::ToolFinished {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: "task_update_plan".to_owned(),
+            success: true,
+            elapsed_ms: elapsed,
+        });
+        self.send_function_output(&request.call_id, output.to_string(), true)
+            .await?;
+        self.transition_to(SessionState::Verifying)?;
+        self.transition_to(SessionState::Thinking)?;
+        Ok(ToolOutcome::Continue)
+    }
+
+    fn record_batch_step_observation(
+        &self,
+        tool: &DesktopToolCall,
+        outcome: &ToolExecutionOutcome,
+        action_id: dive_core::ActionId,
+        call_id: &str,
+    ) {
+        if let Some(source) = outcome.localization_source {
+            self.metrics.record_localization_source(source);
+        }
+        if let Some(uia_elapsed) = outcome.uia_elapsed_ms {
+            self.metrics.record_uia_call(
+                uia_elapsed,
+                u64::try_from(outcome.uia_visited_nodes.unwrap_or(0)).unwrap_or(u64::MAX),
+                outcome.uia_truncated,
+                outcome.uia_timed_out,
+            );
+        }
+        if matches!(tool.tool_name(), "system_clipboard" | "desktop_type") {
+            self.metrics
+                .record_clipboard_retry_count(dive_windows::clipboard_retry_count());
+        }
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_tool_exec(
+                    &self.session_id,
+                    turn_id,
+                    Some(action_id.get()),
+                    tool.tool_name(),
+                    call_id,
+                    outcome.success,
+                    outcome.elapsed_ms,
+                    outcome.error_code.as_deref(),
+                    outcome.localization_source.map(LocalizationSource::as_str),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_desktop_batch(
+        &mut self,
+        action_id: dive_core::ActionId,
+        request: &FunctionCallRequest,
+        goal: Option<&str>,
+        stop_on_window_change: bool,
+        steps: &[DesktopBatchStep],
+        kill_token: &mut CancellationToken,
+    ) -> Result<ToolOutcome, EngineError> {
+        let started = Instant::now();
+        self.event_bus.publish(RuntimeEvent::ToolStarted {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: "desktop_batch".to_owned(),
+        });
+        let total_steps = steps.len();
+        let mut step_results: Vec<serde_json::Value> = Vec::new();
+        let mut completed_steps = 0usize;
+        let mut stopped_reason: Option<&'static str> = None;
+        let mut stopped_at_step: Option<usize> = None;
+        let mut last_error_code: Option<String> = None;
+        let mut executed_write = false;
+        let mut final_action_seq = 0u64;
+        let mut expect_window_change = false;
+        let mut expected_hwnd = self.executor.foreground_window_info().await.map(|w| w.hwnd);
+
+        for (index, step) in steps.iter().enumerate() {
+            if kill_token.is_cancelled() || self.abort_signal.is_cancelled() {
+                self.handle_abort("kill_switch_during_batch").await?;
+                return Ok(ToolOutcome::Aborted);
+            }
+            if self.privacy_blocked_now().await {
+                stopped_reason = Some("privacy_paused");
+                stopped_at_step = Some(index + 1);
+                break;
+            }
+            let current_window = self.executor.foreground_window_info().await;
+            let current_hwnd = current_window.as_ref().map(|window| window.hwnd);
+            let switch_step = matches!(
+                step,
+                DesktopBatchStep::FocusWindow { .. } | DesktopBatchStep::OpenApp { .. }
+            );
+            if stop_on_window_change && !switch_step {
+                if expected_hwnd.is_none() {
+                    expected_hwnd = current_hwnd;
+                } else if expect_window_change {
+                    if let Some(cur) = current_hwnd {
+                        if Some(cur) != expected_hwnd {
+                            // OpenApp launched a new foreground window; accept the
+                            // new HWND as baseline before enforcing drift checks.
+                            expected_hwnd = Some(cur);
+                            expect_window_change = false;
+                        } else if !matches!(step, DesktopBatchStep::Wait { .. }) {
+                            // Entering the first non-wait step closes the async
+                            // OpenApp grace window; later changes are real drift.
+                            expect_window_change = false;
+                        }
+                    }
+                }
+                if let (Some(prev), Some(cur)) = (expected_hwnd, current_hwnd) {
+                    if cur != prev {
+                        stopped_reason = Some("foreground_window_changed");
+                        stopped_at_step = Some(index + 1);
+                        break;
+                    }
+                }
+            }
+            let foreground = current_window
+                .as_ref()
+                .map(|window| (window.title.clone(), window.process_name.clone()));
+
+            if let DesktopBatchStep::Wait { ms } = step {
+                let risk = RiskLevel::L0ReadOnly;
+                let decision = evaluate(self.mode, risk, self.confirm_high_risk);
+                self.metrics.record_safety_risk(Self::risk_label(risk));
+                if let Some(writer) = &self.telemetry {
+                    if let Some(turn_id) = self.current_turn_id {
+                        writer.write_safety_decision(
+                            &self.session_id,
+                            turn_id,
+                            "wait",
+                            "L0",
+                            decision_label(decision),
+                        );
+                    }
+                }
+                if decision == GateDecision::GuideOnly {
+                    stopped_reason = Some("guide_only");
+                    stopped_at_step = Some(index + 1);
+                    break;
+                }
+                let kill = kill_token.clone();
+                let user_abort = self.abort_signal.clone();
+                tokio::select! {
+                    biased;
+                    _ = kill.cancelled() => {
+                        self.handle_abort("kill_switch_during_batch_wait").await?;
+                        return Ok(ToolOutcome::Aborted);
+                    }
+                    _ = user_abort.cancelled() => {
+                        self.handle_abort("user_abort_during_batch_wait").await?;
+                        return Ok(ToolOutcome::Aborted);
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(*ms)) => {}
+                }
+                step_results.push(json!({
+                    "step": index + 1,
+                    "op": "wait",
+                    "ok": true,
+                    "summary": step.summary(),
+                    "output": {"ok": true, "waited_ms": ms},
+                }));
+                completed_steps += 1;
+                continue;
+            }
+
+            let Some(tool) = step.to_tool_call() else {
+                stopped_reason = Some("step_failed");
+                stopped_at_step = Some(index + 1);
+                last_error_code = Some("unsupported_step".to_owned());
+                break;
+            };
+            let action_context = ActionContext {
+                window_title: foreground.as_ref().map(|(title, _)| title.as_str()),
+                process_name: foreground.as_ref().map(|(_, process)| process.as_str()),
+                press_enter: tool.press_enter(),
+            };
+            let risk_subject = tool
+                .hotkey_combo()
+                .or_else(|| tool.classification_target().map(str::to_owned));
+            let risk = classify_tool_action_with_context(
+                tool.tool_name(),
+                risk_subject.as_deref(),
+                &action_context,
+            );
+            let decision = evaluate(self.mode, risk, self.confirm_high_risk);
+            let risk_level = Self::risk_label(risk);
+            self.metrics.record_safety_risk(risk_level);
+            if let Some(writer) = &self.telemetry {
+                if let Some(turn_id) = self.current_turn_id {
+                    writer.write_safety_decision(
+                        &self.session_id,
+                        turn_id,
+                        tool.tool_name(),
+                        &format!("L{risk_level}"),
+                        decision_label(decision),
+                    );
+                }
+            }
+            if decision == GateDecision::GuideOnly {
+                stopped_reason = Some("guide_only");
+                stopped_at_step = Some(index + 1);
+                break;
+            }
+            let mut foreground_for_localize = foreground;
+            if decision == GateDecision::RequireConfirmation {
+                self.ensure_batch_state(SessionState::Confirming)?;
+                if let Some(switch) = self.kill_switch.as_ref() {
+                    switch.disarm();
+                }
+                if let Some(bounds) =
+                    self.confirmation_highlight_bounds(&tool, foreground_for_localize.as_ref())
+                {
+                    self.emit_confirmation_highlight(bounds);
+                }
+                let summary = tool.summary();
+                self.event_bus.publish(RuntimeEvent::ConfirmationRequested {
+                    action_id,
+                    tool_name: tool.tool_name().to_owned(),
+                    summary: summary.clone(),
+                });
+                let summary_preview = format_sensitive_text(
+                    &summary,
+                    self.include_sensitive_content,
+                    160,
+                    &self.redactor,
+                );
+                tracing::info!(
+                    tool = tool.tool_name(),
+                    summary = %summary_preview,
+                    "batch step high-risk confirmation requested"
+                );
+                let confirmation = Arc::clone(&self.confirmation);
+                let tool_name = tool.tool_name().to_owned();
+                let confirm_future = confirmation.confirm(&tool_name, &summary);
+                tokio::pin!(confirm_future);
+                let approved = {
+                    let user_abort = self.abort_signal.clone();
+                    tokio::select! {
+                        biased;
+                        _ = user_abort.cancelled() => None,
+                        approved = &mut confirm_future => Some(approved),
+                    }
+                };
+                let Some(approved) = approved else {
+                    self.handle_abort("user_abort_during_confirmation").await?;
+                    return Ok(ToolOutcome::Aborted);
+                };
+                if !approved {
+                    self.send_overlay(OverlayCommand::Clear);
+                    self.metrics.record_confirmation(false);
+                    if let Some(writer) = &self.telemetry {
+                        if let Some(turn_id) = self.current_turn_id {
+                            writer.write_safety_decision(
+                                &self.session_id,
+                                turn_id,
+                                tool.tool_name(),
+                                &format!("L{risk_level}"),
+                                "rejected",
+                            );
+                        }
+                    }
+                    let mut rejected_steps = step_results.clone();
+                    rejected_steps.push(json!({
+                        "step": index + 1,
+                        "op": step.op_name(),
+                        "ok": false,
+                        "summary": step.summary(),
+                        "output": {"ok": false, "code": "user_rejected"},
+                    }));
+                    let final_window = self.executor.foreground_window_info().await;
+                    let output = json!({
+                        "ok": false,
+                        "partial": true,
+                        "goal": goal.unwrap_or(""),
+                        "completed_steps": completed_steps,
+                        "total_steps": total_steps,
+                        "stopped_at_step": index + 1,
+                        "stopped_reason": "user_rejected",
+                        "code": "user_rejected",
+                        "message": "User rejected this high-risk operation.",
+                        "foreground_window": Self::batch_foreground_brief(final_window.as_ref()),
+                        "steps": rejected_steps,
+                    });
+                    let elapsed = elapsed_ms(started);
+                    self.metrics
+                        .record_tool_exec("desktop_batch", false, elapsed, false, false);
+                    if let Some(writer) = &self.telemetry {
+                        if let Some(turn_id) = self.current_turn_id {
+                            writer.write_tool_exec(
+                                &self.session_id,
+                                turn_id,
+                                Some(action_id.get()),
+                                "desktop_batch",
+                                &request.call_id,
+                                false,
+                                elapsed,
+                                Some("user_rejected"),
+                                None,
+                            );
+                        }
+                    }
+                    self.event_bus.publish(RuntimeEvent::ToolFinished {
+                        action_id,
+                        call_id: request.call_id.clone(),
+                        tool_name: "desktop_batch".to_owned(),
+                        success: false,
+                        elapsed_ms: elapsed,
+                    });
+                    self.note_tool_outcome_for_thinking(false);
+                    self.finish_turn_ended_cleanup().await;
+                    self.send_function_output(&request.call_id, output.to_string(), false)
+                        .await?;
+                    self.transition_to(SessionState::Listening)?;
+                    return Ok(ToolOutcome::TurnEnded);
+                }
+                self.metrics.record_confirmation(true);
+                if let Some(writer) = &self.telemetry {
+                    if let Some(turn_id) = self.current_turn_id {
+                        writer.write_safety_decision(
+                            &self.session_id,
+                            turn_id,
+                            tool.tool_name(),
+                            &format!("L{risk_level}"),
+                            "approved",
+                        );
+                    }
+                }
+                *kill_token = self.arm_round()?;
+                if self.privacy_blocked_now().await {
+                    self.send_overlay(OverlayCommand::Clear);
+                    stopped_reason = Some("privacy_paused");
+                    stopped_at_step = Some(index + 1);
+                    break;
+                }
+                let fresh_window = self.executor.foreground_window_info().await;
+                if stop_on_window_change {
+                    if let (Some(prev), Some(cur)) = (
+                        expected_hwnd,
+                        fresh_window.as_ref().map(|window| window.hwnd),
+                    ) {
+                        if cur != prev {
+                            self.send_overlay(OverlayCommand::Clear);
+                            stopped_reason = Some("foreground_window_changed");
+                            stopped_at_step = Some(index + 1);
+                            break;
+                        }
+                    }
+                }
+                foreground_for_localize =
+                    fresh_window.map(|window| (window.title, window.process_name));
+            }
+
+            let localization = match self
+                .localize_call(&tool, &*kill_token, foreground_for_localize.as_ref())
+                .await?
+            {
+                CallLocalizationOutcome::Proceed(localization) => localization,
+                CallLocalizationOutcome::Aborted => return Ok(ToolOutcome::Aborted),
+            };
+            if let Some(failure) = localization.failure {
+                let outcome = self
+                    .executor
+                    .execute_localization_failure(
+                        action_id,
+                        &tool,
+                        &failure.code,
+                        &failure.message,
+                        failure.uia_trace.clone(),
+                    )
+                    .await;
+                self.record_batch_step_observation(&tool, &outcome, action_id, &request.call_id);
+                step_results.push(json!({
+                    "step": index + 1,
+                    "op": step.op_name(),
+                    "ok": false,
+                    "summary": step.summary(),
+                    "output": outcome.output,
+                }));
+                stopped_reason = Some("step_failed");
+                stopped_at_step = Some(index + 1);
+                last_error_code = outcome.error_code.or(Some(failure.code));
+                break;
+            }
+            self.ensure_batch_state(SessionState::Acting)?;
+            let glide_eligible = self.overlay.is_some()
+                && !self.executor.is_dry_run()
+                && localization.failure.is_none()
+                && localization.resolved.is_some()
+                && matches!(
+                    tool,
+                    DesktopToolCall::DesktopClick { .. }
+                        | DesktopToolCall::DesktopType {
+                            target: Some(_),
+                            ..
+                        }
+                        | DesktopToolCall::DesktopScroll { .. }
+                );
+            if glide_eligible {
+                if let Some(resolved) = localization.resolved.as_ref() {
+                    if !self
+                        .emit_cursor_glide_for_point(
+                            resolved.point,
+                            BATCH_CURSOR_GLIDE_MS,
+                            BATCH_CURSOR_HOLD_MS,
+                            &*kill_token,
+                        )
+                        .await?
+                    {
+                        return Ok(ToolOutcome::Aborted);
+                    }
+                }
+            }
+            let step_action_seq = if modifies_screen(&tool) {
+                self.stamp_action_seq()
+            } else {
+                0
+            };
+            let execution = {
+                let executor = Arc::clone(&self.executor);
+                let tool_clone = tool.clone();
+                let resolved_clone = localization.resolved.clone();
+                async move {
+                    executor
+                        .execute_resolved(action_id, &tool_clone, resolved_clone)
+                        .await
+                }
+            };
+            tokio::pin!(execution);
+            let outcome = {
+                let kill = kill_token.clone();
+                let user_abort = self.abort_signal.clone();
+                tokio::select! {
+                    biased;
+                    _ = kill.cancelled() => None,
+                    _ = user_abort.cancelled() => None,
+                    outcome = &mut execution => Some(outcome),
+                }
+            };
+            let Some(outcome) = outcome else {
+                self.handle_abort("kill_switch_during_batch_step").await?;
+                return Ok(ToolOutcome::Aborted);
+            };
+            self.record_batch_step_observation(&tool, &outcome, action_id, &request.call_id);
+            let mut output_value = outcome.output.clone();
+            if matches!(tool, DesktopToolCall::DesktopClick { .. })
+                && outcome.success
+                && self.record_click_stagnation(&mut output_value)
+            {
+                self.next_turn_needs_thinking = true;
+            }
+            step_results.push(json!({
+                "step": index + 1,
+                "op": step.op_name(),
+                "ok": outcome.success,
+                "summary": step.summary(),
+                "output": output_value,
+            }));
+            if outcome.success {
+                executed_write = true;
+                if step_action_seq > 0 {
+                    final_action_seq = step_action_seq;
+                }
+                completed_steps += 1;
+                if matches!(step, DesktopBatchStep::OpenApp { .. }) {
+                    expected_hwnd = self
+                        .executor
+                        .foreground_window_info()
+                        .await
+                        .map(|window| window.hwnd);
+                    expect_window_change = true;
+                } else if matches!(step, DesktopBatchStep::FocusWindow { .. }) {
+                    expected_hwnd = self
+                        .executor
+                        .foreground_window_info()
+                        .await
+                        .map(|window| window.hwnd);
+                    expect_window_change = false;
+                }
+                let next_is_non_wait = steps
+                    .get(index + 1)
+                    .is_some_and(|next| !matches!(next, DesktopBatchStep::Wait { .. }));
+                if next_is_non_wait {
+                    let kill = kill_token.clone();
+                    let user_abort = self.abort_signal.clone();
+                    tokio::select! {
+                        biased;
+                        _ = kill.cancelled() => {
+                            self.handle_abort("kill_switch_during_batch_delay").await?;
+                            return Ok(ToolOutcome::Aborted);
+                        }
+                        _ = user_abort.cancelled() => {
+                            self.handle_abort("user_abort_during_batch_delay").await?;
+                            return Ok(ToolOutcome::Aborted);
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(BATCH_DEFAULT_STEP_DELAY_MS)) => {}
+                    }
+                }
+            } else {
+                stopped_reason = Some("step_failed");
+                stopped_at_step = Some(index + 1);
+                last_error_code = outcome
+                    .error_code
+                    .clone()
+                    .or_else(|| {
+                        output_value
+                            .get("code")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| Some("step_failed".to_owned()));
+                break;
+            }
+        }
+
+        let was_guide_only = stopped_reason == Some("guide_only");
+        if matches!(
+            stopped_reason,
+            Some("foreground_window_changed" | "step_failed" | "privacy_paused")
+        ) {
+            self.next_turn_needs_thinking = true;
+        }
+        let final_window = self.executor.foreground_window_info().await;
+        let partial = stopped_reason.is_some() || completed_steps < total_steps;
+        let ok = !partial;
+        let mut output = json!({
+            "ok": ok,
+            "partial": partial,
+            "goal": goal.unwrap_or(""),
+            "completed_steps": completed_steps,
+            "total_steps": total_steps,
+            "stopped_at_step": stopped_at_step,
+            "stopped_reason": stopped_reason,
+            "foreground_window": Self::batch_foreground_brief(final_window.as_ref()),
+            "steps": step_results,
+        });
+        if was_guide_only {
+            output["guide_only"] = json!(true);
+            output["message"] = json!(
+                "Guide mode never executes actions; provide step-by-step guidance to the user."
+            );
+        }
+        if let Some(code) = last_error_code.as_deref() {
+            output["error_code"] = json!(code);
+        }
+        let elapsed = elapsed_ms(started);
+        self.metrics
+            .record_tool_exec("desktop_batch", ok, elapsed, false, false);
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                let error_code =
+                    last_error_code
+                        .as_deref()
+                        .or(if ok { None } else { stopped_reason });
+                writer.write_tool_exec(
+                    &self.session_id,
+                    turn_id,
+                    Some(action_id.get()),
+                    "desktop_batch",
+                    &request.call_id,
+                    ok,
+                    elapsed,
+                    error_code,
+                    None,
+                );
+            }
+        }
+        self.event_bus.publish(RuntimeEvent::ToolFinished {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: "desktop_batch".to_owned(),
+            success: ok,
+            elapsed_ms: elapsed,
+        });
+        self.note_tool_outcome_for_thinking(ok);
+
+        if executed_write {
+            self.ensure_batch_state(SessionState::Acting)?;
+            if !self
+                .finish_batch_frame_verification(final_action_seq, &*kill_token)
+                .await?
+            {
+                return Ok(ToolOutcome::Aborted);
+            }
+            self.send_function_output(&request.call_id, output.to_string(), true)
+                .await?;
+            self.transition_to(SessionState::Thinking)?;
+        } else {
+            self.ensure_batch_state(SessionState::Acting)?;
+            self.send_function_output(&request.call_id, output.to_string(), true)
+                .await?;
+            self.transition_to(SessionState::Verifying)?;
+            self.transition_to(SessionState::Thinking)?;
+        }
+        Ok(ToolOutcome::Continue)
+    }
+
+    async fn emit_cursor_glide_for_point(
+        &mut self,
+        point: PhysicalPoint,
+        duration_ms: u64,
+        hold_ms: u64,
+        kill_token: &CancellationToken,
+    ) -> Result<bool, EngineError> {
+        if self.overlay.is_none() || self.executor.is_dry_run() {
+            return Ok(true);
+        }
+        let from = current_cursor_position().ok();
+        self.send_overlay(OverlayCommand::MoveCursor {
+            from,
+            to: point,
+            duration_ms,
+            hold_ms,
+        });
+        let glide_delay = if duration_ms == CURSOR_GLIDE_DURATION_MS {
+            self.cursor_glide_delay_ms
+        } else {
+            duration_ms
+        };
+        if glide_delay == 0 {
+            return Ok(true);
+        }
+        let kill = kill_token.clone();
+        let user_abort = self.abort_signal.clone();
+        tokio::select! {
+            biased;
+            _ = kill.cancelled() => {
+                self.handle_abort("kill_switch_during_cursor_glide").await?;
+                Ok(false)
+            }
+            _ = user_abort.cancelled() => {
+                self.handle_abort("user_abort_during_cursor_glide").await?;
+                Ok(false)
+            }
+            _ = tokio::time::sleep(Duration::from_millis(glide_delay)) => Ok(true),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_and_report(
         &mut self,
@@ -2675,9 +3814,7 @@ impl SessionEngine {
         });
         let modifies_screen = modifies_screen(call);
         let mut action_seq = 0u64;
-        let glide_eligible = self.overlay.is_some()
-            && !self.executor.is_dry_run()
-            && localization_failure.is_none()
+        let glide_eligible = localization_failure.is_none()
             && resolved_target.is_some()
             && matches!(
                 call,
@@ -2686,36 +3823,20 @@ impl SessionEngine {
                         target: Some(_),
                         ..
                     }
-                    | DesktopToolCall::DesktopScroll {
-                        target: Some(_),
-                        ..
-                    }
+                    | DesktopToolCall::DesktopScroll { .. }
             );
         if glide_eligible {
             if let Some(resolved) = resolved_target.as_ref() {
-                let from = current_cursor_position().ok();
-                self.send_overlay(OverlayCommand::MoveCursor {
-                    from,
-                    to: resolved.point,
-                    duration_ms: 360,
-                    hold_ms: 1300,
-                });
-                let glide_delay = self.cursor_glide_delay_ms;
-                if glide_delay > 0 {
-                    let kill = kill_token.clone();
-                    let user_abort = self.abort_signal.clone();
-                    tokio::select! {
-                        biased;
-                        _ = kill.cancelled() => {
-                            self.handle_abort("kill_switch_during_cursor_glide").await?;
-                            return Ok(None);
-                        }
-                        _ = user_abort.cancelled() => {
-                            self.handle_abort("user_abort_during_cursor_glide").await?;
-                            return Ok(None);
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(glide_delay)) => {}
-                    }
+                if !self
+                    .emit_cursor_glide_for_point(
+                        resolved.point,
+                        CURSOR_GLIDE_DURATION_MS,
+                        CURSOR_HOLD_MS,
+                        kill_token,
+                    )
+                    .await?
+                {
+                    return Ok(None);
                 }
             }
         }
@@ -2808,38 +3929,12 @@ impl SessionEngine {
             }
         }
 
+        self.note_tool_outcome_for_thinking(outcome.success);
         let mut output_value = outcome.output.clone();
         if call.tool_name() == "desktop_click" {
             if outcome.success {
-                let x = output_value.get("x").and_then(serde_json::Value::as_i64);
-                let y = output_value.get("y").and_then(serde_json::Value::as_i64);
-                match (x, y) {
-                    (Some(x), Some(y)) => {
-                        if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) {
-                            self.recent_click_points.push((x, y));
-                            if self.recent_click_points.len() > 2 {
-                                let overflow = self.recent_click_points.len() - 2;
-                                self.recent_click_points.drain(..overflow);
-                            }
-                            if self.recent_click_points.len() >= 2 {
-                                let sample =
-                                    &self.recent_click_points[self.recent_click_points.len() - 2..];
-                                let (x1, y1) = sample[0];
-                                let (x2, y2) = sample[1];
-                                if x1.abs_diff(x2) <= 24 && y1.abs_diff(y2) <= 24 {
-                                    if let Some(object) = output_value.as_object_mut() {
-                                        object.insert(
-                                            "hint".to_owned(),
-                                            json!("你已连续 2 次点击几乎相同位置，请勿继续重复单击：聊天/搜索列表条目请改用双击（button: \"double_left\"）或按 Enter；若误入搜索弹窗请按 Esc 返回；或改用更精确的 image_xy/目标，仍无响应请向用户说明情况。"),
-                                        );
-                                    }
-                                }
-                            }
-                        } else {
-                            self.recent_click_points.clear();
-                        }
-                    }
-                    _ => self.recent_click_points.clear(),
+                if self.record_click_stagnation(&mut output_value) {
+                    self.next_turn_needs_thinking = true;
                 }
             } else {
                 self.recent_click_points.clear();
@@ -2920,28 +4015,12 @@ impl SessionEngine {
                     }
                 }
             }
-            self.sender
-                .send_function_call_output(
-                    FunctionCallOutput {
-                        call_id: request.call_id.clone(),
-                        output: output_value.to_string(),
-                    },
-                    true,
-                )
-                .await
-                .map_err(|error| EngineError::Provider(error.to_string()))?;
+            self.send_function_output(&request.call_id, output_value.to_string(), true)
+                .await?;
             self.transition_to(SessionState::Thinking)?;
         } else {
-            self.sender
-                .send_function_call_output(
-                    FunctionCallOutput {
-                        call_id: request.call_id.clone(),
-                        output: output_value.to_string(),
-                    },
-                    true,
-                )
-                .await
-                .map_err(|error| EngineError::Provider(error.to_string()))?;
+            self.send_function_output(&request.call_id, output_value.to_string(), true)
+                .await?;
             self.transition_to(SessionState::Verifying)?;
             self.transition_to(SessionState::Thinking)?;
         }
@@ -2996,7 +4075,17 @@ impl SessionEngine {
                 abort_latency_ms,
             );
         }
+        if self.provider_has_pending_request_options {
+            let _ = self
+                .sender
+                .set_next_request_options(NextRequestOptions::default())
+                .await;
+            self.provider_has_pending_request_options = false;
+        }
         let _ = self.sender.cancel_response().await;
+        self.provider_has_pending_request_options = false;
+        self.pending_request_thinking = false;
+        self.pending_request_disable_tools = false;
         if self.state.state().is_active() {
             let _ = self.transition_to(SessionState::Aborted);
         }
@@ -3499,6 +4588,45 @@ fn ocr_elapsed_ms(page: &OcrPageResult, fallback_ms: u64) -> u64 {
     }
 }
 
+fn should_enable_initial_thinking(user_text: &str) -> bool {
+    let compact: String = user_text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if compact.chars().count() < 12 {
+        return false;
+    }
+    let lower = compact.to_lowercase();
+    let keywords = [
+        "制作",
+        "做一页",
+        "做个",
+        "生成",
+        "设计",
+        "排版",
+        "整理",
+        "总结",
+        "分析",
+        "对比",
+        "搜索并",
+        "打开并",
+        "然后",
+        "并且",
+        "之后",
+        "以及",
+        "接着",
+        "步骤",
+        "封面",
+        "ppt",
+        "表格",
+        "文档",
+        "报告",
+    ];
+    if keywords.iter().any(|keyword| lower.contains(keyword)) {
+        return true;
+    }
+    compact
+        .chars()
+        .any(|ch| matches!(ch, '，' | '、' | '；' | '。' | ',' | ';'))
+}
+
 fn modifies_screen(call: &DesktopToolCall) -> bool {
     matches!(
         call,
@@ -3521,6 +4649,15 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 /// Duration of the high-risk confirmation highlight sent to the overlay.
 const CONFIRM_HIGHLIGHT_DURATION_MS: u64 = 1_500;
+/// Standalone click/cursor glide duration and post-arrival hold.
+const CURSOR_GLIDE_DURATION_MS: u64 = 360;
+const CURSOR_HOLD_MS: u64 = 1_300;
+/// Faster, fluid cursor rhythm inside `desktop_batch`.
+const BATCH_CURSOR_GLIDE_MS: u64 = 180;
+const BATCH_CURSOR_HOLD_MS: u64 = 600;
+/// Interruptible delay between adjacent non-wait batch steps.
+const BATCH_DEFAULT_STEP_DELAY_MS: u64 = 120;
+const CONTINUE_TASK_PROMPT: &str = "请继续执行当前未完成的任务。";
 
 fn decision_label(decision: GateDecision) -> &'static str {
     match decision {

@@ -39,6 +39,161 @@ impl ClipboardAction {
     }
 }
 
+/// One step status in the lightweight task plan board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskPlanStatus {
+    Pending,
+    InProgress,
+    Done,
+    Blocked,
+}
+
+impl TaskPlanStatus {
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    pub fn marker(self) -> &'static str {
+        match self {
+            Self::Pending => "[ ]",
+            Self::InProgress => "[>]",
+            Self::Done => "[x]",
+            Self::Blocked => "[!]",
+        }
+    }
+}
+
+/// One titled milestone in a `task_update_plan` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPlanStep {
+    pub title: String,
+    pub status: TaskPlanStatus,
+}
+
+/// Strongly typed step inside a `desktop_batch` call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DesktopBatchStep {
+    Click {
+        target: Option<String>,
+        button: MouseButton,
+        approx_xy: Option<NormalizedPoint>,
+        image_xy: Option<NormalizedPoint>,
+    },
+    Type {
+        text: String,
+        target: Option<String>,
+        press_enter: bool,
+        clear_first: bool,
+    },
+    Hotkey {
+        keys: Vec<VirtualKey>,
+    },
+    Scroll {
+        direction: ScrollDirection,
+        amount: i32,
+        target: Option<String>,
+        image_xy: Option<NormalizedPoint>,
+    },
+    Wait {
+        ms: u64,
+    },
+    FocusWindow {
+        action: WindowFocusAction,
+        query: Option<String>,
+        hwnd: Option<isize>,
+    },
+    OpenApp {
+        name_or_path: String,
+        args: Vec<String>,
+    },
+}
+
+impl DesktopBatchStep {
+    /// Stable op name used in batch result JSON and schema.
+    pub fn op_name(&self) -> &'static str {
+        match self {
+            Self::Click { .. } => "click",
+            Self::Type { .. } => "type",
+            Self::Hotkey { .. } => "hotkey",
+            Self::Scroll { .. } => "scroll",
+            Self::Wait { .. } => "wait",
+            Self::FocusWindow { .. } => "focus_window",
+            Self::OpenApp { .. } => "open_app",
+        }
+    }
+
+    /// Map a non-wait batch step to the equivalent atomic desktop tool call
+    /// so safety classification, localization and executor paths are reused.
+    pub fn to_tool_call(&self) -> Option<DesktopToolCall> {
+        match self {
+            Self::Click {
+                target,
+                button,
+                approx_xy,
+                image_xy,
+            } => Some(DesktopToolCall::DesktopClick {
+                target: target.clone(),
+                button: *button,
+                approx_xy: *approx_xy,
+                image_xy: *image_xy,
+            }),
+            Self::Type {
+                text,
+                target,
+                press_enter,
+                clear_first,
+            } => Some(DesktopToolCall::DesktopType {
+                text: text.clone(),
+                target: target.clone(),
+                press_enter: *press_enter,
+                clear_first: *clear_first,
+            }),
+            Self::Hotkey { keys } => Some(DesktopToolCall::DesktopHotkey { keys: keys.clone() }),
+            Self::Scroll {
+                direction,
+                amount,
+                target,
+                image_xy,
+            } => Some(DesktopToolCall::DesktopScroll {
+                direction: *direction,
+                amount: *amount,
+                target: target.clone(),
+                image_xy: *image_xy,
+            }),
+            Self::Wait { .. } => None,
+            Self::FocusWindow {
+                action,
+                query,
+                hwnd,
+            } => Some(DesktopToolCall::DesktopFocusWindow {
+                action: *action,
+                query: query.clone(),
+                hwnd: *hwnd,
+            }),
+            Self::OpenApp { name_or_path, args } => Some(DesktopToolCall::SystemOpenApp {
+                name_or_path: name_or_path.clone(),
+                args: args.clone(),
+            }),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Wait { ms } => format!("wait {ms}ms"),
+            other => other
+                .to_tool_call()
+                .map(|call| call.summary())
+                .unwrap_or_else(|| other.op_name().to_owned()),
+        }
+    }
+}
+
 /// Strongly typed Phase 1 desktop primitive call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DesktopToolCall {
@@ -61,6 +216,7 @@ pub enum DesktopToolCall {
         direction: ScrollDirection,
         amount: i32,
         target: Option<String>,
+        image_xy: Option<NormalizedPoint>,
     },
     DesktopInspectUi {
         limit: usize,
@@ -92,6 +248,18 @@ pub enum DesktopToolCall {
         query: Option<String>,
         max_lines: usize,
     },
+    /// Execute an ordered batch of GUI steps locally with one verification.
+    DesktopBatch {
+        goal: Option<String>,
+        stop_on_window_change: bool,
+        steps: Vec<DesktopBatchStep>,
+    },
+    /// Update the in-memory task plan board (L0 memory-only).
+    TaskUpdatePlan {
+        goal: String,
+        steps: Vec<TaskPlanStep>,
+        note: Option<String>,
+    },
 }
 
 impl DesktopToolCall {
@@ -109,6 +277,8 @@ impl DesktopToolCall {
             Self::DesktopFocusWindow { .. } => "desktop_focus_window",
             Self::DiscoverMcpTools { .. } => "discover_mcp_tools",
             Self::DesktopReadScreenText { .. } => "desktop_read_screen_text",
+            Self::DesktopBatch { .. } => "desktop_batch",
+            Self::TaskUpdatePlan { .. } => "task_update_plan",
         }
     }
 
@@ -145,6 +315,8 @@ impl DesktopToolCall {
             Self::DesktopFocusWindow { query, .. } => query.as_deref(),
             Self::DiscoverMcpTools { .. } => None,
             Self::DesktopReadScreenText { .. } => None,
+            Self::DesktopBatch { goal, .. } => goal.as_deref(),
+            Self::TaskUpdatePlan { .. } => None,
         }
     }
 
@@ -189,9 +361,18 @@ impl DesktopToolCall {
                 direction,
                 amount,
                 target,
-            } => format!(
-                "desktop_scroll direction={direction:?} amount={amount} target={target:?}"
-            ),
+                image_xy,
+            } => {
+                let mut parts = vec![
+                    format!("direction={direction:?}"),
+                    format!("amount={amount}"),
+                    format!("target={target:?}"),
+                ];
+                if let Some(point) = image_xy {
+                    parts.push(format!("image_xy=({:.0},{:.0})", point.x, point.y));
+                }
+                format!("desktop_scroll {}", parts.join(" "))
+            }
             Self::DesktopInspectUi { limit } => format!("desktop_inspect_ui limit={limit}"),
             Self::SystemOpenApp { name_or_path, args } => {
                 format!("system_open_app name_or_path={name_or_path:?} args={args:?}")
@@ -218,6 +399,18 @@ impl DesktopToolCall {
             Self::DesktopReadScreenText { query, max_lines } => {
                 format!("desktop_read_screen_text query={query:?} max_lines={max_lines}")
             }
+            Self::DesktopBatch {
+                goal,
+                stop_on_window_change,
+                steps,
+            } => format!(
+                "desktop_batch goal={goal:?} steps={} stop_on_window_change={stop_on_window_change}",
+                steps.len()
+            ),
+            Self::TaskUpdatePlan { goal, steps, note } => format!(
+                "task_update_plan goal={goal:?} steps={} note={note:?}",
+                steps.len()
+            ),
         };
         truncate_text(&raw, 300)
     }
@@ -331,14 +524,21 @@ pub fn core_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "desktop_scroll".to_owned(),
-            description: "Scroll a target area or the current focus."
+            description: "Scroll a target area or the current focus; optionally pass direct screenshot image_xy to avoid slow cloud grounding."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                     "amount": {"type": "integer", "minimum": 1, "default": 3},
-                    "target": {"type": "string"}
+                    "target": {"type": "string"},
+                    "image_xy": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Direct pixel coordinates [x, y] on the latest screenshot for where to scroll; do not normalize to [0,1000]."
+                    }
                 },
                 "required": ["direction"]
             }),
@@ -454,6 +654,72 @@ pub fn core_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "最多返回的文字行数（默认 100，钳制到 1..=200）。"
                     }
                 }
+            }),
+        },
+        ToolDefinition {
+            name: "desktop_batch".to_owned(),
+            description: "在本地连续执行 1~10 步可见 GUI 键鼠动作（click/type/hotkey/scroll/wait/focus_window/open_app），整批仅做一次验证截图；有意不包含 system_shell。当前画面已见的连续操作优先打包进批次；会打开未知新菜单/弹窗/新页面的动作放本批最后一步，截图看清后再发下一批。"
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string", "description": "本批子目标的简短描述。"},
+                    "stop_on_window_change": {"type": "boolean", "default": true, "description": "非切窗步骤前检测到前台窗口意外变化时立即熔断剩余步骤。"},
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 10,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": {"type": "string", "enum": ["click", "type", "hotkey", "scroll", "wait", "focus_window", "open_app"]},
+                                "target": {"type": "string"},
+                                "button": {"type": "string", "enum": ["left", "right", "double"]},
+                                "image_xy": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "Direct pixel coordinates on the latest screenshot."},
+                                "approx_xy": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "Normalized [0,1000] fallback coordinates."},
+                                "text": {"type": "string"},
+                                "press_enter": {"type": "boolean", "default": false},
+                                "clear_first": {"type": "boolean", "default": false},
+                                "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                                "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                                "amount": {"type": "integer", "minimum": 1, "default": 3},
+                                "ms": {"type": "integer", "minimum": 50, "maximum": 5000, "description": "仅 wait 使用：等待毫秒数（50..=5000，单批累计不超过 10000ms）。"},
+                                "query": {"type": "string"},
+                                "hwnd": {"type": "integer"},
+                                "name_or_path": {"type": "string"},
+                                "args": {"type": "array", "items": {"type": "string"}}
+                            },
+                            "required": ["op"]
+                        }
+                    }
+                },
+                "required": ["steps"]
+            }),
+        },
+        ToolDefinition {
+            name: "task_update_plan".to_owned(),
+            description: "更新当前任务的轻量规划板（1~8 个步骤，状态 pending/in_progress/done/blocked），用于多阶段/创作任务的拆解与进度同步；纯内存 L0 操作。"
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string"},
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "done", "blocked"]}
+                            },
+                            "required": ["title", "status"]
+                        }
+                    },
+                    "note": {"type": "string"}
+                },
+                "required": ["goal", "steps"]
             }),
         },
     ]
@@ -656,6 +922,154 @@ fn parse_direction(map: &Map<String, Value>) -> Result<ScrollDirection, String> 
     }
 }
 
+fn optional_trimmed_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    Ok(optional_string(map, key)?
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty()))
+}
+
+fn parse_batch_step(raw: &Value, index: usize) -> Result<DesktopBatchStep, String> {
+    let map = raw
+        .as_object()
+        .ok_or_else(|| format!("desktop_batch step {} must be an object", index + 1))?;
+    let op = required_string(map, "op")?.trim().to_ascii_lowercase();
+    if op != "wait" {
+        if let Some(value) = map.get("ms") {
+            if !value.is_null() {
+                return Err(format!(
+                    "desktop_batch step {}: `ms` is only valid for wait",
+                    index + 1
+                ));
+            }
+        }
+    }
+    match op.as_str() {
+        "click" => {
+            let target = optional_trimmed_string(map, "target")?;
+            let button = parse_button(map)?;
+            let approx_xy = optional_normalized_point(map, "approx_xy")?;
+            let image_xy = optional_image_point(map, "image_xy")?;
+            if target.is_none() && approx_xy.is_none() && image_xy.is_none() {
+                return Err(format!(
+                    "desktop_batch step {}: click requires `target`, `image_xy`, or `approx_xy`",
+                    index + 1
+                ));
+            }
+            Ok(DesktopBatchStep::Click {
+                target,
+                button,
+                approx_xy,
+                image_xy,
+            })
+        }
+        "type" => {
+            let text = optional_string(map, "text")?.ok_or_else(|| {
+                format!(
+                    "desktop_batch step {}: missing required string `text`",
+                    index + 1
+                )
+            })?;
+            let target = optional_trimmed_string(map, "target")?;
+            Ok(DesktopBatchStep::Type {
+                text,
+                target,
+                press_enter: optional_bool(map, "press_enter")?,
+                clear_first: optional_bool(map, "clear_first")?,
+            })
+        }
+        "hotkey" => {
+            let raw_keys = optional_string_array(map, "keys")?;
+            if raw_keys.is_empty() {
+                return Err(format!(
+                    "desktop_batch step {}: hotkey requires a non-empty `keys` array",
+                    index + 1
+                ));
+            }
+            let key_refs: Vec<&str> = raw_keys.iter().map(String::as_str).collect();
+            let keys = parse_hotkey_tokens(&key_refs).map_err(|error| error.to_string())?;
+            Ok(DesktopBatchStep::Hotkey { keys })
+        }
+        "scroll" => {
+            let direction = parse_direction(map)?;
+            let amount = optional_i64(map, "amount")?.unwrap_or(3);
+            if amount <= 0 || amount > i64::from(i32::MAX) {
+                return Err(format!(
+                    "desktop_batch step {}: `amount` must be a positive 32-bit integer",
+                    index + 1
+                ));
+            }
+            let target = optional_trimmed_string(map, "target")?;
+            let image_xy = optional_image_point(map, "image_xy")?;
+            Ok(DesktopBatchStep::Scroll {
+                direction,
+                amount: i32::try_from(amount).map_err(|_| {
+                    format!("desktop_batch step {}: `amount` is out of range", index + 1)
+                })?,
+                target,
+                image_xy,
+            })
+        }
+        "wait" => {
+            let ms = optional_i64(map, "ms")?
+                .ok_or_else(|| format!("desktop_batch step {}: wait requires `ms`", index + 1))?;
+            if !(50..=5000).contains(&ms) {
+                return Err(format!(
+                    "desktop_batch step {}: wait `ms` must be within 50..=5000",
+                    index + 1
+                ));
+            }
+            Ok(DesktopBatchStep::Wait {
+                ms: u64::try_from(ms).unwrap_or(50),
+            })
+        }
+        "focus_window" => {
+            let action_raw = optional_string(map, "action")?.unwrap_or_else(|| "focus".to_owned());
+            let action = match action_raw.trim().to_ascii_lowercase().as_str() {
+                "focus" => WindowFocusAction::Focus,
+                "list" => WindowFocusAction::List,
+                other => {
+                    return Err(format!(
+                        "desktop_batch step {}: `action` must be focus or list, got `{other}`",
+                        index + 1
+                    ));
+                }
+            };
+            let query = optional_trimmed_string(map, "query")?;
+            let hwnd = optional_i64(map, "hwnd")?
+                .map(|value| {
+                    isize::try_from(value).map_err(|_| {
+                        format!("desktop_batch step {}: `hwnd` is out of range", index + 1)
+                    })
+                })
+                .transpose()?;
+            if action == WindowFocusAction::Focus && query.is_none() && hwnd.is_none() {
+                return Err(format!(
+                    "desktop_batch step {}: focus_window focus requires `query` or `hwnd`",
+                    index + 1
+                ));
+            }
+            Ok(DesktopBatchStep::FocusWindow {
+                action,
+                query,
+                hwnd,
+            })
+        }
+        "open_app" => {
+            let name_or_path = required_string(map, "name_or_path")?;
+            let args = optional_string_array(map, "args")?;
+            Ok(DesktopBatchStep::OpenApp { name_or_path, args })
+        }
+        "system_shell" => Err(format!(
+            "desktop_batch step {}: op `system_shell` is not allowed inside desktop_batch",
+            index + 1
+        )),
+        other => Err(format!(
+            "desktop_batch step {}: unsupported op `{other}`",
+            index + 1
+        )),
+    }
+}
+
 /// Parse a [`FunctionCallRequest`] into a strongly typed [`DesktopToolCall`].
 pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall, String> {
     let map = parse_object(&request.arguments_json)?;
@@ -716,10 +1130,12 @@ pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall,
             let target = optional_string(&map, "target")?
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty());
+            let image_xy = optional_image_point(&map, "image_xy")?;
             Ok(DesktopToolCall::DesktopScroll {
                 direction,
                 amount: i32::try_from(amount).map_err(|_| "`amount` is out of range".to_owned())?,
                 target,
+                image_xy,
             })
         }
         "desktop_inspect_ui" => {
@@ -794,6 +1210,80 @@ pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall,
             let max_lines = usize::try_from(max_lines.min(200)).unwrap_or(200);
             Ok(DesktopToolCall::DesktopReadScreenText { query, max_lines })
         }
+        "desktop_batch" => {
+            let goal = optional_string(&map, "goal")?
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            let stop_on_window_change = match map.get("stop_on_window_change") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err("`stop_on_window_change` must be a boolean".to_owned()),
+            };
+            let raw_steps = match map.get("steps") {
+                Some(Value::Array(items)) => items,
+                Some(_) => return Err("`steps` must be an array".to_owned()),
+                None => return Err("missing required array `steps`".to_owned()),
+            };
+            if raw_steps.is_empty() || raw_steps.len() > 10 {
+                return Err("`steps` must contain between 1 and 10 steps".to_owned());
+            }
+            let mut steps = Vec::with_capacity(raw_steps.len());
+            let mut total_wait_ms = 0u64;
+            for (index, raw_step) in raw_steps.iter().enumerate() {
+                let step = parse_batch_step(raw_step, index)?;
+                if let DesktopBatchStep::Wait { ms } = step {
+                    total_wait_ms = total_wait_ms.saturating_add(ms);
+                    if total_wait_ms > 10_000 {
+                        return Err(
+                            "desktop_batch cumulative wait time must not exceed 10000ms".to_owned()
+                        );
+                    }
+                }
+                steps.push(step);
+            }
+            Ok(DesktopToolCall::DesktopBatch {
+                goal,
+                stop_on_window_change,
+                steps,
+            })
+        }
+        "task_update_plan" => {
+            let goal = required_string(&map, "goal")?.trim().to_owned();
+            let raw_steps = match map.get("steps") {
+                Some(Value::Array(items)) => items,
+                Some(_) => return Err("`steps` must be an array".to_owned()),
+                None => return Err("missing required array `steps`".to_owned()),
+            };
+            if raw_steps.is_empty() || raw_steps.len() > 8 {
+                return Err(
+                    "task_update_plan `steps` must contain between 1 and 8 steps".to_owned(),
+                );
+            }
+            let mut steps = Vec::with_capacity(raw_steps.len());
+            for raw_step in raw_steps {
+                let step_map = raw_step
+                    .as_object()
+                    .ok_or_else(|| "task_update_plan steps must be objects".to_owned())?;
+                let title = required_string(step_map, "title")?.trim().to_owned();
+                let status_raw = required_string(step_map, "status")?;
+                let status = match status_raw.trim().to_ascii_lowercase().as_str() {
+                    "pending" => TaskPlanStatus::Pending,
+                    "in_progress" => TaskPlanStatus::InProgress,
+                    "done" => TaskPlanStatus::Done,
+                    "blocked" => TaskPlanStatus::Blocked,
+                    other => {
+                        return Err(format!(
+                            "`status` must be pending/in_progress/done/blocked, got `{other}`"
+                        ));
+                    }
+                };
+                steps.push(TaskPlanStep { title, status });
+            }
+            let note = optional_string(&map, "note")?
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            Ok(DesktopToolCall::TaskUpdatePlan { goal, steps, note })
+        }
         "discover_mcp_tools" => {
             let query = optional_string(&map, "query")?
                 .map(|value| value.trim().to_owned())
@@ -824,9 +1314,9 @@ mod tests {
     }
 
     #[test]
-    fn registers_exactly_eleven_core_tools() {
+    fn registers_exactly_thirteen_core_tools() {
         let definitions = core_tool_definitions();
-        assert_eq!(definitions.len(), 11);
+        assert_eq!(definitions.len(), 13);
         let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(
             names,
@@ -841,7 +1331,9 @@ mod tests {
                 "system_shell",
                 "desktop_focus_window",
                 "discover_mcp_tools",
-                "desktop_read_screen_text"
+                "desktop_read_screen_text",
+                "desktop_batch",
+                "task_update_plan"
             ]
         );
         assert!(definitions
@@ -925,7 +1417,8 @@ mod tests {
             DesktopToolCall::DesktopScroll {
                 direction: ScrollDirection::Down,
                 amount: 5,
-                ref target
+                ref target,
+                image_xy: None
             } if target.as_deref() == Some("列表")
         ));
 
@@ -1268,5 +1761,160 @@ mod tests {
             definitions[1].parameters,
             json!({"type": "object", "properties": {}})
         );
+    }
+    #[test]
+    fn parses_desktop_scroll_image_xy_and_rejects_invalid() {
+        let scroll = parse_tool_call(&request(
+            "desktop_scroll",
+            r#"{"direction":"down","amount":4,"image_xy":[640,400]}"#,
+        ))
+        .expect("scroll image_xy parses");
+        match scroll {
+            DesktopToolCall::DesktopScroll {
+                direction: ScrollDirection::Down,
+                amount: 4,
+                target: None,
+                image_xy: Some(point),
+            } => {
+                assert_eq!(point.x, 640.0);
+                assert_eq!(point.y, 400.0);
+            }
+            other => panic!("unexpected scroll: {other:?}"),
+        }
+        for invalid in [
+            r#"{"direction":"down","image_xy":[640,400,1]}"#,
+            r#"{"direction":"down","image_xy":[-1,0]}"#,
+            r#"{"direction":"down","image_xy":[20000,0]}"#,
+            r#"{"direction":"down","image_xy":"x"}"#,
+        ] {
+            assert!(parse_tool_call(&request("desktop_scroll", invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_desktop_batch_and_rejects_invalid_boundaries() {
+        let batch = parse_tool_call(&request(
+            "desktop_batch",
+            r#"{"goal":"demo","stop_on_window_change":false,"steps":[
+                {"op":"click","target":"保存","image_xy":[100,200]},
+                {"op":"wait","ms":120},
+                {"op":"type","text":"你好","press_enter":true},
+                {"op":"hotkey","keys":["ctrl","f"]},
+                {"op":"scroll","direction":"down","amount":2,"image_xy":[300,400]},
+                {"op":"focus_window","query":"QQ"},
+                {"op":"open_app","name_or_path":"notepad.exe","args":["a.txt"]}
+            ]}"#,
+        ))
+        .expect("batch parses");
+        match batch {
+            DesktopToolCall::DesktopBatch {
+                goal,
+                stop_on_window_change,
+                steps,
+            } => {
+                assert_eq!(goal.as_deref(), Some("demo"));
+                assert!(!stop_on_window_change);
+                assert_eq!(steps.len(), 7);
+                assert_eq!(steps[0].op_name(), "click");
+                assert!(steps[0].to_tool_call().is_some());
+                assert!(matches!(steps[1], DesktopBatchStep::Wait { ms: 120 }));
+                assert!(steps[1].to_tool_call().is_none());
+                assert_eq!(steps[2].op_name(), "type");
+            }
+            other => panic!("unexpected batch: {other:?}"),
+        }
+        let defaulted = parse_tool_call(&request(
+            "desktop_batch",
+            r#"{"steps":[{"op":"wait","ms":50}]}"#,
+        ))
+        .expect("default stop_on_window_change");
+        assert!(matches!(
+            defaulted,
+            DesktopToolCall::DesktopBatch {
+                stop_on_window_change: true,
+                ..
+            }
+        ));
+
+        let too_many_steps = format!(
+            r#"{{"steps":[{}]}}"#,
+            (0..11)
+                .map(|_| r#"{"op":"wait","ms":50}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let over_wait =
+            r#"{"steps":[{"op":"wait","ms":5000},{"op":"wait","ms":5000},{"op":"wait","ms":50}]}"#;
+        for invalid in [
+            r#"{"steps":[]}"#.to_owned(),
+            too_many_steps,
+            over_wait.to_owned(),
+            r#"{"steps":[{"op":"wait","ms":49}]}"#.to_owned(),
+            r#"{"steps":[{"op":"wait","ms":5001}]}"#.to_owned(),
+            r#"{"steps":[{"op":"wait"}]}"#.to_owned(),
+            r#"{"steps":[{"op":"system_shell","command":"echo hi"}]}"#.to_owned(),
+            r#"{"steps":[{"op":"bogus"}]}"#.to_owned(),
+            r#"{"steps":[{"op":"click"}]}"#.to_owned(),
+            r#"{"steps":[{"op":"wait","ms":100}],"stop_on_window_change":"no"}"#.to_owned(),
+            r#"{"steps":"not-array"}"#.to_owned(),
+        ] {
+            assert!(
+                parse_tool_call(&request("desktop_batch", &invalid)).is_err(),
+                "invalid desktop_batch args must be rejected: {invalid}"
+            );
+        }
+        let too_many = format!(
+            r#"{{"steps":[{}]}}"#,
+            (0..11)
+                .map(|_| r#"{"op":"wait","ms":50}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(parse_tool_call(&request("desktop_batch", &too_many)).is_err());
+    }
+
+    #[test]
+    fn parses_task_update_plan_and_validates_steps() {
+        let plan = parse_tool_call(&request(
+            "task_update_plan",
+            r#"{"goal":"制作封面","steps":[{"title":"收集素材","status":"done"},{"title":"排版","status":"in_progress"},{"title":"导出","status":"pending"}],"note":"先确认字体"}"#,
+        ))
+        .expect("plan parses");
+        match plan {
+            DesktopToolCall::TaskUpdatePlan { goal, steps, note } => {
+                assert_eq!(goal, "制作封面");
+                assert_eq!(steps.len(), 3);
+                assert_eq!(steps[0].status, TaskPlanStatus::Done);
+                assert_eq!(steps[1].status, TaskPlanStatus::InProgress);
+                assert_eq!(steps[2].status, TaskPlanStatus::Pending);
+                assert_eq!(note.as_deref(), Some("先确认字体"));
+                assert_eq!(steps[1].status.marker(), "[>]");
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
+        for invalid in [
+            r#"{"goal":"x","steps":[]}"#,
+            r#"{"goal":"","steps":[{"title":"a","status":"pending"}]}"#,
+            r#"{"goal":"x","steps":[{"title":"a","status":"unknown"}]}"#,
+            r#"{"goal":"x","steps":[{"status":"pending"}]}"#,
+            r#"{"goal":"x","steps":[{"title":"a","status":"pending"},{"title":"b","status":"done"},{"title":"c","status":"done"},{"title":"d","status":"done"},{"title":"e","status":"done"},{"title":"f","status":"done"},{"title":"g","status":"done"},{"title":"h","status":"done"},{"title":"i","status":"done"}]}"#,
+        ] {
+            assert!(
+                parse_tool_call(&request("task_update_plan", invalid)).is_err(),
+                "invalid task_update_plan args must be rejected: {invalid}"
+            );
+        }
+        let defs = core_tool_definitions();
+        let batch_def = defs
+            .iter()
+            .find(|tool| tool.name == "desktop_batch")
+            .expect("batch definition");
+        assert_eq!(batch_def.parameters["properties"]["steps"]["minItems"], 1);
+        assert_eq!(batch_def.parameters["properties"]["steps"]["maxItems"], 10);
+        let plan_def = defs
+            .iter()
+            .find(|tool| tool.name == "task_update_plan")
+            .expect("plan definition");
+        assert_eq!(plan_def.parameters["properties"]["steps"]["maxItems"], 8);
     }
 }

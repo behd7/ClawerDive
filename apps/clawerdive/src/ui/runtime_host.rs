@@ -691,6 +691,26 @@ fn spawn_event_task(
                                 )
                                 .await;
                             }
+                            RuntimeEvent::TaskPlanUpdated { summary } => {
+                                emit_critical_update(
+                                    &update_tx,
+                                    UiUpdate::TaskPlanUpdated(summary),
+                                )
+                                .await;
+                            }
+                            RuntimeEvent::TurnBudgetReached {
+                                completed_rounds,
+                                max_rounds,
+                            } => {
+                                emit_critical_update(
+                                    &update_tx,
+                                    UiUpdate::TurnBudgetReached {
+                                        completed_rounds,
+                                        max_rounds,
+                                    },
+                                )
+                                .await;
+                            }
                             // Confirmation publication is owned solely by
                             // confirm_rx in the host loop (single source of
                             // truth for confirm IDs).
@@ -809,6 +829,7 @@ async fn announce_switched_session(
     mcp_statuses: Vec<McpServerStatus>,
 ) {
     emit_critical_update(update_tx, UiUpdate::ErrorBanner(String::new())).await;
+    emit_critical_update(update_tx, UiUpdate::TaskPlanUpdated(None)).await;
     let status_reply = format!("已切换模型并重连：Realtime={realtime} / Grounding={grounding}");
     emit_critical_update(
         update_tx,
@@ -1088,6 +1109,16 @@ async fn wait_no_session_command<F: RuntimeSessionFactory>(
             }
             NoSessionOutcome::Continue
         }
+        UiCommand::ContinueTask => {
+            let redactor = factory.redactor();
+            emit_error_banner(
+                update_tx,
+                &redactor,
+                "尚未连接模型，请先在设置中保存 DPAPI 密钥并点击“应用 / 重新连接”",
+            )
+            .await;
+            NoSessionOutcome::Continue
+        }
     }
 }
 
@@ -1167,6 +1198,32 @@ async fn run_active_loop<F: RuntimeSessionFactory>(
                     update_tx,
                     command_rx,
                     &text,
+                    false,
+                )
+                .await;
+                if let Some(mode) = state.pending_mode.take() {
+                    engine.set_mode(mode);
+                    state.mode = mode;
+                    factory.on_mode_changed(mode);
+                }
+                emit_stats_and_mcp(update_tx, &metrics, &mcp_statuses);
+                if outcome.shutdown {
+                    reject_pending(&mut state.pending_confirmation);
+                    break IdleAction::Shutdown;
+                }
+            }
+            UiCommand::ContinueTask => {
+                let outcome = run_turn(
+                    &mut engine,
+                    &mut confirm_rx,
+                    state,
+                    &metrics,
+                    &mcp_statuses,
+                    &redactor,
+                    update_tx,
+                    command_rx,
+                    "",
+                    true,
                 )
                 .await;
                 if let Some(mode) = state.pending_mode.take() {
@@ -1210,12 +1267,19 @@ async fn run_turn(
     update_tx: &SyncSender<UiUpdate>,
     command_rx: &mut tokio_mpsc::Receiver<UiCommand>,
     text: &str,
+    continue_task: bool,
 ) -> TurnOutcome {
     while let Ok(stale) = confirm_rx.try_recv() {
         let _ = stale.reply.send(false);
     }
     let turn_abort = engine.abort_handle();
-    let mut turn = Box::pin(engine.handle_user_text(text));
+    let mut turn = Box::pin(async {
+        if continue_task {
+            engine.continue_current_task().await
+        } else {
+            engine.handle_user_text(text).await
+        }
+    });
     let mut shutdown = false;
     loop {
         tokio::select! {
@@ -1282,7 +1346,7 @@ async fn run_turn(
                     )
                     .await;
                 }
-                Some(UiCommand::SubmitText(_)) => {
+                Some(UiCommand::SubmitText(_)) | Some(UiCommand::ContinueTask) => {
                     emit_error_banner(
                         update_tx,
                         redactor,
@@ -2660,5 +2724,78 @@ mod tests {
         let snapshot: MetricsSnapshot = factory.metrics().snapshot();
         assert_eq!(snapshot.provider.requests_total, 0);
         assert!(snapshot.capture.resize_us.avg.abs() < f64::EPSILON);
+    }
+    #[tokio::test]
+    async fn event_task_forwards_task_plan_and_budget_as_critical_updates() {
+        let (event_tx, event_rx) = broadcast::channel::<RuntimeEvent>(16);
+        let (update_tx, update_rx) = sync_channel::<UiUpdate>(16);
+        let task = spawn_event_task(event_rx, update_tx, Arc::new(LogRedactor::default()));
+        event_tx
+            .send(RuntimeEvent::TaskPlanUpdated {
+                summary: Some("进度 2/4 · 排版".to_owned()),
+            })
+            .expect("send plan event");
+        event_tx
+            .send(RuntimeEvent::TurnBudgetReached {
+                completed_rounds: 25,
+                max_rounds: 25,
+            })
+            .expect("send budget event");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut updates = Vec::new();
+        while std::time::Instant::now() < deadline && updates.len() < 2 {
+            while let Ok(update) = update_rx.try_recv() {
+                updates.push(update);
+            }
+            if updates.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(updates.contains(&UiUpdate::TaskPlanUpdated(Some(
+            "进度 2/4 · 排版".to_owned()
+        ))));
+        assert!(updates.contains(&UiUpdate::TurnBudgetReached {
+            completed_rounds: 25,
+            max_rounds: 25
+        }));
+        task.stop().await;
+    }
+
+    #[tokio::test]
+    async fn continue_task_command_starts_continuation_turn_with_thinking_option() {
+        let harness = spawn_harness(vec![Ok(())]);
+        let mut updates = Vec::new();
+        wait_for_updates(&harness.update_rx, &mut updates, initial_ready_updates).await;
+        let mut connection = harness.next_connection().await;
+        updates.clear();
+        harness.send(UiCommand::ContinueTask).await;
+        let mut saw_thinking_option = false;
+        loop {
+            match recv_command(&mut connection.command_rx).await {
+                RealtimeCommand::SetNextRequestOptions(options) => {
+                    assert_eq!(options.thinking.as_deref(), Some("enabled"));
+                    saw_thinking_option = true;
+                }
+                RealtimeCommand::SendText {
+                    text,
+                    trigger_response,
+                } => {
+                    assert!(text.contains("继续"));
+                    assert!(trigger_response);
+                    break;
+                }
+                other => panic!("unexpected command for ContinueTask: {other:?}"),
+            }
+        }
+        assert!(saw_thinking_option);
+        send_event(&connection.event_tx, response_done("resp_continue")).await;
+        wait_for_updates(&harness.update_rx, &mut updates, |updates| {
+            updates
+                .iter()
+                .any(|update| matches!(update, UiUpdate::StateChanged(SessionState::Listening)))
+        })
+        .await;
+        harness.shutdown_and_join().await;
     }
 }

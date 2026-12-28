@@ -19,6 +19,7 @@ pub const UI_UPDATE_CAPACITY: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiCommand {
     SubmitText(String),
+    ContinueTask,
     Abort,
     SetMode(ExecutionMode),
     ResolveConfirmation {
@@ -60,6 +61,11 @@ pub enum UiUpdate {
     ProviderSwitched {
         realtime: String,
         grounding: String,
+    },
+    TaskPlanUpdated(Option<String>),
+    TurnBudgetReached {
+        completed_rounds: usize,
+        max_rounds: usize,
     },
 }
 
@@ -301,6 +307,14 @@ impl MockUiBackend {
         loop {
             match self.command_rx.recv_timeout(Duration::from_millis(120)) {
                 Ok(UiCommand::SubmitText(text)) => self.handle_preview_text(text, &mut stats),
+                Ok(UiCommand::ContinueTask) => {
+                    let _ = self.send(UiUpdate::StateChanged(SessionState::Thinking));
+                    let _ = self.send(UiUpdate::AssistantDelta("继续执行预览任务…".to_owned()));
+                    let _ = self.send(UiUpdate::AssistantDone(
+                        "离线预览已模拟继续执行完成。".to_owned(),
+                    ));
+                    let _ = self.send(UiUpdate::StateChanged(SessionState::Listening));
+                }
                 Ok(UiCommand::Abort) => {
                     let _ = self.send(UiUpdate::StateChanged(SessionState::Aborted));
                     let _ = self.send(UiUpdate::AssistantDone("已急停当前操作。".to_owned()));
@@ -522,6 +536,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(saw_reply, "preview worker should answer submit text");
+        let _ = handle.join();
+
+        let (backend, channels) = MockUiBackend::new();
+        let handle = backend.spawn_preview().expect("spawn preview worker");
+        channels
+            .command_tx
+            .try_send(UiCommand::ContinueTask)
+            .expect("send continue");
+        channels
+            .command_tx
+            .try_send(UiCommand::Shutdown)
+            .expect("send shutdown");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_continue_reply = false;
+        while std::time::Instant::now() < deadline && !saw_continue_reply {
+            while let Ok(update) = channels.update_rx.try_recv() {
+                if matches!(update, UiUpdate::AssistantDone(text) if text.contains("继续执行"))
+                {
+                    saw_continue_reply = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            saw_continue_reply,
+            "preview worker should answer ContinueTask"
+        );
         let _ = handle.join();
     }
 }
