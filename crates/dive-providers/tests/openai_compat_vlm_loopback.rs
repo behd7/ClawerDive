@@ -6,8 +6,8 @@ use dive_core::config::{RealtimeProviderConfig, VadMode};
 use dive_core::secret::SecretString;
 use dive_providers::openai_compat::OpenAiCompatVlmProvider;
 use dive_providers::realtime::{
-    FunctionCallOutput, RealtimeEvent, RealtimeModality, RealtimeProvider, RealtimeSender,
-    RealtimeSessionConfig, TokenUsage, ToolDefinition,
+    FunctionCallOutput, NextRequestOptions, RealtimeEvent, RealtimeModality, RealtimeProvider,
+    RealtimeSender, RealtimeSessionConfig, TokenUsage, ToolDefinition,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -426,5 +426,328 @@ async fn openai_compat_vlm_parallel_tools_cancel_and_recovery() {
     }
     assert_eq!(recovery_deltas, vec!["恢".to_owned(), "复".to_owned()]);
     assert_eq!(recovery_done, "恢复");
+    let _ = sender.close().await;
+}
+
+async fn spawn_scripted_server(responses: Vec<String>) -> (u16, mpsc::Receiver<CapturedRequest>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind scripted listener");
+    let port = listener.local_addr().expect("local addr").port();
+    let (request_tx, request_rx) = mpsc::channel::<CapturedRequest>(16);
+    tokio::spawn(async move {
+        let mut index = 0usize;
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            if let Some(request) = read_request(&mut stream).await {
+                let _ = request_tx.send(request).await;
+            }
+            let body = responses
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| text_sse(&["ok"]));
+            index += 1;
+            write_sse_response(&mut stream, &body).await;
+        }
+    });
+    (port, request_rx)
+}
+
+fn single_tool_session() -> RealtimeSessionConfig {
+    RealtimeSessionConfig {
+        modalities: vec![RealtimeModality::Text],
+        instructions: Some("You are a test desktop assistant.".to_owned()),
+        voice: None,
+        input_audio_format: None,
+        vad_mode: VadMode::SemanticVad,
+        tools: vec![ToolDefinition {
+            name: "desktop_click".to_owned(),
+            description: "click a point".to_owned(),
+            parameters: json!({"type": "object", "properties": {"x": {"type": "number"}}}),
+        }],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_request_options_one_shot_overrides_notes_and_cancel() {
+    let (port, mut requests) = spawn_scripted_server(vec![
+        text_sse(&["一"]),
+        text_sse(&["二"]),
+        text_sse(&["三"]),
+        text_sse(&["四"]),
+        text_sse(&["五"]),
+    ])
+    .await;
+    let provider = provider_for(port);
+    let connection = provider
+        .connect(single_tool_session())
+        .await
+        .expect("connect");
+    let (sender, mut events): (RealtimeSender, _) = connection.split();
+
+    // 1) One-shot overrides: thinking enabled, tools omitted, note appended.
+    sender
+        .set_next_request_options(NextRequestOptions {
+            thinking: Some("enabled".to_owned()),
+            disable_tools: true,
+            observation_note: Some("任务板：步骤 1/3".to_owned()),
+        })
+        .await
+        .expect("set options");
+    sender.send_text("收尾", true).await.expect("send text");
+    let request1 = next_request(&mut requests).await;
+    let body1: Value = serde_json::from_str(&request1.body).expect("request1 json");
+    assert_eq!(body1["thinking"]["type"], "enabled");
+    assert!(body1.get("tools").is_none());
+    let messages1 = body1["messages"].as_array().expect("messages1");
+    assert_eq!(messages1[0]["role"], "system");
+    assert_eq!(messages1[0]["content"], "You are a test desktop assistant.");
+    let last1 = messages1.last().expect("last1");
+    assert_eq!(last1["role"], "user");
+    assert_eq!(last1["content"], "收尾\n\n任务板：步骤 1/3");
+    collect_until_response_done(&mut events).await;
+
+    // 2) Next request reverts to the provider default: thinking disabled,
+    //    tools restored, no stale observation note.
+    sender.send_text("正常", true).await.expect("send text");
+    let request2 = next_request(&mut requests).await;
+    let body2: Value = serde_json::from_str(&request2.body).expect("request2 json");
+    assert_eq!(body2["thinking"]["type"], "disabled");
+    assert_eq!(body2["tools"][0]["function"]["name"], "desktop_click");
+    let messages2 = body2["messages"].as_array().expect("messages2");
+    assert_eq!(
+        messages2[0], messages1[0],
+        "system message must stay identical across requests"
+    );
+    let last2 = messages2.last().expect("last2");
+    assert_eq!(last2["role"], "user");
+    assert_eq!(last2["content"], "正常");
+    collect_until_response_done(&mut events).await;
+
+    // 3) CancelResponse drops unconsumed one-shot options.
+    sender
+        .set_next_request_options(NextRequestOptions {
+            thinking: Some("enabled".to_owned()),
+            disable_tools: true,
+            observation_note: Some("不应出现".to_owned()),
+        })
+        .await
+        .expect("set options");
+    sender.cancel_response().await.expect("cancel");
+    sender.send_text("取消后", true).await.expect("send text");
+    let request3 = next_request(&mut requests).await;
+    let body3: Value = serde_json::from_str(&request3.body).expect("request3 json");
+    assert_eq!(body3["thinking"]["type"], "disabled");
+    assert_eq!(body3["tools"][0]["function"]["name"], "desktop_click");
+    let messages3 = body3["messages"].as_array().expect("messages3");
+    let last3 = messages3.last().expect("last3");
+    assert_eq!(last3["content"], "取消后");
+    assert!(!body3.to_string().contains("不应出现"));
+    collect_until_response_done(&mut events).await;
+
+    // 4) Non-triggering SendText does not consume pending options; the next
+    //    triggering SendText receives them.
+    sender
+        .set_next_request_options(NextRequestOptions {
+            thinking: Some("enabled".to_owned()),
+            disable_tools: false,
+            observation_note: Some("任务板：最后一轮".to_owned()),
+        })
+        .await
+        .expect("set options");
+    sender
+        .send_text("预热", false)
+        .await
+        .expect("send non-trigger");
+    no_request_within(&mut requests, 150).await;
+    sender.send_text("正式", true).await.expect("send trigger");
+    let request4 = next_request(&mut requests).await;
+    let body4: Value = serde_json::from_str(&request4.body).expect("request4 json");
+    assert_eq!(body4["thinking"]["type"], "enabled");
+    let messages4 = body4["messages"].as_array().expect("messages4");
+    assert_eq!(messages4[0]["content"], "You are a test desktop assistant.");
+    let user_texts4: Vec<&str> = messages4
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert!(user_texts4.contains(&"预热"));
+    assert!(user_texts4.contains(&"正式\n\n任务板：最后一轮"));
+    collect_until_response_done(&mut events).await;
+    let _ = sender.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observation_note_without_screenshot_and_reasoning_content_lifecycle() {
+    let (port, mut requests) = spawn_scripted_server(vec![
+        sse_body(&[
+            json!({"choices":[{"delta":{"reasoning_content":"隐藏思考A"}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"desktop_click","arguments":"{\"x\":1}"}}]}}]}),
+        ]),
+        sse_body(&[
+            json!({"choices":[{"delta":{"reasoning_content":"隐藏思考B"}}]}),
+            json!({"choices":[{"delta":{"content":"完成"}}]}),
+        ]),
+        text_sse(&["下一轮"]),
+    ])
+    .await;
+    let provider = provider_for(port);
+    let connection = provider
+        .connect(single_tool_session())
+        .await
+        .expect("connect");
+    let (sender, mut events): (RealtimeSender, _) = connection.split();
+
+    // Turn 1: reasoning_content arrives before tool_calls; it must never be
+    // emitted as TextDelta/TextDone.
+    sender.send_text("点击按钮", true).await.expect("send text");
+    let _request1 = next_request(&mut requests).await;
+    let (deltas1, calls1, done1, _id1, _usage1) = collect_until_response_done(&mut events).await;
+    assert!(
+        deltas1.is_empty(),
+        "reasoning_content must not be emitted as TextDelta"
+    );
+    assert!(
+        done1.is_empty(),
+        "reasoning-only response must not emit TextDone"
+    );
+    assert_eq!(calls1.len(), 1);
+    assert_eq!(calls1[0].call_id, "call_9");
+    assert_eq!(calls1[0].name, "desktop_click");
+
+    // Same-turn tool output with a transient observation note and no fresh
+    // screenshot: note is delivered as a plain text user message, and the
+    // same-turn assistant tool-call message keeps its reasoning_content.
+    sender
+        .set_next_request_options(NextRequestOptions {
+            thinking: None,
+            disable_tools: false,
+            observation_note: Some("收尾提示：请直接回答，不要再调用工具".to_owned()),
+        })
+        .await
+        .expect("set options");
+    sender
+        .send_function_call_output(
+            FunctionCallOutput {
+                call_id: "call_9".to_owned(),
+                output: "{\"ok\":true}".to_owned(),
+            },
+            true,
+        )
+        .await
+        .expect("send output");
+    let request2 = next_request(&mut requests).await;
+    let body2: Value = serde_json::from_str(&request2.body).expect("request2 json");
+    let messages2 = body2["messages"].as_array().expect("messages2");
+    assert_eq!(messages2[0]["role"], "system");
+    assert_eq!(messages2[0]["content"], "You are a test desktop assistant.");
+    let assistant_tool = messages2
+        .iter()
+        .find(|message| message["role"] == "assistant" && message.get("tool_calls").is_some())
+        .expect("assistant tool-call message");
+    assert_eq!(assistant_tool["reasoning_content"], "隐藏思考A");
+    assert!(assistant_tool["tool_calls"].is_array());
+    let last2 = messages2.last().expect("last2");
+    assert_eq!(last2["role"], "user");
+    assert_eq!(last2["content"], "收尾提示：请直接回答，不要再调用工具");
+    assert!(
+        last2["content"].is_string(),
+        "no-screenshot observation note must be plain text"
+    );
+    assert!(last2.get("image_url").is_none());
+    assert_eq!(body2["thinking"]["type"], "disabled");
+    assert_eq!(body2["tools"][0]["function"]["name"], "desktop_click");
+
+    let (deltas2, calls2, done2, _id2, _usage2) = collect_until_response_done(&mut events).await;
+    assert_eq!(deltas2, vec!["完成".to_owned()]);
+    assert_eq!(done2, "完成");
+    assert!(calls2.is_empty());
+
+    // New user turn strips reasoning_content from every historical assistant
+    // message while keeping the static system prompt and tool-call pairing.
+    sender.send_text("下一轮", true).await.expect("send next");
+    let request3 = next_request(&mut requests).await;
+    let body3: Value = serde_json::from_str(&request3.body).expect("request3 json");
+    let messages3 = body3["messages"].as_array().expect("messages3");
+    for message in messages3 {
+        assert!(
+            message.get("reasoning_content").is_none(),
+            "stale reasoning_content leaked into new turn: {message}"
+        );
+    }
+    assert_eq!(messages3[0]["content"], "You are a test desktop assistant.");
+    assert!(messages3
+        .iter()
+        .any(|message| { message["role"] == "assistant" && message.get("tool_calls").is_some() }));
+    assert!(messages3.iter().any(|message| message["role"] == "tool"));
+    let last3 = messages3.last().expect("last3");
+    assert_eq!(last3["role"], "user");
+    assert_eq!(last3["content"], "下一轮");
+    let (deltas3, _calls3, done3, _id3, _usage3) = collect_until_response_done(&mut events).await;
+    assert_eq!(deltas3, vec!["下一轮".to_owned()]);
+    assert_eq!(done3, "下一轮");
+    let _ = sender.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observation_note_is_appended_to_screenshot_observation_message() {
+    let (port, mut requests) = spawn_scripted_server(vec![
+        sse_body(&[json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"desktop_click","arguments":"{\"x\":2}"}}]}}]})]),
+        text_sse(&["好"]),
+    ])
+    .await;
+    let provider = provider_for(port);
+    let connection = provider
+        .connect(single_tool_session())
+        .await
+        .expect("connect");
+    let (sender, mut events): (RealtimeSender, _) = connection.split();
+    sender
+        .send_image_jpeg(vec![0xFF, 0xD8, 0xFF, 0xD9])
+        .await
+        .expect("send image");
+    sender.send_text("点击", true).await.expect("send text");
+    let request1 = next_request(&mut requests).await;
+    let body1: Value = serde_json::from_str(&request1.body).expect("request1 json");
+    let system1 = body1["messages"][0].clone();
+    let (_d1, calls1, _t1, _id1, _u1) = collect_until_response_done(&mut events).await;
+    assert_eq!(calls1.len(), 1);
+
+    sender
+        .set_next_request_options(NextRequestOptions {
+            thinking: None,
+            disable_tools: false,
+            observation_note: Some("任务板：剩余 2 步".to_owned()),
+        })
+        .await
+        .expect("set options");
+    sender
+        .send_function_call_output(
+            FunctionCallOutput {
+                call_id: "call_1".to_owned(),
+                output: "{\"ok\":true}".to_owned(),
+            },
+            true,
+        )
+        .await
+        .expect("send output");
+    let request2 = next_request(&mut requests).await;
+    let body2: Value = serde_json::from_str(&request2.body).expect("request2 json");
+    let messages2 = body2["messages"].as_array().expect("messages2");
+    assert_eq!(messages2[0], system1, "system message must stay identical");
+    let last2 = messages2.last().expect("last2");
+    assert_eq!(last2["role"], "user");
+    let parts = last2["content"].as_array().expect("observation parts");
+    assert_eq!(
+        parts[0]["text"],
+        "这是操作后的最新屏幕截图，请基于最新画面判断结果并继续。\n\n任务板：剩余 2 步"
+    );
+    assert!(parts[1]["image_url"]["url"]
+        .as_str()
+        .expect("image url")
+        .starts_with("data:image/jpeg;base64,"));
+    collect_until_response_done(&mut events).await;
     let _ = sender.close().await;
 }

@@ -16,14 +16,15 @@ use dive_core::telemetry::SessionId;
 
 use crate::error::ProviderError;
 use crate::realtime::{
-    BoxFuture, FunctionCallRequest, RealtimeCommand, RealtimeConnection, RealtimeEvent,
-    RealtimeProvider, RealtimeSessionConfig, TokenUsage, ToolDefinition, WireTraceSink,
+    BoxFuture, FunctionCallRequest, NextRequestOptions, RealtimeCommand, RealtimeConnection,
+    RealtimeEvent, RealtimeProvider, RealtimeSessionConfig, TokenUsage, ToolDefinition,
+    WireTraceSink,
 };
 
 use super::protocol::{
     assistant_message, build_chat_request, parse_sse_data, sanitize_wire_value,
-    summarize_error_body, tool_message, trim_history_if_needed, user_message, CompletedToolCall,
-    SseAccumulator, SsePayload,
+    strip_reasoning_content, summarize_error_body, tool_message, trim_history_if_needed,
+    user_message, CompletedToolCall, SseAccumulator, SsePayload,
 };
 
 /// Bounded capacity of the command channel.
@@ -282,6 +283,7 @@ enum StreamOutcome {
     Completed {
         response_id: String,
         text: String,
+        reasoning_content: String,
         saw_text: bool,
         tool_calls: Vec<CompletedToolCall>,
         usage: Option<TokenUsage>,
@@ -313,6 +315,7 @@ struct SessionState {
     thinking: Option<String>,
     session_header: Option<HeaderName>,
     session_id: String,
+    next_request_options: Option<NextRequestOptions>,
 }
 
 impl SessionState {
@@ -331,26 +334,54 @@ impl SessionState {
         }
     }
 
-    fn start_request(&mut self, observe_with_screenshot: bool) {
+    fn start_request_with_options(
+        &mut self,
+        observe_with_screenshot: bool,
+        options: NextRequestOptions,
+    ) {
         self.abort_in_flight();
         if !self.pending_tool_call_ids.is_empty() {
             self.drain_pending_with(ABORTED_TOOL_OUTPUT);
         }
+        let note = options
+            .observation_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|note| !note.is_empty());
         if observe_with_screenshot {
             if let Some(jpeg) = self.latest_jpeg.clone() {
+                let observation_text = match note {
+                    Some(note) => format!("{OBSERVATION_TEXT}\n\n{note}"),
+                    None => OBSERVATION_TEXT.to_owned(),
+                };
                 self.history
-                    .push(user_message(OBSERVATION_TEXT, Some(&jpeg)));
+                    .push(user_message(&observation_text, Some(&jpeg)));
+            } else if let Some(note) = note {
+                // No fresh screenshot: still deliver the transient note as a
+                // plain text user message so wrap-up guidance reaches the model.
+                self.history.push(user_message(note, None));
             }
         }
         self.next_response_id += 1;
         let response_id = format!("resp_{}", self.next_response_id);
         trim_history_if_needed(&mut self.history);
+        let effective_thinking = options
+            .thinking
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or(self.thinking.as_deref());
+        let effective_tools: &[ToolDefinition] = if options.disable_tools {
+            &[]
+        } else {
+            &self.tools
+        };
         let body = build_chat_request(
             &self.model,
             self.instructions.as_deref(),
             &self.history,
-            &self.tools,
-            self.thinking.as_deref(),
+            effective_tools,
+            effective_thinking,
         );
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let cancel = CancellationToken::new();
@@ -398,10 +429,27 @@ impl SessionState {
                 if !self.pending_tool_call_ids.is_empty() {
                     self.drain_pending_with(ABORTED_TOOL_OUTPUT);
                 }
-                self.history
-                    .push(user_message(&text, self.latest_jpeg.as_deref()));
+                // A new user turn must not replay previous turns' hidden
+                // reasoning (DeepSeek thinking + tool-calls contract).
+                strip_reasoning_content(&mut self.history);
                 if trigger_response {
-                    self.start_request(false);
+                    let options = self.next_request_options.take().unwrap_or_default();
+                    let note = options
+                        .observation_note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|note| !note.is_empty());
+                    let mut text = text;
+                    if let Some(note) = note {
+                        text.push_str("\n\n");
+                        text.push_str(note);
+                    }
+                    self.history
+                        .push(user_message(&text, self.latest_jpeg.as_deref()));
+                    self.start_request_with_options(false, options);
+                } else {
+                    self.history
+                        .push(user_message(&text, self.latest_jpeg.as_deref()));
                 }
             }
             RealtimeCommand::SendFunctionCallOutput {
@@ -416,14 +464,25 @@ impl SessionState {
                         self.drain_pending_with(REJECTED_TOOL_OUTPUT);
                     }
                 } else if self.pending_tool_call_ids.is_empty() {
-                    self.start_request(true);
+                    let options = self.next_request_options.take().unwrap_or_default();
+                    self.start_request_with_options(true, options);
                 }
+            }
+            RealtimeCommand::SetNextRequestOptions(options) => {
+                self.next_request_options = if options.is_empty() {
+                    None
+                } else {
+                    Some(options)
+                };
             }
             RealtimeCommand::CancelResponse => {
                 self.abort_in_flight();
                 if !self.pending_tool_call_ids.is_empty() {
                     self.drain_pending_with(ABORTED_TOOL_OUTPUT);
                 }
+                // Drop unconsumed one-shot overrides so a cancelled turn's
+                // options never leak into the next unrelated request.
+                self.next_request_options = None;
             }
             RealtimeCommand::Close => {
                 self.abort_in_flight();
@@ -437,6 +496,7 @@ impl SessionState {
         let StreamOutcome::Completed {
             response_id,
             text,
+            reasoning_content,
             saw_text,
             tool_calls,
             usage,
@@ -444,7 +504,8 @@ impl SessionState {
         else {
             return true;
         };
-        self.history.push(assistant_message(&text, &tool_calls));
+        self.history
+            .push(assistant_message(&text, &tool_calls, &reasoning_content));
         if (saw_text || !text.is_empty())
             && self
                 .event_tx
@@ -521,6 +582,7 @@ async fn run_client_task(
         thinking,
         session_header,
         session_id,
+        next_request_options: None,
     };
     loop {
         let event = if let Some(flight) = state.in_flight.as_mut() {
@@ -812,10 +874,12 @@ async fn run_http_stream(
     let text = acc.text().to_owned();
     let saw_text = acc.saw_text();
     let usage = acc.usage().cloned();
+    let reasoning_content = acc.reasoning_content().to_owned();
     let tool_calls = acc.finish();
     let _ = outcome_tx.send(StreamOutcome::Completed {
         response_id,
         text,
+        reasoning_content,
         saw_text,
         tool_calls,
         usage,

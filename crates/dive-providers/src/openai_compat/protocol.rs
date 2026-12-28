@@ -33,6 +33,10 @@ pub(crate) struct ToolCallDelta {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SseChunk {
     pub text_delta: Option<String>,
+    /// DeepSeek/OpenCode Go `delta.reasoning_content` streamed when
+    /// `thinking` is enabled. Kept out of user-visible text events; only
+    /// persisted on the same-turn assistant history message.
+    pub reasoning_delta: Option<String>,
     pub tool_call_deltas: Vec<ToolCallDelta>,
     pub usage: Option<TokenUsage>,
 }
@@ -59,6 +63,7 @@ struct PartialToolCall {
 #[derive(Debug, Default)]
 pub(crate) struct SseAccumulator {
     text: String,
+    reasoning_content: String,
     saw_text: bool,
     tool_calls: BTreeMap<usize, PartialToolCall>,
     usage: Option<TokenUsage>,
@@ -66,6 +71,9 @@ pub(crate) struct SseAccumulator {
 
 impl SseAccumulator {
     pub(crate) fn apply(&mut self, chunk: SseChunk) -> Option<String> {
+        if let Some(reasoning) = chunk.reasoning_delta.filter(|text| !text.is_empty()) {
+            self.reasoning_content.push_str(&reasoning);
+        }
         let delta = chunk.text_delta.filter(|text| !text.is_empty());
         if let Some(text) = &delta {
             self.saw_text = true;
@@ -91,6 +99,12 @@ impl SseAccumulator {
 
     pub(crate) fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Accumulated hidden reasoning (`delta.reasoning_content`); never emitted
+    /// as a `RealtimeEvent::TextDelta` / `TextDone`.
+    pub(crate) fn reasoning_content(&self) -> &str {
+        &self.reasoning_content
     }
 
     pub(crate) fn saw_text(&self) -> bool {
@@ -170,6 +184,7 @@ pub(crate) fn parse_sse_data(payload: &str) -> SsePayload {
         return match usage {
             Some(usage) => SsePayload::Chunk(SseChunk {
                 text_delta: None,
+                reasoning_delta: None,
                 tool_call_deltas: Vec::new(),
                 usage: Some(usage),
             }),
@@ -178,6 +193,11 @@ pub(crate) fn parse_sse_data(payload: &str) -> SsePayload {
     };
     let text_delta = delta
         .get("content")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let reasoning_delta = delta
+        .get("reasoning_content")
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
@@ -210,11 +230,16 @@ pub(crate) fn parse_sse_data(payload: &str) -> SsePayload {
             }
         }
     }
-    if text_delta.is_none() && tool_call_deltas.is_empty() && usage.is_none() {
+    if text_delta.is_none()
+        && reasoning_delta.is_none()
+        && tool_call_deltas.is_empty()
+        && usage.is_none()
+    {
         SsePayload::Ignored
     } else {
         SsePayload::Chunk(SseChunk {
             text_delta,
+            reasoning_delta,
             tool_call_deltas,
             usage,
         })
@@ -454,33 +479,63 @@ pub(crate) fn tool_message(call_id: &str, content: &str) -> Value {
     })
 }
 
-pub(crate) fn assistant_message(text: &str, tool_calls: &[CompletedToolCall]) -> Value {
-    if tool_calls.is_empty() {
-        return json!({"role": "assistant", "content": text});
-    }
-    let calls: Vec<Value> = tool_calls
-        .iter()
-        .map(|call| {
-            json!({
-                "id": call.call_id,
-                "type": "function",
-                "function": {
-                    "name": call.name,
-                    "arguments": call.arguments_json,
-                }
-            })
-        })
-        .collect();
-    let content = if text.is_empty() {
-        Value::Null
+pub(crate) fn assistant_message(
+    text: &str,
+    tool_calls: &[CompletedToolCall],
+    reasoning_content: &str,
+) -> Value {
+    let mut message = if tool_calls.is_empty() {
+        json!({"role": "assistant", "content": text})
     } else {
-        json!(text)
+        let calls: Vec<Value> = tool_calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.call_id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": call.arguments_json,
+                    }
+                })
+            })
+            .collect();
+        let content = if text.is_empty() {
+            Value::Null
+        } else {
+            json!(text)
+        };
+        json!({
+            "role": "assistant",
+            "content": content,
+            "tool_calls": calls,
+        })
     };
-    json!({
-        "role": "assistant",
-        "content": content,
-        "tool_calls": calls,
-    })
+    if !reasoning_content.is_empty() {
+        if let Some(object) = message.as_object_mut() {
+            object.insert(
+                "reasoning_content".to_owned(),
+                Value::String(reasoning_content.to_owned()),
+            );
+        }
+    }
+    message
+}
+
+/// Remove `reasoning_content` from every historical assistant message.
+///
+/// DeepSeek's multi-turn thinking + tool-call contract requires
+/// `reasoning_content` to be replayed on same-turn assistant tool-call
+/// messages but not across user turns, so a new user turn strips it from the
+/// accumulated history while the static system prompt stays untouched.
+pub(crate) fn strip_reasoning_content(history: &mut [Value]) {
+    for message in history.iter_mut() {
+        if message.get("role").and_then(Value::as_str) == Some("assistant") {
+            if let Some(object) = message.as_object_mut() {
+                object.remove("reasoning_content");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -571,12 +626,26 @@ mod tests {
     }
 
     #[test]
-    fn parses_sse_ignores_reasoning_and_accumulates_parallel_tools() {
-        assert!(matches!(
-            parse_sse_data(r#"{"choices":[{"delta":{"reasoning_content":"hidden"}}]}"#),
-            SsePayload::Ignored
-        ));
+    fn parses_sse_captures_reasoning_without_text_events_and_accumulates_parallel_tools() {
+        match parse_sse_data(r#"{"choices":[{"delta":{"reasoning_content":"hidden"}}]}"#) {
+            SsePayload::Chunk(chunk) => {
+                assert_eq!(chunk.reasoning_delta.as_deref(), Some("hidden"));
+                assert!(chunk.text_delta.is_none());
+                assert!(chunk.tool_call_deltas.is_empty());
+            }
+            other => panic!("expected reasoning chunk, got {other:?}"),
+        }
         let mut acc = SseAccumulator::default();
+        if let SsePayload::Chunk(chunk) =
+            parse_sse_data(r#"{"choices":[{"delta":{"reasoning_content":"hidden"}}]}"#)
+        {
+            // Reasoning-only chunks must never surface as TextDelta.
+            assert_eq!(acc.apply(chunk), None);
+        } else {
+            panic!("expected reasoning chunk");
+        }
+        assert_eq!(acc.reasoning_content(), "hidden");
+        assert!(!acc.saw_text());
         let chunks = [
             r#"{"choices":[{"delta":{"content":"你"}}]}"#,
             r#"{"choices":[{"delta":{"content":"好"}}]}"#,
@@ -595,6 +664,7 @@ mod tests {
         assert_eq!(deltas, vec!["你", "好"]);
         assert!(acc.saw_text());
         assert_eq!(acc.text(), "你好");
+        assert_eq!(acc.reasoning_content(), "hidden");
         let calls = acc.finish();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].call_id, "call_1");
@@ -669,6 +739,117 @@ mod tests {
         assert_eq!(disabled["thinking"]["type"], "disabled");
         let none = build_chat_request("test-vlm", None, &[], &[], None);
         assert!(none.get("thinking").is_none());
+    }
+
+    #[test]
+    fn build_chat_request_omits_tools_when_disabled_and_keeps_system_prompt_stable() {
+        let tools = vec![ToolDefinition {
+            name: "desktop_click".to_owned(),
+            description: "click".to_owned(),
+            parameters: json!({"type": "object"}),
+        }];
+        let messages = vec![user_message("hi", None)];
+        let with_tools = build_chat_request(
+            "test-vlm",
+            Some("static system"),
+            &messages,
+            &tools,
+            Some("disabled"),
+        );
+        let without_tools = build_chat_request(
+            "test-vlm",
+            Some("static system"),
+            &messages,
+            &[],
+            Some("enabled"),
+        );
+        assert!(with_tools.get("tools").is_some());
+        assert!(without_tools.get("tools").is_none());
+        assert_eq!(with_tools["messages"][0], without_tools["messages"][0]);
+        assert_eq!(without_tools["messages"][0]["content"], "static system");
+        assert_eq!(without_tools["thinking"]["type"], "enabled");
+    }
+
+    #[test]
+    fn reasoning_content_stays_on_same_turn_messages_and_is_stripped_for_new_turns() {
+        let mut acc = SseAccumulator::default();
+        let mut emitted = Vec::new();
+        for payload in [
+            r#"{"choices":[{"delta":{"reasoning_content":"先想"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"再想"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"好"}}]}"#,
+        ] {
+            match parse_sse_data(payload) {
+                SsePayload::Chunk(chunk) => {
+                    if let Some(delta) = acc.apply(chunk) {
+                        emitted.push(delta);
+                    }
+                }
+                other => panic!("expected chunk, got {other:?}"),
+            }
+        }
+        assert_eq!(emitted, vec!["好".to_owned()]);
+        assert_eq!(acc.text(), "好");
+        assert_eq!(acc.reasoning_content(), "先想再想");
+        let reasoning = acc.reasoning_content().to_owned();
+        let calls = acc.finish();
+        let final_message = assistant_message("好", &calls, &reasoning);
+        assert_eq!(final_message["reasoning_content"], "先想再想");
+
+        // Same-turn assistant tool-call message keeps reasoning_content.
+        let tool_call_message = assistant_message(
+            "",
+            &[CompletedToolCall {
+                call_id: "call_1".to_owned(),
+                name: "desktop_click".to_owned(),
+                arguments_json: "{}".to_owned(),
+            }],
+            "思考中",
+        );
+        assert_eq!(tool_call_message["reasoning_content"], "思考中");
+        assert!(tool_call_message["tool_calls"].is_array());
+        // Empty reasoning never adds the field.
+        let plain = assistant_message("普通", &[], "");
+        assert!(plain.get("reasoning_content").is_none());
+
+        // New user turn strips reasoning_content from assistant messages only.
+        let mut history = vec![
+            json!({"role": "user", "content": "开始"}),
+            tool_call_message,
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "{}"}),
+            final_message,
+            json!({"role": "user", "content": "下一轮", "reasoning_content": "untouched"}),
+        ];
+        strip_reasoning_content(&mut history);
+        assert!(history[0].get("reasoning_content").is_none());
+        assert!(history[1].get("reasoning_content").is_none());
+        assert!(history[1]["tool_calls"].is_array());
+        assert!(history[2].get("reasoning_content").is_none());
+        assert!(history[3].get("reasoning_content").is_none());
+        assert_eq!(history[4]["reasoning_content"], "untouched");
+
+        // History trim keeps whole messages, so retained assistant messages
+        // keep their same-turn reasoning_content and tool-call pairing.
+        let mut trimmed: Vec<Value> = (0..201)
+            .map(|index| json!({"role": "user", "content": format!("m{index}")}))
+            .collect();
+        trimmed[190] = json!({
+            "role": "assistant",
+            "content": null,
+            "reasoning_content": "turn-thought",
+            "tool_calls": [{"id": "call_9", "type": "function", "function": {"name": "desktop_click", "arguments": "{}"}}]
+        });
+        trimmed[191] = json!({"role": "tool", "tool_call_id": "call_9", "content": "{}"});
+        trim_history_if_needed(&mut trimmed);
+        assert!(trimmed.len() <= HISTORY_LOW_WATERMARK);
+        let retained = trimmed
+            .iter()
+            .find(|message| message.get("tool_calls").is_some())
+            .expect("assistant tool-call message retained");
+        assert_eq!(retained["reasoning_content"], "turn-thought");
+        assert!(trimmed
+            .iter()
+            .any(|message| message["role"] == "tool" && message["tool_call_id"] == "call_9"));
     }
 
     #[test]

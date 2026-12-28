@@ -209,6 +209,39 @@ impl fmt::Debug for RealtimeEvent {
     }
 }
 
+/// One-shot overrides applied to the next outbound request only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NextRequestOptions {
+    /// One-shot override for the next outbound request's `thinking` mode
+    /// (e.g. `Some("enabled")` or `Some("disabled")`). Reverts to provider
+    /// default after that single request.
+    pub thinking: Option<String>,
+    /// One-shot flag to omit tool definitions on the next outbound request
+    /// so the model emits a clean text-only response (e.g. round-budget wrap-up).
+    pub disable_tools: bool,
+    /// Optional transient note appended to the next outbound user/observation
+    /// message (e.g. pinned task-plan progress board & budget warning),
+    /// keeping the static system prompt immutable for KV prompt-cache hits.
+    pub observation_note: Option<String>,
+}
+
+impl NextRequestOptions {
+    /// Returns `true` when no field would change the next request (blank
+    /// thinking / observation notes count as empty).
+    pub fn is_empty(&self) -> bool {
+        self.thinking
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && !self.disable_tools
+            && self
+                .observation_note
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+    }
+}
+
 /// Upstream commands sent over a realtime connection.
 pub enum RealtimeCommand {
     UpdateSession(RealtimeSessionConfig),
@@ -222,6 +255,7 @@ pub enum RealtimeCommand {
         output: FunctionCallOutput,
         trigger_response: bool,
     },
+    SetNextRequestOptions(NextRequestOptions),
     CancelResponse,
     Close,
 }
@@ -254,6 +288,19 @@ impl fmt::Debug for RealtimeCommand {
                 .field("call_id", &output.call_id)
                 .field("output_len", &output.output.chars().count())
                 .field("trigger_response", trigger_response)
+                .finish(),
+            Self::SetNextRequestOptions(options) => f
+                .debug_struct("SetNextRequestOptions")
+                .field("thinking", &options.thinking)
+                .field("disable_tools", &options.disable_tools)
+                .field(
+                    "observation_note_len",
+                    &options
+                        .observation_note
+                        .as_deref()
+                        .map(|note| note.chars().count())
+                        .unwrap_or(0),
+                )
                 .finish(),
             Self::CancelResponse => f.write_str("CancelResponse"),
             Self::Close => f.write_str("Close"),
@@ -321,6 +368,15 @@ impl RealtimeSender {
     /// Cancel the currently running model response.
     pub async fn cancel_response(&self) -> Result<(), ProviderError> {
         self.send_command(RealtimeCommand::CancelResponse).await
+    }
+
+    /// Queue one-shot overrides applied to the next outbound request only.
+    pub async fn set_next_request_options(
+        &self,
+        options: NextRequestOptions,
+    ) -> Result<(), ProviderError> {
+        self.send_command(RealtimeCommand::SetNextRequestOptions(options))
+            .await
     }
 
     /// Send a WebSocket close frame and stop the connection tasks.
@@ -423,5 +479,73 @@ mod tests {
             .await
             .expect_err("closed channel must fail");
         assert!(matches!(error, ProviderError::Connection(_)));
+    }
+
+    #[test]
+    fn next_request_options_is_empty_treats_blank_text_as_unset() {
+        assert!(NextRequestOptions::default().is_empty());
+        assert!(NextRequestOptions {
+            thinking: Some("   ".to_owned()),
+            disable_tools: false,
+            observation_note: Some("\n\t".to_owned()),
+        }
+        .is_empty());
+        assert!(!NextRequestOptions {
+            thinking: Some("enabled".to_owned()),
+            ..NextRequestOptions::default()
+        }
+        .is_empty());
+        assert!(!NextRequestOptions {
+            disable_tools: true,
+            ..NextRequestOptions::default()
+        }
+        .is_empty());
+        assert!(!NextRequestOptions {
+            observation_note: Some("任务板".to_owned()),
+            ..NextRequestOptions::default()
+        }
+        .is_empty());
+    }
+
+    #[test]
+    fn set_next_request_options_debug_reports_only_note_length() {
+        let secret_note = "用户私密任务板内容：密码是 hunter2";
+        let command = RealtimeCommand::SetNextRequestOptions(NextRequestOptions {
+            thinking: Some("enabled".to_owned()),
+            disable_tools: true,
+            observation_note: Some(secret_note.to_owned()),
+        });
+        let debug = format!("{command:?}");
+        assert!(debug.contains("SetNextRequestOptions"));
+        assert!(debug.contains("thinking: Some(\"enabled\")"));
+        assert!(debug.contains("disable_tools: true"));
+        assert!(debug.contains(&format!(
+            "observation_note_len: {}",
+            secret_note.chars().count()
+        )));
+        assert!(!debug.contains("hunter2"));
+        assert!(!debug.contains("私密任务板"));
+    }
+
+    #[tokio::test]
+    async fn set_next_request_options_queues_command_in_order() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<RealtimeCommand>(4);
+        let (event_tx, event_rx) = mpsc::channel::<RealtimeEvent>(4);
+        drop(event_tx);
+        let connection = RealtimeConnection::from_channels(cmd_tx, event_rx);
+        let (sender, _events) = connection.split();
+        let options = NextRequestOptions {
+            thinking: Some("enabled".to_owned()),
+            disable_tools: true,
+            observation_note: Some("任务板".to_owned()),
+        };
+        sender
+            .set_next_request_options(options.clone())
+            .await
+            .expect("options queued");
+        match cmd_rx.recv().await.expect("command available") {
+            RealtimeCommand::SetNextRequestOptions(received) => assert_eq!(received, options),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

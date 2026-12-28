@@ -89,6 +89,10 @@ fn encode_command(command: RealtimeCommand) -> Vec<serde_json::Value> {
             }
             messages
         }
+        RealtimeCommand::SetNextRequestOptions(_) => {
+            tracing::debug!("ignoring SetNextRequestOptions for DashScope realtime provider");
+            Vec::new()
+        }
         RealtimeCommand::CancelResponse => vec![encode_response_cancel()],
         RealtimeCommand::Close => Vec::new(),
     }

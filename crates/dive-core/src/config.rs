@@ -33,7 +33,12 @@ pub struct UiConfigMetadata {
 }
 
 /// Default per-turn tool-call round limit (see `GeneralConfig::max_tool_rounds`).
-pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 15;
+///
+/// Counts model decision rounds: one `desktop_batch` call is one round, so
+/// 25 rounds comfortably cover 100+ real GUI actions.
+pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 25;
+/// Largest accepted `general.max_tool_rounds` value.
+const MAX_TOOL_ROUNDS_UPPER_BOUND: usize = 200;
 
 fn default_max_tool_rounds() -> usize {
     DEFAULT_MAX_TOOL_ROUNDS
@@ -467,6 +472,12 @@ impl AppConfig {
             ));
         }
 
+        if self.general.max_tool_rounds > MAX_TOOL_ROUNDS_UPPER_BOUND {
+            return Err(CoreError::ConfigValidation(format!(
+                "general.max_tool_rounds must be at most {MAX_TOOL_ROUNDS_UPPER_BOUND}"
+            )));
+        }
+
         if !self.capture.idle_fps.is_finite() || self.capture.idle_fps <= 0.0 {
             return Err(CoreError::ConfigValidation(format!(
                 "capture.idle_fps must be a finite number greater than 0, got {}",
@@ -847,9 +858,13 @@ privacy_window_patterns = []
 
     #[test]
     fn max_tool_rounds_defaults_customizes_and_validates() {
+        assert_eq!(DEFAULT_MAX_TOOL_ROUNDS, 25);
+
+        // Legacy configs that omit `max_tool_rounds` fall back to the default.
         let config = AppConfig::from_toml_str_with_env(sample_config(), |_| None)
             .expect("sample config should parse");
         assert_eq!(config.general.max_tool_rounds, DEFAULT_MAX_TOOL_ROUNDS);
+        assert_eq!(config.general.max_tool_rounds, 25);
         config.validate().expect("default max_tool_rounds is valid");
 
         let mut customized = AppConfig::from_toml_str_with_env(
@@ -865,6 +880,14 @@ privacy_window_patterns = []
             .validate()
             .expect("custom max_tool_rounds is valid");
 
+        // 1..=200 is accepted (boundary values included).
+        customized.general.max_tool_rounds = 1;
+        customized.validate().expect("min max_tool_rounds is valid");
+        customized.general.max_tool_rounds = 200;
+        customized
+            .validate()
+            .expect("upper bound max_tool_rounds is valid");
+
         customized.general.max_tool_rounds = 0;
         let error = customized
             .validate()
@@ -873,6 +896,15 @@ privacy_window_patterns = []
         assert!(error
             .to_string()
             .contains("general.max_tool_rounds must be at least 1"));
+
+        customized.general.max_tool_rounds = 201;
+        let error = customized
+            .validate()
+            .expect_err("max_tool_rounds above 200 must be rejected");
+        assert!(matches!(error, CoreError::ConfigValidation(_)));
+        assert!(error
+            .to_string()
+            .contains("general.max_tool_rounds must be at most 200"));
     }
 
     #[test]
