@@ -31,7 +31,7 @@ use crate::ppt::{
 };
 
 const POWERPOINT_PROGID: &str = "PowerPoint.Application";
-const NO_ACTIVE_POWERPOINT: &str = "PowerPoint is not running or has no active presentation";
+const NO_ACTIVE_POWERPOINT: &str = crate::ppt::NO_ACTIVE_POWERPOINT_MESSAGE;
 const MAX_INSPECT_SHAPES: usize = 2000;
 
 /// Windows PowerPoint COM bridge backed by live `PowerPoint.Application`.
@@ -596,6 +596,9 @@ fn apply_edit_op(
             if let Some(value) = top_pt {
                 shape.put_prop("Top", &ComArg::Float(*value as f32))?;
             }
+            if width_pt.is_some() && height_pt.is_some() {
+                let _ = shape.put_prop("LockAspectRatio", &ComArg::Int(0));
+            }
             if let Some(value) = width_pt {
                 shape.put_prop("Width", &ComArg::Float(*value as f32))?;
             }
@@ -686,6 +689,7 @@ fn apply_edit_op(
             font_name,
             font_size_pt,
             bold,
+            italic,
             font_color_hex,
             align,
             fill_color_hex,
@@ -725,7 +729,7 @@ fn apply_edit_op(
                 font_name: font_name.as_deref(),
                 font_size_pt: *font_size_pt,
                 bold: *bold,
-                italic: None,
+                italic: *italic,
                 font_color_hex: font_color_hex.as_deref(),
                 align: *align,
             };
@@ -890,6 +894,7 @@ fn apply_gradient_fill(
             ComArg::Int(1),
         ],
     )?;
+    let _ = fill.put_prop("Visible", &ComArg::Int(-1));
     if gradient.style == PptGradientStyle::Linear {
         if let Some(angle) = gradient.angle_deg {
             fill.put_prop("GradientAngle", &ComArg::Float(angle as f32))?;

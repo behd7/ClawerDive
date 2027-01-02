@@ -203,6 +203,8 @@ pub enum PptEditOp {
         font_name: Option<String>,
         font_size_pt: Option<f64>,
         bold: Option<bool>,
+        #[serde(default)]
+        italic: Option<bool>,
         font_color_hex: Option<String>,
         align: Option<PptTextAlign>,
         fill_color_hex: Option<String>,
@@ -255,10 +257,18 @@ impl PptEditOp {
                 color_hex,
                 gradient,
             } => {
-                if color_hex.is_none() && gradient.is_none() {
-                    return Err(invalid_input(
-                        "SetBackground requires color_hex or gradient",
-                    ));
+                match (color_hex, gradient) {
+                    (None, None) => {
+                        return Err(invalid_input(
+                            "SetBackground requires color_hex or gradient",
+                        ));
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(invalid_input(
+                            "SetBackground requires exactly one of color_hex or gradient",
+                        ));
+                    }
+                    _ => {}
                 }
                 if let Some(color) = color_hex {
                     parse_hex_to_ole_color(color)?;
@@ -271,8 +281,13 @@ impl PptEditOp {
             Self::UpdateShape {
                 shape_id,
                 shape_name,
+                text,
+                font_name,
                 font_size_pt,
+                bold,
+                italic,
                 font_color_hex,
+                align,
                 left_pt,
                 top_pt,
                 width_pt,
@@ -281,9 +296,32 @@ impl PptEditOp {
                 fill_transparency,
                 line_color_hex,
                 line_weight_pt,
-                ..
+                shadow,
+                z_order,
             } => {
                 validate_shape_selector(*shape_id, shape_name.as_deref())?;
+                let has_update = text.is_some()
+                    || font_name.is_some()
+                    || font_size_pt.is_some()
+                    || bold.is_some()
+                    || italic.is_some()
+                    || font_color_hex.is_some()
+                    || align.is_some()
+                    || left_pt.is_some()
+                    || top_pt.is_some()
+                    || width_pt.is_some()
+                    || height_pt.is_some()
+                    || fill_color_hex.is_some()
+                    || fill_transparency.is_some()
+                    || line_color_hex.is_some()
+                    || line_weight_pt.is_some()
+                    || shadow.is_some()
+                    || z_order.is_some();
+                if !has_update {
+                    return Err(invalid_input(
+                        "UpdateShape requires at least one field to update",
+                    ));
+                }
                 if let Some(size) = font_size_pt {
                     validate_positive_finite("font_size_pt", *size)?;
                 }
@@ -298,6 +336,16 @@ impl PptEditOp {
                 ] {
                     if let Some(value) = value {
                         validate_finite(label, *value)?;
+                    }
+                }
+                if let Some(value) = width_pt {
+                    if *value < 0.0 {
+                        return Err(invalid_input("width_pt must not be negative"));
+                    }
+                }
+                if let Some(value) = height_pt {
+                    if *value < 0.0 {
+                        return Err(invalid_input("height_pt must not be negative"));
                     }
                 }
                 if let Some(color) = fill_color_hex {
@@ -414,6 +462,11 @@ impl PptEditRequest {
             if index == 0 {
                 return Err(invalid_input("slide_index must be 1-based and non-zero"));
             }
+        }
+        if self.operations.is_empty() {
+            return Err(invalid_input(
+                "PowerPoint edit requests require at least one operation",
+            ));
         }
         if self.operations.len() > PPT_MAX_EDIT_OPS {
             return Err(invalid_input(format!(
@@ -574,6 +627,11 @@ pub fn is_none_color(value: &str) -> bool {
 pub fn parse_hex_to_ole_color(hex: &str) -> Result<i32, WindowsError> {
     let trimmed = hex.trim();
     let body = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !body.is_ascii() {
+        return Err(invalid_input(format!(
+            "invalid hex color `{hex}`: expected ASCII #RRGGBB, RRGGBB or #RGB"
+        )));
+    }
     let (r, g, b) = match body.len() {
         6 => {
             let r = parse_hex_byte(&body[0..2])?;
@@ -605,6 +663,26 @@ fn parse_hex_nibble_byte(part: &str) -> Result<u8, WindowsError> {
     let nibble = u8::from_str_radix(part, 16)
         .map_err(|_| invalid_input(format!("invalid hex color shortcut `{part}`")))?;
     Ok((nibble << 4) | nibble)
+}
+
+/// Canonical message returned when PowerPoint is not running or has no active
+/// presentation.
+pub(crate) const NO_ACTIVE_POWERPOINT_MESSAGE: &str =
+    "PowerPoint is not running or has no active presentation";
+
+/// Whether a PowerPoint error means the Live COM bridge is unavailable
+/// (unsupported platform, PowerPoint not running/no active presentation, or
+/// COM class/server construction failure) rather than a runtime COM failure.
+pub fn is_ppt_unavailable_error(error: &WindowsError) -> bool {
+    match error {
+        WindowsError::Unsupported(_) => true,
+        WindowsError::Platform(message) => {
+            message.contains(NO_ACTIVE_POWERPOINT_MESSAGE)
+                || message.contains("CLSIDFromProgID")
+                || message.contains("CoCreateInstance")
+        }
+        _ => false,
+    }
 }
 
 /// Convert an OLE `COLORREF` (`0x00BBGGRR`) into uppercase `#RRGGBB`.
@@ -682,6 +760,48 @@ mod tests {
                 "invalid `{invalid}` should be InvalidInput, got {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_hex_rejects_non_ascii_without_panicking() {
+        for invalid in [
+            "红",
+            "红色",
+            "＃１２３",
+            "🎨",
+            "#红",
+            "#红色",
+            "红12",
+            "１２３",
+        ] {
+            let error = parse_hex_to_ole_color(invalid).expect_err("non-ASCII must be rejected");
+            assert!(
+                matches!(error, WindowsError::InvalidInput(_)),
+                "non-ASCII `{invalid}` should be InvalidInput, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ppt_unavailable_error_classification_covers_attach_failures() {
+        assert!(is_ppt_unavailable_error(&WindowsError::Unsupported(
+            "unsupported".to_owned()
+        )));
+        assert!(is_ppt_unavailable_error(&WindowsError::Platform(
+            NO_ACTIVE_POWERPOINT_MESSAGE.to_owned()
+        )));
+        assert!(is_ppt_unavailable_error(&WindowsError::Platform(
+            "PowerPoint COM CLSIDFromProgID(PowerPoint.Application) failed: 0x800401F3".to_owned()
+        )));
+        assert!(is_ppt_unavailable_error(&WindowsError::Platform(
+            "PowerPoint COM CoCreateInstance(PowerPoint.Application) failed: 0x80080005".to_owned()
+        )));
+        assert!(!is_ppt_unavailable_error(&WindowsError::Platform(
+            "PowerPoint COM `Item` failed: member not found".to_owned()
+        )));
+        assert!(!is_ppt_unavailable_error(&WindowsError::InvalidInput(
+            "bad color".to_owned()
+        )));
     }
 
     #[test]
@@ -795,6 +915,7 @@ mod tests {
                     font_name: None,
                     font_size_pt: None,
                     bold: None,
+                    italic: Some(true),
                     font_color_hex: None,
                     align: None,
                     fill_color_hex: Some("#6E1111".to_owned()),
@@ -869,6 +990,103 @@ mod tests {
             shape_name: None,
         };
         assert!(missing_selector.validate().is_err());
+
+        let empty_request = PptEditRequest {
+            operations: Vec::new(),
+            ..PptEditRequest::default()
+        };
+        assert!(empty_request.validate().is_err());
+
+        let both_background = PptEditOp::SetBackground {
+            color_hex: Some("#6E1111".to_owned()),
+            gradient: Some(PptGradientSpec {
+                style: PptGradientStyle::Linear,
+                angle_deg: None,
+                stops: vec![
+                    PptGradientStop {
+                        position: 0.0,
+                        color_hex: "#6E1111".to_owned(),
+                    },
+                    PptGradientStop {
+                        position: 1.0,
+                        color_hex: "#FFD166".to_owned(),
+                    },
+                ],
+            }),
+        };
+        assert!(both_background.validate().is_err());
+
+        let no_update_shape = PptEditOp::UpdateShape {
+            shape_id: Some(2),
+            shape_name: None,
+            text: None,
+            font_name: None,
+            font_size_pt: None,
+            bold: None,
+            italic: None,
+            font_color_hex: None,
+            align: None,
+            left_pt: None,
+            top_pt: None,
+            width_pt: None,
+            height_pt: None,
+            fill_color_hex: None,
+            fill_transparency: None,
+            line_color_hex: None,
+            line_weight_pt: None,
+            shadow: None,
+            z_order: None,
+        };
+        assert!(no_update_shape.validate().is_err());
+
+        for (width_pt, height_pt) in [(Some(-1.0), None), (None, Some(-0.1))] {
+            let negative_dimension = PptEditOp::UpdateShape {
+                shape_id: Some(2),
+                shape_name: None,
+                text: None,
+                font_name: None,
+                font_size_pt: None,
+                bold: None,
+                italic: None,
+                font_color_hex: None,
+                align: None,
+                left_pt: None,
+                top_pt: None,
+                width_pt,
+                height_pt,
+                fill_color_hex: None,
+                fill_transparency: None,
+                line_color_hex: None,
+                line_weight_pt: None,
+                shadow: None,
+                z_order: None,
+            };
+            assert!(negative_dimension.validate().is_err());
+        }
+
+        let add_shape_italic = PptEditOp::AddShape {
+            kind: PptShapeKind::RoundedRectangle,
+            left_pt: 0.0,
+            top_pt: 0.0,
+            width_pt: 10.0,
+            height_pt: 10.0,
+            text: Some("x".to_owned()),
+            font_name: None,
+            font_size_pt: None,
+            bold: None,
+            italic: Some(true),
+            font_color_hex: None,
+            align: None,
+            fill_color_hex: None,
+            fill_transparency: None,
+            line_color_hex: None,
+            line_weight_pt: None,
+            shadow: None,
+            z_order: None,
+        };
+        add_shape_italic
+            .validate()
+            .expect("italic is valid on AddShape");
 
         let transparency_out_of_range = PptEditOp::UpdateShape {
             shape_id: Some(2),

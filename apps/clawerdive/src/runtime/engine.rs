@@ -34,10 +34,10 @@ use dive_safety::{
 };
 use dive_windows::coords::normalized_to_physical;
 use dive_windows::{
-    clamp_point_to_monitor, current_cursor_position, filter_ocr_lines, match_ocr_target,
-    MonitorRect, NormalizedPoint as WindowsNormalizedPoint, OcrImageRef, OcrPageResult,
-    OcrProvider, OverlayCommand, OverlayController, PhysicalPoint, UiaInspectResult,
-    UiaQueryOptions, WindowInfo, WindowsError, DEFAULT_OCR_CONFIDENCE_THRESHOLD,
+    clamp_point_to_monitor, current_cursor_position, filter_ocr_lines, is_ppt_unavailable_error,
+    match_ocr_target, MonitorRect, NormalizedPoint as WindowsNormalizedPoint, OcrImageRef,
+    OcrPageResult, OcrProvider, OverlayCommand, OverlayController, PhysicalPoint, PptEditRequest,
+    UiaInspectResult, UiaQueryOptions, WindowInfo, WindowsError, DEFAULT_OCR_CONFIDENCE_THRESHOLD,
 };
 use serde_json::json;
 use tokio::task::JoinHandle;
@@ -1086,11 +1086,22 @@ impl SessionEngine {
         self.pending_request_thinking = false;
         self.pending_request_disable_tools = false;
         self.pending_extra_images.clear();
-        self.active_foreground_process = self
-            .executor
-            .foreground_window_context()
-            .await
-            .map(|(_, process_name)| process_name);
+        match self.executor.foreground_window_info().await {
+            Some(window) if window.pid == std::process::id() => {
+                // Own capsule/overlay/confirmation window: keep the last
+                // external application process so its Playbook is not lost.
+            }
+            Some(window) => {
+                self.active_foreground_process = if window.process_name.trim().is_empty() {
+                    None
+                } else {
+                    Some(window.process_name)
+                };
+            }
+            None => {
+                self.active_foreground_process = None;
+            }
+        }
         if clear_plan {
             self.active_plan = None;
             self.event_bus
@@ -1620,6 +1631,16 @@ impl SessionEngine {
                 )
                 .await;
         }
+        if matches!(parsed, DesktopToolCall::PptInspectSlide { .. }) {
+            return self
+                .handle_ppt_inspect_slide(action_id, request, &parsed, kill_token)
+                .await;
+        }
+        if matches!(parsed, DesktopToolCall::PptEditSlide(_)) {
+            return self
+                .handle_ppt_edit_slide(action_id, request, &parsed, kill_token)
+                .await;
+        }
         if let DesktopToolCall::TaskUpdatePlan { goal, steps, note } = &parsed {
             return self
                 .handle_task_update_plan(action_id, request, goal, steps, note.as_deref())
@@ -1865,6 +1886,26 @@ impl SessionEngine {
                 self.active_foreground_process = Some(process.clone());
             }
         }
+    }
+
+    /// Refresh the active application process while ignoring ClawerDive's own
+    /// windows (capsule/overlay/confirmation focus can otherwise pollute the
+    /// tracked foreground app and drop the active Playbook).
+    fn note_foreground_window(&mut self, window: Option<&WindowInfo>) {
+        let Some(window) = window else {
+            return;
+        };
+        if window.pid == std::process::id() {
+            return;
+        }
+        if !window.process_name.trim().is_empty() {
+            self.active_foreground_process = Some(window.process_name.clone());
+        }
+    }
+
+    async fn refresh_active_foreground_process(&mut self) {
+        let window = self.executor.foreground_window_info().await;
+        self.note_foreground_window(window.as_ref());
     }
 
     /// Record a tool-argument parse failure for a built-in or MCP tool.
@@ -4911,6 +4952,419 @@ impl SessionEngine {
         Ok(ToolOutcome::Continue)
     }
 
+    async fn handle_ppt_inspect_slide(
+        &mut self,
+        action_id: dive_core::ActionId,
+        request: &FunctionCallRequest,
+        parsed: &DesktopToolCall,
+        kill_token: &CancellationToken,
+    ) -> Result<ToolOutcome, EngineError> {
+        let started = Instant::now();
+        let tool_name = "ppt_inspect_slide";
+        let risk = RiskLevel::L0ReadOnly;
+        let decision = evaluate(self.mode, risk, self.confirm_high_risk);
+        self.metrics.record_safety_risk(Self::risk_label(risk));
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_safety_decision(
+                    &self.session_id,
+                    turn_id,
+                    tool_name,
+                    "L0",
+                    decision_label(decision),
+                );
+            }
+        }
+        if decision == GateDecision::GuideOnly {
+            self.send_guide_only_output(&request.call_id).await?;
+            return Ok(ToolOutcome::Continue);
+        }
+        let slide_index = match parsed {
+            DesktopToolCall::PptInspectSlide { slide_index } => *slide_index,
+            _ => None,
+        };
+        self.event_bus.publish(RuntimeEvent::ToolStarted {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: tool_name.to_owned(),
+        });
+
+        let (success, output_value, error_code) = if self.privacy_blocked_now().await {
+            let output = ppt_privacy_paused_output("PowerPoint slide inspection");
+            (false, output, Some("privacy_paused"))
+        } else {
+            let executor = Arc::clone(&self.executor);
+            let execution = async move { executor.inspect_ppt_slide(slide_index).await };
+            tokio::pin!(execution);
+            let outcome = {
+                let kill = kill_token.clone();
+                let user_abort = self.abort_signal.clone();
+                tokio::select! {
+                    biased;
+                    _ = kill.cancelled() => None,
+                    _ = user_abort.cancelled() => None,
+                    result = &mut execution => Some(result),
+                }
+            };
+            let Some(result) = outcome else {
+                let reason = if kill_token.is_cancelled() {
+                    "kill_switch_during_ppt_inspect"
+                } else {
+                    "user_abort_during_ppt_inspect"
+                };
+                self.handle_abort(reason).await?;
+                return Ok(ToolOutcome::Aborted);
+            };
+            match result {
+                Ok(snapshot) => {
+                    if self.privacy_blocked_now().await {
+                        let output = ppt_privacy_paused_output("PowerPoint slide inspection");
+                        (false, output, Some("privacy_paused"))
+                    } else {
+                        (true, json!({"ok": true, "slide": snapshot}), None)
+                    }
+                }
+                Err(error) => {
+                    let code = ppt_error_code(&error);
+                    (
+                        false,
+                        json!({
+                            "ok": false,
+                            "code": code,
+                            "message": error.to_string(),
+                        }),
+                        Some(code),
+                    )
+                }
+            }
+        };
+
+        self.note_tool_outcome_for_thinking(success);
+        let elapsed = elapsed_ms(started);
+        self.metrics
+            .record_tool_exec(tool_name, success, elapsed, false, false);
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_tool_exec(
+                    &self.session_id,
+                    turn_id,
+                    Some(action_id.get()),
+                    tool_name,
+                    &request.call_id,
+                    success,
+                    elapsed,
+                    error_code,
+                    None,
+                );
+            }
+        }
+        self.event_bus.publish(RuntimeEvent::ToolFinished {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: tool_name.to_owned(),
+            success,
+            elapsed_ms: elapsed,
+        });
+        self.transition_to(SessionState::Acting)?;
+        self.send_function_output(&request.call_id, output_value.to_string(), true)
+            .await?;
+        self.transition_to(SessionState::Verifying)?;
+        self.transition_to(SessionState::Thinking)?;
+        Ok(ToolOutcome::Continue)
+    }
+
+    async fn handle_ppt_edit_slide(
+        &mut self,
+        action_id: dive_core::ActionId,
+        request: &FunctionCallRequest,
+        parsed: &DesktopToolCall,
+        kill_token: &mut CancellationToken,
+    ) -> Result<ToolOutcome, EngineError> {
+        let started = Instant::now();
+        let tool_name = "ppt_edit_slide";
+        let edit_request: PptEditRequest = match parsed {
+            DesktopToolCall::PptEditSlide(edit_request) => edit_request.clone(),
+            _ => {
+                return self
+                    .report_invalid_tool_arguments(
+                        action_id,
+                        request,
+                        "expected ppt_edit_slide call",
+                    )
+                    .await;
+            }
+        };
+        let risk = RiskLevel::L1StandardWrite;
+        let decision = evaluate(self.mode, risk, self.confirm_high_risk);
+        let risk_level = Self::risk_label(risk);
+        self.metrics.record_safety_risk(risk_level);
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_safety_decision(
+                    &self.session_id,
+                    turn_id,
+                    tool_name,
+                    &format!("L{risk_level}"),
+                    decision_label(decision),
+                );
+            }
+        }
+        if decision == GateDecision::GuideOnly {
+            self.send_guide_only_output(&request.call_id).await?;
+            return Ok(ToolOutcome::Continue);
+        }
+
+        let foreground_window = self.executor.foreground_window_info().await;
+        self.note_foreground_window(foreground_window.as_ref());
+        let foreground = foreground_window
+            .as_ref()
+            .map(|window| (window.title.clone(), window.process_name.clone()));
+        if decision == GateDecision::RequireConfirmation {
+            self.transition_to(SessionState::Confirming)?;
+            if let Some(switch) = self.kill_switch.as_ref() {
+                switch.disarm();
+            }
+            if let Some(bounds) = self.confirmation_highlight_bounds(parsed, foreground.as_ref()) {
+                self.emit_confirmation_highlight(bounds);
+            }
+            let summary = parsed.summary();
+            self.event_bus.publish(RuntimeEvent::ConfirmationRequested {
+                action_id,
+                tool_name: tool_name.to_owned(),
+                summary: summary.clone(),
+            });
+            let summary_preview = format_sensitive_text(
+                &summary,
+                self.include_sensitive_content,
+                160,
+                &self.redactor,
+            );
+            tracing::info!(
+                tool = tool_name,
+                summary = %summary_preview,
+                "high-risk confirmation requested"
+            );
+            let confirmation = Arc::clone(&self.confirmation);
+            let tool_name_owned = tool_name.to_owned();
+            let confirm_future = confirmation.confirm(&tool_name_owned, &summary);
+            tokio::pin!(confirm_future);
+            let decision = {
+                let user_abort = self.abort_signal.clone();
+                tokio::select! {
+                    biased;
+                    _ = user_abort.cancelled() => None,
+                    approved = &mut confirm_future => Some(approved),
+                }
+            };
+            let Some(approved) = decision else {
+                self.handle_abort("user_abort_during_confirmation").await?;
+                return Ok(ToolOutcome::Aborted);
+            };
+            if !approved {
+                self.send_overlay(OverlayCommand::Clear);
+                self.metrics.record_confirmation(false);
+                if let Some(writer) = &self.telemetry {
+                    if let Some(turn_id) = self.current_turn_id {
+                        writer.write_safety_decision(
+                            &self.session_id,
+                            turn_id,
+                            tool_name,
+                            &format!("L{risk_level}"),
+                            "rejected",
+                        );
+                    }
+                }
+                let refusal = json!({
+                    "ok": false,
+                    "code": "user_rejected",
+                    "message": "User rejected this high-risk operation.",
+                });
+                self.finish_turn_ended_cleanup().await;
+                self.sender
+                    .send_function_call_output(
+                        FunctionCallOutput {
+                            call_id: request.call_id.clone(),
+                            output: refusal.to_string(),
+                        },
+                        false,
+                    )
+                    .await
+                    .map_err(|error| EngineError::Provider(error.to_string()))?;
+                self.transition_to(SessionState::Listening)?;
+                return Ok(ToolOutcome::TurnEnded);
+            }
+            self.metrics.record_confirmation(true);
+            if let Some(writer) = &self.telemetry {
+                if let Some(turn_id) = self.current_turn_id {
+                    writer.write_safety_decision(
+                        &self.session_id,
+                        turn_id,
+                        tool_name,
+                        &format!("L{risk_level}"),
+                        "approved",
+                    );
+                }
+            }
+            *kill_token = self.arm_round()?;
+            self.refresh_active_foreground_process().await;
+        }
+
+        self.transition_to(SessionState::Acting)?;
+        self.event_bus.publish(RuntimeEvent::ToolStarted {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: tool_name.to_owned(),
+        });
+
+        let mut success = false;
+        let mut did_apply = false;
+        let mut action_seq = 0u64;
+        let mut error_code: Option<&'static str> = None;
+        let output_value;
+        if self.privacy_blocked_now().await {
+            output_value = ppt_privacy_paused_output("PowerPoint slide editing");
+            error_code = Some("privacy_paused");
+        } else if self.executor.is_dry_run() {
+            success = true;
+            output_value = json!({
+                "ok": true,
+                "dry_run": true,
+                "operation_count": edit_request.operations.len(),
+            });
+        } else {
+            action_seq = self.stamp_action_seq();
+            let executor = Arc::clone(&self.executor);
+            let request_clone = edit_request.clone();
+            let execution = async move { executor.edit_ppt_slide(request_clone).await };
+            tokio::pin!(execution);
+            let outcome = {
+                let kill = kill_token.clone();
+                let user_abort = self.abort_signal.clone();
+                tokio::select! {
+                    biased;
+                    _ = kill.cancelled() => None,
+                    _ = user_abort.cancelled() => None,
+                    result = &mut execution => Some(result),
+                }
+            };
+            let Some(result) = outcome else {
+                let reason = if kill_token.is_cancelled() {
+                    "kill_switch_during_ppt_edit"
+                } else {
+                    "user_abort_during_ppt_edit"
+                };
+                self.handle_abort(reason).await?;
+                return Ok(ToolOutcome::Aborted);
+            };
+            match result {
+                Ok(report) => {
+                    if self.privacy_blocked_now().await {
+                        output_value = ppt_privacy_paused_output("PowerPoint slide editing");
+                        error_code = Some("privacy_paused");
+                    } else {
+                        self.refresh_active_foreground_process().await;
+                        let total = report.results.len();
+                        let all_ok = total > 0
+                            && report.applied_ops == total
+                            && report.results.iter().all(|result| result.ok);
+                        let partial = report.applied_ops > 0 && !all_ok;
+                        let failed_ops = total.saturating_sub(report.applied_ops);
+                        success = all_ok;
+                        did_apply = report.applied_ops > 0;
+                        error_code = if all_ok {
+                            None
+                        } else if report.applied_ops == 0 {
+                            Some("ppt_edit_failed")
+                        } else {
+                            Some("ppt_edit_partial_failure")
+                        };
+                        let hint = if report.applied_ops > 0 {
+                            PPT_EDIT_HINT
+                        } else {
+                            PPT_EDIT_FAILED_HINT
+                        };
+                        output_value = json!({
+                            "ok": all_ok,
+                            "partial": partial,
+                            "applied_ops": report.applied_ops,
+                            "failed_ops": failed_ops,
+                            "results": report.results,
+                            "slide": report.slide,
+                            "hint": hint,
+                        });
+                    }
+                }
+                Err(error) => {
+                    let code = ppt_error_code(&error);
+                    error_code = Some(code);
+                    output_value = json!({
+                        "ok": false,
+                        "code": code,
+                        "message": error.to_string(),
+                    });
+                }
+            }
+        }
+
+        self.note_tool_outcome_for_thinking(success);
+        let elapsed = elapsed_ms(started);
+        self.metrics
+            .record_tool_exec(tool_name, success, elapsed, false, false);
+        if let Some(writer) = &self.telemetry {
+            if let Some(turn_id) = self.current_turn_id {
+                writer.write_tool_exec(
+                    &self.session_id,
+                    turn_id,
+                    Some(action_id.get()),
+                    tool_name,
+                    &request.call_id,
+                    success,
+                    elapsed,
+                    error_code,
+                    None,
+                );
+            }
+        }
+        self.event_bus.publish(RuntimeEvent::ToolFinished {
+            action_id,
+            call_id: request.call_id.clone(),
+            tool_name: tool_name.to_owned(),
+            success,
+            elapsed_ms: elapsed,
+        });
+        if did_apply {
+            if !self
+                .finish_batch_frame_verification(action_seq, &*kill_token)
+                .await?
+            {
+                return Ok(ToolOutcome::Aborted);
+            }
+            self.send_function_output(&request.call_id, output_value.to_string(), true)
+                .await?;
+            self.transition_to(SessionState::Thinking)?;
+        } else {
+            self.send_function_output(&request.call_id, output_value.to_string(), true)
+                .await?;
+            self.transition_to(SessionState::Verifying)?;
+            self.transition_to(SessionState::Thinking)?;
+        }
+        Ok(ToolOutcome::Continue)
+    }
+
+    async fn send_guide_only_output(&mut self, call_id: &str) -> Result<(), EngineError> {
+        let guide = json!({
+            "ok": false,
+            "guide_only": true,
+            "message": "Guide mode never executes actions; provide step-by-step guidance to the user.",
+        });
+        self.transition_to(SessionState::Acting)?;
+        self.send_function_output(call_id, guide.to_string(), true)
+            .await?;
+        self.transition_to(SessionState::Verifying)?;
+        self.transition_to(SessionState::Thinking)?;
+        Ok(())
+    }
+
     async fn handle_task_update_plan(
         &mut self,
         action_id: dive_core::ActionId,
@@ -6471,6 +6925,26 @@ pub(crate) fn apply_batch_drift_guard(
         return None;
     }
     Some(true)
+}
+
+const PPT_EDIT_HINT: &str = "改动已实时生效在当前 PowerPoint 窗口中（支持 Ctrl+Z 撤销），请结合最新屏幕截图检查视觉排版、字体对比度与元素对齐，如有瑕疵可再调一次 ppt_edit_slide 精修。";
+const PPT_EDIT_FAILED_HINT: &str =
+    "本次操作未生效，请检查 results 中的错误信息与 slide 对象树并修正参数后重试 ppt_edit_slide。";
+
+fn ppt_error_code(error: &WindowsError) -> &'static str {
+    if is_ppt_unavailable_error(error) {
+        "ppt_unavailable"
+    } else {
+        "ppt_error"
+    }
+}
+
+fn ppt_privacy_paused_output(surface: &str) -> serde_json::Value {
+    json!({
+        "ok": false,
+        "code": "privacy_paused",
+        "message": format!("Foreground window matches privacy filter; {surface} is blocked."),
+    })
 }
 
 fn privacy_paused_tool_output() -> (bool, serde_json::Value, Option<&'static str>) {

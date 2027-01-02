@@ -360,6 +360,12 @@ privacy_window_patterns = ["(?i)1password", "(?i)bitwarden", "(?i)keepass"]
 - [x] 新增 `desktop_find_and_act` 隔离定位子流程：独立 Provider 连接 + 7 个纯可视化工具白名单 + 精简单点 Prompt + 硬步数上限 5，支持 region_hint 首轮 SoM 放大图、子流程逐步安全门控/高风险确认、180ms 光标滑行、每步写操作刷新验证帧、退出 close 连接，并以精简交付包 + 主流程统一 1 次 Verifying 截图返回。
 - [x] System Prompt 升级为 15 个桌面工具与分工原则（主流程高频操作 / inspect_ui 面板焦点 / zoom_region 密集小图标色块 / find_and_act 单点微专家）。
 
+### Phase 4C：UIA 限时修复与 Live PowerPoint COM 实时可视化（已完成离线总装）
+- [x] 4C-1：修复 `win32/uia.rs` 无界 `FindAllBuildCache(TreeScope_Subtree)` 在 PowerPoint 等大窗口上的 3 秒阻塞——所有根统一严格限时 `ControlViewWalker` BFS（主窗 80ms / `inspect_with_options` 160ms），新增 `region` 查询空间容器子树剪枝；保留同进程弹窗优先扫描与 focused 控件。
+- [x] 4C-1：新增纯 Rust Win32 STA `IDispatch` Live PowerPoint COM Bridge（`PowerPoint.Application`）：`PptBridge` / `Win32PptBridge` / `UnsupportedPptBridge`、`PptSlideSnapshot` 对象树、`PptEditRequest` 声明式批量编辑（背景纯色/渐变、字体双写 Name/NameFarEast、形状更新/新增/删除、ZOrder、撤销项）、BGR OLE 颜色换算、`GetActiveObject` 只读附着与 `CoCreateInstance` 自动启动、单线程 STA 隔离；测试数 dive-windows 111。
+- [x] 4C-2：核心工具增至 **17** 个：新增 `ppt_inspect_slide`（L0 只读对象树、双层隐私门控、不等待验证帧）与 `ppt_edit_slide`（L1 实时可视化写、Ask 确认门、dry-run、实时修改后统一 1 次 Verifying 截屏验收并回传最新对象树与验收 hint）；`DesktopToolExecutor` 注入 `PptBridge`（Win32 链式注入 `Win32PptBridge`）。
+- [x] 4C-2：升级 PowerPoint Playbook 与 System Prompt 为混合执行策略——具备实时接口的 Microsoft PowerPoint 优先 `ppt_inspect_slide` + `ppt_edit_slide` 实时修改并看图验收（禁止手点渐变色标/几十次属性框/`system_shell` 离线脚本），无专用接口软件继续键鼠可视化 + `desktop_batch` / `desktop_zoom_region` / `desktop_find_and_act`。
+
 ### Phase 4：全双工语音打磨与 Guide 模式（后续演进）
 - [ ] 集成回声消除（WebRTC AEC）与本地 Silero VAD，实现外放扬声器场景下的自然插话打断
 - [ ] 完善长连接自动续传（Session Rollover）与 Token/费用实时统计面板

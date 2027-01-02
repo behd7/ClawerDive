@@ -47,11 +47,11 @@ pub use overlay::{
     RIPPLE_START_RADIUS,
 };
 pub use ppt::{
-    is_none_color, ole_color_to_hex, parse_hex_to_ole_color, PptBridge, PptEditOp, PptEditOpResult,
-    PptEditReport, PptEditRequest, PptGradientSpec, PptGradientStop, PptGradientStyle,
-    PptShapeInfo, PptShapeKind, PptSlideLayout, PptSlideSnapshot, PptTextAlign, PptZOrder,
-    UnsupportedPptBridge, PPT_MAX_EDIT_OPS, PPT_MAX_GRADIENT_STOPS, PPT_MIN_GRADIENT_STOPS,
-    PPT_SHAPE_TEXT_MAX_CHARS,
+    is_none_color, is_ppt_unavailable_error, ole_color_to_hex, parse_hex_to_ole_color, PptBridge,
+    PptEditOp, PptEditOpResult, PptEditReport, PptEditRequest, PptGradientSpec, PptGradientStop,
+    PptGradientStyle, PptShapeInfo, PptShapeKind, PptSlideLayout, PptSlideSnapshot, PptTextAlign,
+    PptZOrder, UnsupportedPptBridge, PPT_MAX_EDIT_OPS, PPT_MAX_GRADIENT_STOPS,
+    PPT_MIN_GRADIENT_STOPS, PPT_SHAPE_TEXT_MAX_CHARS,
 };
 pub use uia::{
     control_matches_query, filter_tree_snapshot, is_interactive_control_type_name,

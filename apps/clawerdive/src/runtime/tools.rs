@@ -3,7 +3,9 @@
 use dive_mcp::McpToolDescriptor;
 use dive_providers::realtime::{FunctionCallRequest, ToolDefinition};
 use dive_windows::{
-    parse_hotkey_tokens, MouseButton, NormalizedPoint, ScrollDirection, VirtualKey,
+    is_none_color, parse_hex_to_ole_color, parse_hotkey_tokens, MouseButton, NormalizedPoint,
+    PptEditOp, PptEditRequest, PptGradientSpec, PptGradientStop, PptGradientStyle, PptShapeKind,
+    PptSlideLayout, PptTextAlign, PptZOrder, ScrollDirection, VirtualKey, PPT_MAX_EDIT_OPS,
 };
 use serde_json::{json, Map, Value};
 
@@ -277,6 +279,12 @@ pub enum DesktopToolCall {
         region_hint_image_xy: Option<[f64; 4]>,
         max_steps: usize,
     },
+    /// Read-only live PowerPoint object-tree inspection via COM.
+    PptInspectSlide {
+        slide_index: Option<u32>,
+    },
+    /// Real-time declarative PowerPoint slide edit via live COM.
+    PptEditSlide(PptEditRequest),
 }
 
 impl DesktopToolCall {
@@ -298,6 +306,8 @@ impl DesktopToolCall {
             Self::TaskUpdatePlan { .. } => "task_update_plan",
             Self::DesktopZoomRegion { .. } => "desktop_zoom_region",
             Self::DesktopFindAndAct { .. } => "desktop_find_and_act",
+            Self::PptInspectSlide { .. } => "ppt_inspect_slide",
+            Self::PptEditSlide(_) => "ppt_edit_slide",
         }
     }
 
@@ -338,6 +348,8 @@ impl DesktopToolCall {
             Self::TaskUpdatePlan { .. } => None,
             Self::DesktopZoomRegion { .. } => None,
             Self::DesktopFindAndAct { goal, .. } => Some(goal.as_str()),
+            Self::PptInspectSlide { .. } => None,
+            Self::PptEditSlide(_) => Some("PowerPoint"),
         }
     }
 
@@ -455,19 +467,35 @@ impl DesktopToolCall {
             } => format!(
                 "desktop_find_and_act goal={goal:?} region_hint={region_hint_image_xy:?} max_steps={max_steps}"
             ),
+            Self::PptInspectSlide { slide_index } => {
+                format!("ppt_inspect_slide slide_index={slide_index:?}")
+            }
+            Self::PptEditSlide(request) => {
+                let ops: Vec<&str> = request
+                    .operations
+                    .iter()
+                    .map(PptEditOp::op_name)
+                    .collect();
+                format!(
+                    "ppt_edit_slide slide_index={:?} auto_launch={} ops={} [{}]",
+                    request.slide_index,
+                    request.auto_launch,
+                    request.operations.len(),
+                    ops.join(",")
+                )
+            }
         };
         truncate_text(&raw, 300)
     }
 }
 
 fn truncate_text(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}...")
-    } else {
-        head
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
     }
+    let keep = max_chars.saturating_sub(3);
+    let head: String = text.chars().take(keep).collect();
+    format!("{head}...")
 }
 
 fn key_names(keys: &[VirtualKey]) -> String {
@@ -504,6 +532,82 @@ fn key_names(keys: &[VirtualKey]) -> String {
         })
         .collect::<Vec<_>>()
         .join("+")
+}
+
+fn ppt_edit_slide_schema() -> Value {
+    let gradient_schema = json!({
+        "type": "object",
+        "properties": {
+            "style": {"type": "string", "enum": ["linear", "radial"]},
+            "angle_deg": {"type": "number"},
+            "stops": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 6,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "position": {"type": "number", "minimum": 0, "maximum": 1},
+                        "color_hex": {"type": "string"}
+                    },
+                    "required": ["position", "color_hex"]
+                }
+            }
+        },
+        "required": ["style", "stops"]
+    });
+    let operation_schema = json!({
+        "type": "object",
+        "properties": {
+            "op": {
+                "type": "string",
+                "enum": ["set_background", "update_shape", "add_textbox", "add_shape", "add_image", "delete_shape", "add_slide", "select_slide"]
+            },
+            "color_hex": {"type": "string", "description": "set_background 纯色：#RRGGBB / #RGB；与 gradient 二选一。"},
+            "gradient": gradient_schema,
+            "shape_id": {"type": "integer", "description": "形状稳定 ID；update_shape/delete_shape 与 shape_name 至少填一个。"},
+            "shape_name": {"type": "string", "description": "形状名称（忽略大小写，精确优先、支持子串）。"},
+            "text": {"type": "string", "description": "add_textbox 必填；update_shape/add_shape 可选。"},
+            "font_name": {"type": "string", "description": "字体名（如 微软雅黑 / 黑体），会同时设置中文与西文字体。"},
+            "font_size_pt": {"type": "number", "description": "字号(pt)，必须 > 0。"},
+            "bold": {"type": "boolean"},
+            "italic": {"type": "boolean"},
+            "font_color_hex": {"type": "string", "description": "字体颜色 #RRGGBB / #RGB。"},
+            "align": {"type": "string", "enum": ["left", "center", "right", "justify"]},
+            "left_pt": {"type": "number"},
+            "top_pt": {"type": "number"},
+            "width_pt": {"type": "number", "description": "宽度(pt)；非负，文本框/非线形状需 > 0。"},
+            "height_pt": {"type": "number", "description": "高度(pt)；非负，文本框/非线形状需 > 0。"},
+            "fill_color_hex": {"type": "string", "description": "填充颜色 #RRGGBB / #RGB，或 none 清除填充。"},
+            "fill_transparency": {"type": "number", "minimum": 0, "maximum": 1},
+            "line_color_hex": {"type": "string", "description": "边框颜色 #RRGGBB / #RGB，或 none 隐藏边框。"},
+            "line_weight_pt": {"type": "number", "description": "边框线宽(pt)，非负。"},
+            "shadow": {"type": "boolean"},
+            "z_order": {"type": "string", "enum": ["bring_to_front", "send_to_back"]},
+            "kind": {"type": "string", "enum": ["rectangle", "rounded_rectangle", "oval", "line", "right_arrow", "chevron"], "description": "add_shape 必填。"},
+            "path": {"type": "string", "description": "add_image 必填：本地图片文件绝对路径。"},
+            "layout": {"type": "string", "enum": ["blank", "title", "title_content"], "description": "add_slide 可选版式，默认 blank。"},
+            "select": {"type": "boolean", "default": true, "description": "add_slide 是否选中新页（默认 true）。"},
+            "slide_index": {"type": "integer", "minimum": 1, "description": "select_slide 必填：1-based 页码。"}
+        },
+        "required": ["op"]
+    });
+    let operations_schema = json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": PPT_MAX_EDIT_OPS,
+        "description": "按顺序执行的声明式编辑操作（1..=30 条）。",
+        "items": operation_schema
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "slide_index": {"type": "integer", "minimum": 1, "description": "可选，1-based 幻灯片页码；省略则操作当前活动页。"},
+            "auto_launch": {"type": "boolean", "default": true, "description": "PowerPoint 未运行时是否启动可见窗口并创建空白演示文稿（默认 true）。"},
+            "operations": operations_schema
+        },
+        "required": ["operations"]
+    })
 }
 
 /// Tool definitions registered on every Phase 1 realtime session.
@@ -816,6 +920,23 @@ pub fn core_tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["goal"]
             }),
+        },
+        ToolDefinition {
+            name: "ppt_inspect_slide".to_owned(),
+            description: "只读调用微软 PowerPoint Live COM 接口，实时获取当前演示文稿当前页（或指定页）的真实对象树：演示文稿名、页数、画布尺寸(pt)、背景填充类型/颜色、所有形状的 shape_id/名称/类型/坐标尺寸/文本/字体/填充颜色。仅支持微软 PowerPoint，不启动新窗口、不修改文档；用于制作或精修幻灯片前先看清真实对象。"
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "slide_index": {"type": "integer", "minimum": 1, "description": "可选，1-based 幻灯片页码；省略则读取当前活动页。"}
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "ppt_edit_slide".to_owned(),
+            description: "通过微软 PowerPoint 原生 Live COM 接口实时批量修改当前幻灯片（背景纯色/渐变、标题与文本字体字号颜色对齐、圆角信息卡片/形状/装饰线/图片、删除/新增/选择幻灯片），改动会立即呈现在当前 PowerPoint 窗口且整批支持 Ctrl+Z 撤销；适合设计师级幻灯片实时制作与精修。执行后会统一返回最新对象树与验证截图供视觉验收。禁止用 system_shell 写离线 PPTX 脚本替代。"
+                .to_owned(),
+            parameters: ppt_edit_slide_schema(),
         },
     ]
 }
@@ -1203,6 +1324,559 @@ fn parse_batch_step(raw: &Value, index: usize) -> Result<DesktopBatchStep, Strin
     }
 }
 
+fn ppt_context(index: usize) -> String {
+    format!("ppt_edit_slide operations[{}]", index + 1)
+}
+
+fn ppt_optional_string(
+    map: &Map<String, Value>,
+    key: &str,
+    context: &str,
+) -> Result<Option<String>, String> {
+    optional_string(map, key).map_err(|error| format!("{context}: {error}"))
+}
+
+fn ppt_required_string(
+    map: &Map<String, Value>,
+    key: &str,
+    context: &str,
+) -> Result<String, String> {
+    required_string(map, key).map_err(|error| format!("{context}: {error}"))
+}
+
+fn ppt_optional_bool(
+    map: &Map<String, Value>,
+    key: &str,
+    context: &str,
+) -> Result<Option<bool>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("{context}: `{key}` must be a boolean")),
+    }
+}
+
+fn ppt_bool_or(
+    map: &Map<String, Value>,
+    key: &str,
+    default: bool,
+    context: &str,
+) -> Result<bool, String> {
+    Ok(ppt_optional_bool(map, key, context)?.unwrap_or(default))
+}
+
+fn ppt_optional_number(
+    map: &Map<String, Value>,
+    key: &str,
+    context: &str,
+) -> Result<Option<f64>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => {
+            let value = number
+                .as_f64()
+                .ok_or_else(|| format!("{context}: `{key}` must be a finite number"))?;
+            if !value.is_finite() {
+                return Err(format!("{context}: `{key}` must be a finite number"));
+            }
+            Ok(Some(value))
+        }
+        Some(_) => Err(format!("{context}: `{key}` must be a number")),
+    }
+}
+
+fn ppt_required_number(map: &Map<String, Value>, key: &str, context: &str) -> Result<f64, String> {
+    ppt_optional_number(map, key, context)?
+        .ok_or_else(|| format!("{context}: missing required number `{key}`"))
+}
+
+fn ppt_optional_dimension(
+    map: &Map<String, Value>,
+    key: &str,
+    require_positive: bool,
+    context: &str,
+) -> Result<Option<f64>, String> {
+    let Some(value) = ppt_optional_number(map, key, context)? else {
+        return Ok(None);
+    };
+    if value < 0.0 {
+        return Err(format!("{context}: `{key}` must not be negative"));
+    }
+    if require_positive && value <= 0.0 {
+        return Err(format!("{context}: `{key}` must be positive"));
+    }
+    Ok(Some(value))
+}
+
+fn ppt_required_dimension(
+    map: &Map<String, Value>,
+    key: &str,
+    require_positive: bool,
+    context: &str,
+) -> Result<f64, String> {
+    let value = ppt_required_number(map, key, context)?;
+    if value < 0.0 {
+        return Err(format!("{context}: `{key}` must not be negative"));
+    }
+    if require_positive && value <= 0.0 {
+        return Err(format!("{context}: `{key}` must be positive"));
+    }
+    Ok(value)
+}
+
+fn parse_ppt_slide_index(
+    map: &Map<String, Value>,
+    key: &str,
+    required: bool,
+    context: &str,
+) -> Result<Option<u32>, String> {
+    let raw = optional_i64(map, key).map_err(|error| format!("{context}: {error}"))?;
+    match raw {
+        None if required => Err(format!(
+            "{context}: missing required 1-based integer `{key}`"
+        )),
+        None => Ok(None),
+        Some(value) if value >= 1 && value <= i64::from(u32::MAX) => {
+            Ok(Some(u32::try_from(value).unwrap_or(1)))
+        }
+        Some(value) => Err(format!(
+            "{context}: `{key}` must be a 1-based positive integer, got {value}"
+        )),
+    }
+}
+
+fn parse_ppt_color(
+    value: &str,
+    allow_none: bool,
+    key: &str,
+    context: &str,
+) -> Result<String, String> {
+    let trimmed = value.trim();
+    if allow_none && is_none_color(trimmed) {
+        return Ok("none".to_owned());
+    }
+    parse_hex_to_ole_color(trimmed)
+        .map_err(|error| format!("{context}: invalid `{key}` hex color: {error}"))?;
+    Ok(trimmed.to_owned())
+}
+
+fn ppt_optional_color(
+    map: &Map<String, Value>,
+    key: &str,
+    allow_none: bool,
+    context: &str,
+) -> Result<Option<String>, String> {
+    match ppt_optional_string(map, key, context)? {
+        None => Ok(None),
+        Some(value) => Ok(Some(parse_ppt_color(&value, allow_none, key, context)?)),
+    }
+}
+
+fn ppt_required_color(
+    map: &Map<String, Value>,
+    key: &str,
+    context: &str,
+) -> Result<String, String> {
+    let value = ppt_required_string(map, key, context)?;
+    parse_ppt_color(&value, false, key, context)
+}
+
+fn parse_ppt_text_align(
+    map: &Map<String, Value>,
+    context: &str,
+) -> Result<Option<PptTextAlign>, String> {
+    let Some(raw) = ppt_optional_string(map, "align", context)? else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" => Ok(Some(PptTextAlign::Left)),
+        "center" => Ok(Some(PptTextAlign::Center)),
+        "right" => Ok(Some(PptTextAlign::Right)),
+        "justify" => Ok(Some(PptTextAlign::Justify)),
+        other => Err(format!(
+            "{context}: `align` must be left/center/right/justify, got `{other}`"
+        )),
+    }
+}
+
+fn parse_ppt_z_order(map: &Map<String, Value>, context: &str) -> Result<Option<PptZOrder>, String> {
+    let Some(raw) = ppt_optional_string(map, "z_order", context)? else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bring_to_front" => Ok(Some(PptZOrder::BringToFront)),
+        "send_to_back" => Ok(Some(PptZOrder::SendToBack)),
+        other => Err(format!(
+            "{context}: `z_order` must be bring_to_front/send_to_back, got `{other}`"
+        )),
+    }
+}
+
+fn parse_ppt_shape_selector(
+    map: &Map<String, Value>,
+    context: &str,
+) -> Result<(Option<i32>, Option<String>), String> {
+    let shape_id =
+        match optional_i64(map, "shape_id").map_err(|error| format!("{context}: {error}"))? {
+            None => None,
+            Some(value) if value >= 1 && value <= i64::from(i32::MAX) => {
+                Some(i32::try_from(value).unwrap_or(1))
+            }
+            Some(value) => {
+                return Err(format!(
+                    "{context}: `shape_id` must be a positive 32-bit integer, got {value}"
+                ));
+            }
+        };
+    let shape_name = ppt_optional_string(map, "shape_name", context)?
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if shape_id.is_none() && shape_name.is_none() {
+        return Err(format!(
+            "{context}: requires `shape_id` or non-empty `shape_name`"
+        ));
+    }
+    Ok((shape_id, shape_name))
+}
+
+fn parse_ppt_gradient(
+    map: &Map<String, Value>,
+    context: &str,
+) -> Result<Option<PptGradientSpec>, String> {
+    let raw = match map.get("gradient") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(value) => value,
+    };
+    let gradient_map = raw
+        .as_object()
+        .ok_or_else(|| format!("{context}: `gradient` must be an object"))?;
+    let style_raw = ppt_required_string(gradient_map, "style", context)?;
+    let style = match style_raw.trim().to_ascii_lowercase().as_str() {
+        "linear" => PptGradientStyle::Linear,
+        "radial" => PptGradientStyle::Radial,
+        other => {
+            return Err(format!(
+                "{context}: `gradient.style` must be linear or radial, got `{other}`"
+            ));
+        }
+    };
+    let angle_deg = ppt_optional_number(gradient_map, "angle_deg", context)?;
+    let raw_stops = match gradient_map.get("stops") {
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err(format!("{context}: `gradient.stops` must be an array")),
+        None => {
+            return Err(format!(
+                "{context}: missing required array `gradient.stops`"
+            ))
+        }
+    };
+    if !(2..=6).contains(&raw_stops.len()) {
+        return Err(format!(
+            "{context}: `gradient.stops` must contain between 2 and 6 color stops"
+        ));
+    }
+    let mut stops = Vec::with_capacity(raw_stops.len());
+    for (stop_index, raw_stop) in raw_stops.iter().enumerate() {
+        let stop_map = raw_stop.as_object().ok_or_else(|| {
+            format!(
+                "{context}: `gradient.stops[{}]` must be an object",
+                stop_index + 1
+            )
+        })?;
+        let position = ppt_required_number(stop_map, "position", context)?;
+        if !(0.0..=1.0).contains(&position) {
+            return Err(format!(
+                "{context}: `gradient.stops[{}].position` must be within 0.0..=1.0",
+                stop_index + 1
+            ));
+        }
+        let color_hex = ppt_required_color(stop_map, "color_hex", context)?;
+        stops.push(PptGradientStop {
+            position,
+            color_hex,
+        });
+    }
+    Ok(Some(PptGradientSpec {
+        style,
+        angle_deg,
+        stops,
+    }))
+}
+
+struct ParsedPptTextStyle {
+    font_name: Option<String>,
+    font_size_pt: Option<f64>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    font_color_hex: Option<String>,
+    align: Option<PptTextAlign>,
+}
+
+fn parse_ppt_text_style(
+    map: &Map<String, Value>,
+    context: &str,
+) -> Result<ParsedPptTextStyle, String> {
+    let font_name = ppt_optional_string(map, "font_name", context)?
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let font_size_pt = ppt_optional_dimension(map, "font_size_pt", true, context)?;
+    let bold = ppt_optional_bool(map, "bold", context)?;
+    let italic = ppt_optional_bool(map, "italic", context)?;
+    let font_color_hex = ppt_optional_color(map, "font_color_hex", false, context)?;
+    let align = parse_ppt_text_align(map, context)?;
+    Ok(ParsedPptTextStyle {
+        font_name,
+        font_size_pt,
+        bold,
+        italic,
+        font_color_hex,
+        align,
+    })
+}
+
+struct ParsedPptBoxStyle {
+    fill_color_hex: Option<String>,
+    fill_transparency: Option<f64>,
+    line_color_hex: Option<String>,
+    line_weight_pt: Option<f64>,
+    shadow: Option<bool>,
+    z_order: Option<PptZOrder>,
+}
+
+fn parse_ppt_box_style(
+    map: &Map<String, Value>,
+    include_shadow: bool,
+    context: &str,
+) -> Result<ParsedPptBoxStyle, String> {
+    let fill_color_hex = ppt_optional_color(map, "fill_color_hex", true, context)?;
+    let fill_transparency = match ppt_optional_number(map, "fill_transparency", context)? {
+        Some(value) if (0.0..=1.0).contains(&value) => Some(value),
+        Some(value) => {
+            return Err(format!(
+                "{context}: `fill_transparency` must be within 0.0..=1.0, got {value}"
+            ));
+        }
+        None => None,
+    };
+    let line_color_hex = ppt_optional_color(map, "line_color_hex", true, context)?;
+    let line_weight_pt = ppt_optional_dimension(map, "line_weight_pt", false, context)?;
+    let shadow = if include_shadow {
+        ppt_optional_bool(map, "shadow", context)?
+    } else {
+        None
+    };
+    let z_order = parse_ppt_z_order(map, context)?;
+    Ok(ParsedPptBoxStyle {
+        fill_color_hex,
+        fill_transparency,
+        line_color_hex,
+        line_weight_pt,
+        shadow,
+        z_order,
+    })
+}
+
+fn parse_ppt_edit_op(raw: &Value, index: usize) -> Result<PptEditOp, String> {
+    let context = ppt_context(index);
+    let map = raw
+        .as_object()
+        .ok_or_else(|| format!("{context} must be an object"))?;
+    let op = ppt_required_string(map, "op", &context)?
+        .trim()
+        .to_ascii_lowercase();
+    match op.as_str() {
+        "set_background" => {
+            let color_hex = ppt_optional_color(map, "color_hex", false, &context)?;
+            let gradient = parse_ppt_gradient(map, &context)?;
+            if color_hex.is_some() == gradient.is_some() {
+                return Err(format!(
+                    "{context}: set_background requires exactly one of `color_hex` or `gradient`"
+                ));
+            }
+            Ok(PptEditOp::SetBackground {
+                color_hex,
+                gradient,
+            })
+        }
+        "update_shape" => {
+            let (shape_id, shape_name) = parse_ppt_shape_selector(map, &context)?;
+            let text = ppt_optional_string(map, "text", &context)?;
+            let style = parse_ppt_text_style(map, &context)?;
+            let box_style = parse_ppt_box_style(map, true, &context)?;
+            let left_pt = ppt_optional_number(map, "left_pt", &context)?;
+            let top_pt = ppt_optional_number(map, "top_pt", &context)?;
+            let width_pt = ppt_optional_dimension(map, "width_pt", false, &context)?;
+            let height_pt = ppt_optional_dimension(map, "height_pt", false, &context)?;
+            Ok(PptEditOp::UpdateShape {
+                shape_id,
+                shape_name,
+                text,
+                font_name: style.font_name,
+                font_size_pt: style.font_size_pt,
+                bold: style.bold,
+                italic: style.italic,
+                font_color_hex: style.font_color_hex,
+                align: style.align,
+                left_pt,
+                top_pt,
+                width_pt,
+                height_pt,
+                fill_color_hex: box_style.fill_color_hex,
+                fill_transparency: box_style.fill_transparency,
+                line_color_hex: box_style.line_color_hex,
+                line_weight_pt: box_style.line_weight_pt,
+                shadow: box_style.shadow,
+                z_order: box_style.z_order,
+            })
+        }
+        "add_textbox" => {
+            let text = ppt_required_string(map, "text", &context)?;
+            let left_pt = ppt_required_number(map, "left_pt", &context)?;
+            let top_pt = ppt_required_number(map, "top_pt", &context)?;
+            let width_pt = ppt_required_dimension(map, "width_pt", true, &context)?;
+            let height_pt = ppt_required_dimension(map, "height_pt", true, &context)?;
+            let style = parse_ppt_text_style(map, &context)?;
+            let box_style = parse_ppt_box_style(map, false, &context)?;
+            Ok(PptEditOp::AddTextbox {
+                text,
+                left_pt,
+                top_pt,
+                width_pt,
+                height_pt,
+                font_name: style.font_name,
+                font_size_pt: style.font_size_pt,
+                bold: style.bold,
+                italic: style.italic,
+                font_color_hex: style.font_color_hex,
+                align: style.align,
+                fill_color_hex: box_style.fill_color_hex,
+                fill_transparency: box_style.fill_transparency,
+                line_color_hex: box_style.line_color_hex,
+                line_weight_pt: box_style.line_weight_pt,
+                z_order: box_style.z_order,
+            })
+        }
+        "add_shape" => {
+            let kind_raw = ppt_required_string(map, "kind", &context)?;
+            let kind = match kind_raw.trim().to_ascii_lowercase().as_str() {
+                "rectangle" => PptShapeKind::Rectangle,
+                "rounded_rectangle" => PptShapeKind::RoundedRectangle,
+                "oval" => PptShapeKind::Oval,
+                "line" => PptShapeKind::Line,
+                "right_arrow" => PptShapeKind::RightArrow,
+                "chevron" => PptShapeKind::Chevron,
+                other => {
+                    return Err(format!(
+                        "{context}: `kind` must be rectangle/rounded_rectangle/oval/line/right_arrow/chevron, got `{other}`"
+                    ));
+                }
+            };
+            let left_pt = ppt_required_number(map, "left_pt", &context)?;
+            let top_pt = ppt_required_number(map, "top_pt", &context)?;
+            let require_positive = kind != PptShapeKind::Line;
+            let width_pt = ppt_required_dimension(map, "width_pt", require_positive, &context)?;
+            let height_pt = ppt_required_dimension(map, "height_pt", require_positive, &context)?;
+            let text = ppt_optional_string(map, "text", &context)?;
+            let style = parse_ppt_text_style(map, &context)?;
+            let box_style = parse_ppt_box_style(map, true, &context)?;
+            Ok(PptEditOp::AddShape {
+                kind,
+                left_pt,
+                top_pt,
+                width_pt,
+                height_pt,
+                text,
+                font_name: style.font_name,
+                font_size_pt: style.font_size_pt,
+                bold: style.bold,
+                italic: style.italic,
+                font_color_hex: style.font_color_hex,
+                align: style.align,
+                fill_color_hex: box_style.fill_color_hex,
+                fill_transparency: box_style.fill_transparency,
+                line_color_hex: box_style.line_color_hex,
+                line_weight_pt: box_style.line_weight_pt,
+                shadow: box_style.shadow,
+                z_order: box_style.z_order,
+            })
+        }
+        "add_image" => {
+            let path = ppt_required_string(map, "path", &context)?
+                .trim()
+                .to_owned();
+            let left_pt = ppt_required_number(map, "left_pt", &context)?;
+            let top_pt = ppt_required_number(map, "top_pt", &context)?;
+            let width_pt = ppt_optional_dimension(map, "width_pt", true, &context)?;
+            let height_pt = ppt_optional_dimension(map, "height_pt", true, &context)?;
+            let z_order = parse_ppt_z_order(map, &context)?;
+            Ok(PptEditOp::AddImage {
+                path,
+                left_pt,
+                top_pt,
+                width_pt,
+                height_pt,
+                z_order,
+            })
+        }
+        "delete_shape" => {
+            let (shape_id, shape_name) = parse_ppt_shape_selector(map, &context)?;
+            Ok(PptEditOp::DeleteShape {
+                shape_id,
+                shape_name,
+            })
+        }
+        "add_slide" => {
+            let layout = match ppt_optional_string(map, "layout", &context)? {
+                None => None,
+                Some(raw) => Some(match raw.trim().to_ascii_lowercase().as_str() {
+                    "blank" => PptSlideLayout::Blank,
+                    "title" => PptSlideLayout::Title,
+                    "title_content" => PptSlideLayout::TitleContent,
+                    other => {
+                        return Err(format!(
+                            "{context}: `layout` must be blank/title/title_content, got `{other}`"
+                        ));
+                    }
+                }),
+            };
+            let select = ppt_bool_or(map, "select", true, &context)?;
+            Ok(PptEditOp::AddSlide { layout, select })
+        }
+        "select_slide" => {
+            let slide_index = parse_ppt_slide_index(map, "slide_index", true, &context)?
+                .ok_or_else(|| format!("{context}: missing required `slide_index`"))?;
+            Ok(PptEditOp::SelectSlide { slide_index })
+        }
+        other => Err(format!("{context}: unsupported op `{other}`")),
+    }
+}
+
+fn parse_ppt_edit_request(map: &Map<String, Value>) -> Result<PptEditRequest, String> {
+    let slide_index = parse_ppt_slide_index(map, "slide_index", false, "ppt_edit_slide")?;
+    let auto_launch = ppt_bool_or(map, "auto_launch", true, "ppt_edit_slide")?;
+    let raw_operations = match map.get("operations") {
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("ppt_edit_slide: `operations` must be an array".to_owned()),
+        None => return Err("ppt_edit_slide: missing required array `operations`".to_owned()),
+    };
+    if raw_operations.is_empty() || raw_operations.len() > PPT_MAX_EDIT_OPS {
+        return Err(format!(
+            "ppt_edit_slide: `operations` must contain between 1 and {PPT_MAX_EDIT_OPS} operations"
+        ));
+    }
+    let mut operations = Vec::with_capacity(raw_operations.len());
+    for (index, raw) in raw_operations.iter().enumerate() {
+        operations.push(parse_ppt_edit_op(raw, index)?);
+    }
+    let request = PptEditRequest {
+        slide_index,
+        auto_launch,
+        operations,
+    };
+    request.validate().map_err(|error| error.to_string())?;
+    Ok(request)
+}
+
 /// Parse a [`FunctionCallRequest`] into a strongly typed [`DesktopToolCall`].
 pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall, String> {
     let map = parse_object(&request.arguments_json)?;
@@ -1460,6 +2134,15 @@ pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall,
                 max_steps,
             })
         }
+        "ppt_inspect_slide" => {
+            let slide_index =
+                parse_ppt_slide_index(&map, "slide_index", false, "ppt_inspect_slide")?;
+            Ok(DesktopToolCall::PptInspectSlide { slide_index })
+        }
+        "ppt_edit_slide" => {
+            let request = parse_ppt_edit_request(&map)?;
+            Ok(DesktopToolCall::PptEditSlide(request))
+        }
         "discover_mcp_tools" => {
             let query = optional_string(&map, "query")?
                 .map(|value| value.trim().to_owned())
@@ -1490,9 +2173,9 @@ mod tests {
     }
 
     #[test]
-    fn registers_exactly_fifteen_core_tools() {
+    fn registers_exactly_seventeen_core_tools() {
         let definitions = core_tool_definitions();
-        assert_eq!(definitions.len(), 15);
+        assert_eq!(definitions.len(), 17);
         let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1511,7 +2194,9 @@ mod tests {
                 "desktop_batch",
                 "task_update_plan",
                 "desktop_zoom_region",
-                "desktop_find_and_act"
+                "desktop_find_and_act",
+                "ppt_inspect_slide",
+                "ppt_edit_slide"
             ]
         );
         assert!(definitions
@@ -2233,5 +2918,356 @@ mod tests {
         ));
         assert!(parse_tool_call(&request("desktop_find_and_act", r#"{}"#)).is_err());
         assert!(parse_tool_call(&request("desktop_find_and_act", r#"{"goal":"   "}"#)).is_err());
+    }
+    #[test]
+    fn ppt_tool_definitions_expose_object_tree_and_declarative_schema() {
+        let definitions = core_tool_definitions();
+        assert_eq!(definitions.len(), 17);
+        let inspect = definitions
+            .iter()
+            .find(|tool| tool.name == "ppt_inspect_slide")
+            .expect("ppt_inspect_slide definition");
+        assert_eq!(
+            inspect.parameters["properties"]["slide_index"]["minimum"],
+            1
+        );
+        assert!(inspect.description.contains("PowerPoint"));
+        let edit = definitions
+            .iter()
+            .find(|tool| tool.name == "ppt_edit_slide")
+            .expect("ppt_edit_slide definition");
+        let operations = &edit.parameters["properties"]["operations"];
+        assert_eq!(operations["minItems"], 1);
+        assert_eq!(operations["maxItems"], 30);
+        let op_enum = operations["items"]["properties"]["op"]["enum"]
+            .as_array()
+            .expect("op enum");
+        for expected in [
+            "set_background",
+            "update_shape",
+            "add_textbox",
+            "add_shape",
+            "add_image",
+            "delete_shape",
+            "add_slide",
+            "select_slide",
+        ] {
+            assert!(
+                op_enum.iter().any(|value| value == expected),
+                "missing ppt op {expected}"
+            );
+        }
+        assert_eq!(edit.parameters["required"][0], "operations");
+    }
+
+    #[test]
+    fn parses_ppt_inspect_and_ppt_edit_calls_strictly() {
+        let inspect_default = parse_tool_call(&request("ppt_inspect_slide", "{}"))
+            .expect("ppt_inspect_slide default parse");
+        assert_eq!(
+            inspect_default,
+            DesktopToolCall::PptInspectSlide { slide_index: None }
+        );
+        let inspect_two = parse_tool_call(&request("ppt_inspect_slide", r##"{"slide_index":2}"##))
+            .expect("ppt_inspect_slide index parse");
+        assert_eq!(
+            inspect_two,
+            DesktopToolCall::PptInspectSlide {
+                slide_index: Some(2)
+            }
+        );
+        for invalid in [
+            r##"{"slide_index":0}"##,
+            r##"{"slide_index":-1}"##,
+            r##"{"slide_index":1.5}"##,
+            r##"{"slide_index":"2"}"##,
+        ] {
+            assert!(
+                parse_tool_call(&request("ppt_inspect_slide", invalid)).is_err(),
+                "invalid inspect args must fail: {invalid}"
+            );
+        }
+
+        let edit_json = r##"{
+            "slide_index": 2,
+            "auto_launch": false,
+            "operations": [
+                {"op":"set_background","color_hex":"#0B0D14"},
+                {"op":"set_background","gradient":{"style":"linear","angle_deg":45,"stops":[{"position":0,"color_hex":"#6E1111"},{"position":1,"color_hex":"#FFD166"}]}},
+                {"op":"update_shape","shape_id":2,"text":"新标题","font_name":"微软雅黑","font_size_pt":54,"bold":true,"italic":false,"font_color_hex":"#FFFFFF","align":"center","left_pt":80,"top_pt":100,"width_pt":800,"height_pt":120,"fill_color_hex":"none","fill_transparency":0.2,"line_color_hex":"#112233","line_weight_pt":1.5,"shadow":false,"z_order":"bring_to_front"},
+                {"op":"update_shape","shape_name":"Card","fill_color_hex":"#6E1111","line_color_hex":"none","z_order":"send_to_back"},
+                {"op":"add_textbox","text":"Hello","left_pt":10,"top_pt":20,"width_pt":300,"height_pt":60,"font_name":"黑体","font_size_pt":32,"bold":true,"italic":true,"font_color_hex":"#FFD166","align":"left","fill_color_hex":"none","fill_transparency":0.0,"line_color_hex":"none","line_weight_pt":0.0,"z_order":"bring_to_front"},
+                {"op":"add_shape","kind":"rounded_rectangle","left_pt":10,"top_pt":20,"width_pt":200,"height_pt":80,"text":"Card","font_name":"Microsoft YaHei","font_size_pt":24,"bold":false,"italic":true,"font_color_hex":"#FFFFFF","align":"center","fill_color_hex":"#112233","fill_transparency":0.15,"line_color_hex":"#FFD166","line_weight_pt":1.0,"shadow":true,"z_order":"send_to_back"},
+                {"op":"add_shape","kind":"line","left_pt":0,"top_pt":100,"width_pt":500,"height_pt":0,"line_color_hex":"#FFFFFF","line_weight_pt":2.0},
+                {"op":"add_image","path":"C:/tmp/cover.png","left_pt":0,"top_pt":0,"width_pt":400,"height_pt":300,"z_order":"send_to_back"},
+                {"op":"add_image","path":"C:/tmp/cover.png","left_pt":10,"top_pt":20},
+                {"op":"delete_shape","shape_name":"Old"},
+                {"op":"add_slide","layout":"title_content"},
+                {"op":"add_slide","layout":"blank","select":false},
+                {"op":"select_slide","slide_index":3}
+            ]
+        }"##;
+        let parsed =
+            parse_tool_call(&request("ppt_edit_slide", edit_json)).expect("ppt edit parse");
+        let DesktopToolCall::PptEditSlide(edit) = parsed else {
+            panic!("expected PptEditSlide");
+        };
+        assert_eq!(edit.slide_index, Some(2));
+        assert!(!edit.auto_launch);
+        assert_eq!(edit.operations.len(), 13);
+        assert_eq!(edit.operations[0].op_name(), "set_background");
+        assert!(matches!(
+            &edit.operations[0],
+            PptEditOp::SetBackground {
+                color_hex: Some(color),
+                gradient: None
+            } if color == "#0B0D14"
+        ));
+        assert!(matches!(
+            &edit.operations[1],
+            PptEditOp::SetBackground {
+                color_hex: None,
+                gradient: Some(PptGradientSpec {
+                    style: PptGradientStyle::Linear,
+                    angle_deg: Some(45.0),
+                    stops
+                })
+            } if stops.len() == 2
+        ));
+        match &edit.operations[2] {
+            PptEditOp::UpdateShape {
+                shape_id,
+                shape_name,
+                text,
+                font_name,
+                font_size_pt,
+                bold,
+                italic,
+                align,
+                fill_color_hex,
+                fill_transparency,
+                line_color_hex,
+                shadow,
+                z_order,
+                ..
+            } => {
+                assert_eq!(*shape_id, Some(2));
+                assert!(shape_name.is_none());
+                assert_eq!(text.as_deref(), Some("新标题"));
+                assert_eq!(font_name.as_deref(), Some("微软雅黑"));
+                assert_eq!(*font_size_pt, Some(54.0));
+                assert_eq!(*bold, Some(true));
+                assert_eq!(*italic, Some(false));
+                assert_eq!(*align, Some(PptTextAlign::Center));
+                assert_eq!(fill_color_hex.as_deref(), Some("none"));
+                assert_eq!(*fill_transparency, Some(0.2));
+                assert_eq!(line_color_hex.as_deref(), Some("#112233"));
+                assert_eq!(*shadow, Some(false));
+                assert_eq!(*z_order, Some(PptZOrder::BringToFront));
+            }
+            other => panic!("unexpected update_shape: {other:?}"),
+        }
+        assert!(matches!(
+            &edit.operations[3],
+            PptEditOp::UpdateShape {
+                shape_id: None,
+                shape_name: Some(name),
+                line_color_hex: Some(line),
+                z_order: Some(PptZOrder::SendToBack),
+                ..
+            } if name == "Card" && line == "none"
+        ));
+        assert!(matches!(
+            &edit.operations[5],
+            PptEditOp::AddShape {
+                kind: PptShapeKind::RoundedRectangle,
+                italic: Some(true),
+                shadow: Some(true),
+                z_order: Some(PptZOrder::SendToBack),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &edit.operations[6],
+            PptEditOp::AddShape {
+                kind: PptShapeKind::Line,
+                height_pt,
+                ..
+            } if *height_pt == 0.0
+        ));
+        assert!(matches!(
+            &edit.operations[7],
+            PptEditOp::AddImage {
+                width_pt: Some(400.0),
+                height_pt: Some(300.0),
+                z_order: Some(PptZOrder::SendToBack),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &edit.operations[8],
+            PptEditOp::AddImage {
+                width_pt: None,
+                height_pt: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &edit.operations[9],
+            PptEditOp::DeleteShape {
+                shape_id: None,
+                shape_name: Some(name)
+            } if name == "Old"
+        ));
+        assert!(matches!(
+            &edit.operations[10],
+            PptEditOp::AddSlide {
+                layout: Some(PptSlideLayout::TitleContent),
+                select: true
+            }
+        ));
+        assert!(matches!(
+            &edit.operations[11],
+            PptEditOp::AddSlide {
+                layout: Some(PptSlideLayout::Blank),
+                select: false
+            }
+        ));
+        assert!(matches!(
+            &edit.operations[12],
+            PptEditOp::SelectSlide { slide_index: 3 }
+        ));
+
+        // Defaults: auto_launch = true, select = true, layout = None.
+        let defaulted = parse_tool_call(&request(
+            "ppt_edit_slide",
+            r##"{"operations":[{"op":"add_slide"},{"op":"set_background","color_hex":"#abc"}]}"##,
+        ))
+        .expect("defaults parse");
+        match defaulted {
+            DesktopToolCall::PptEditSlide(request) => {
+                assert!(request.auto_launch);
+                assert!(request.slide_index.is_none());
+                assert!(matches!(
+                    request.operations[0],
+                    PptEditOp::AddSlide {
+                        layout: None,
+                        select: true
+                    }
+                ));
+                assert!(matches!(
+                    &request.operations[1],
+                    PptEditOp::SetBackground {
+                        color_hex: Some(color),
+                        ..
+                    } if color == "#abc"
+                ));
+            }
+            other => panic!("unexpected defaulted edit: {other:?}"),
+        }
+
+        // Summary stays bounded and sanitized even for the maximum 30 operations.
+        let ops = vec![r##"{"op":"select_slide","slide_index":1}"##; 30].join(",");
+        let many = parse_tool_call(&request(
+            "ppt_edit_slide",
+            &format!(r##"{{"operations":[{ops}]}}"##),
+        ))
+        .expect("30 ops parse");
+        let summary = many.summary();
+        assert!(summary.contains("ppt_edit_slide"));
+        assert!(summary.contains("ops=30"));
+        assert!(
+            summary.chars().count() <= 300,
+            "summary too long: {summary}"
+        );
+        assert!(summary.contains("select_slide"));
+        assert!(!summary.contains("text="));
+    }
+
+    #[test]
+    fn rejects_invalid_ppt_edit_arguments_before_execution() {
+        let invalid = vec![
+            r##"{}"##,
+            r##"{"operations":[]}"##,
+            r##"{"slide_index":0,"operations":[{"op":"select_slide","slide_index":1}]}"##,
+            r##"{"auto_launch":"no","operations":[{"op":"select_slide","slide_index":1}]}"##,
+            r##"{"operations":[{"op":"set_background"}]}"##,
+            r##"{"operations":[{"op":"set_background","color_hex":"#123456","gradient":{"style":"linear","stops":[{"position":0,"color_hex":"#000000"},{"position":1,"color_hex":"#FFFFFF"}]}}]}"##,
+            r##"{"operations":[{"op":"set_background","color_hex":"#12"}]}"##,
+            r##"{"operations":[{"op":"set_background","color_hex":"#GGGGGG"}]}"##,
+            r##"{"operations":[{"op":"set_background","gradient":{"style":"diagonal","stops":[{"position":0,"color_hex":"#000000"},{"position":1,"color_hex":"#FFFFFF"}]}}]}"##,
+            r##"{"operations":[{"op":"set_background","gradient":{"style":"radial","stops":[{"position":0,"color_hex":"#000000"}]}}]}"##,
+            r##"{"operations":[{"op":"set_background","gradient":{"style":"radial","stops":[{"position":0,"color_hex":"#000000"},{"position":1,"color_hex":"#FFFFFF"},{"position":0.5,"color_hex":"#111111"},{"position":0.6,"color_hex":"#222222"},{"position":0.7,"color_hex":"#333333"},{"position":0.8,"color_hex":"#444444"},{"position":0.9,"color_hex":"#555555"}]}}]}"##,
+            r##"{"operations":[{"op":"set_background","gradient":{"style":"radial","stops":[{"position":1.5,"color_hex":"#000000"},{"position":1,"color_hex":"#FFFFFF"}]}}]}"##,
+            r##"{"operations":[{"op":"set_background","gradient":{"style":"radial","stops":[{"position":0,"color_hex":"#000000"},{"position":1,"color_hex":"zzz"}]}}]}"##,
+            r##"{"operations":[{"op":"update_shape","text":"x"}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_id":0,"text":"x"}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_name":"   ","text":"x"}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_id":1}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_id":1,"fill_transparency":1.1}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_id":1,"fill_transparency":-0.1}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_id":1,"width_pt":-5}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_id":1,"height_pt":-0.1}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_id":1,"fill_color_hex":"#12"}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_id":1,"font_color_hex":"none"}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_id":1,"font_size_pt":0}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_id":1,"line_weight_pt":-1}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_id":1,"z_order":"top"}]}"##,
+            r##"{"operations":[{"op":"update_shape","shape_id":1,"align":"middle"}]}"##,
+            r##"{"operations":[{"op":"add_textbox","left_pt":0,"top_pt":0,"width_pt":10,"height_pt":10}]}"##,
+            r##"{"operations":[{"op":"add_textbox","text":"x","left_pt":0,"top_pt":0,"width_pt":0,"height_pt":10}]}"##,
+            r##"{"operations":[{"op":"add_textbox","text":"x","left_pt":0,"top_pt":0,"width_pt":-1,"height_pt":10}]}"##,
+            r##"{"operations":[{"op":"add_textbox","text":"x","left_pt":0,"top_pt":0,"height_pt":10}]}"##,
+            r##"{"operations":[{"op":"add_shape","left_pt":0,"top_pt":0,"width_pt":10,"height_pt":10}]}"##,
+            r##"{"operations":[{"op":"add_shape","kind":"star","left_pt":0,"top_pt":0,"width_pt":10,"height_pt":10}]}"##,
+            r##"{"operations":[{"op":"add_shape","kind":"oval","left_pt":0,"top_pt":0,"width_pt":0,"height_pt":10}]}"##,
+            r##"{"operations":[{"op":"add_shape","kind":"line","left_pt":0,"top_pt":0,"width_pt":-2,"height_pt":0}]}"##,
+            r##"{"operations":[{"op":"add_image","path":"   ","left_pt":0,"top_pt":0}]}"##,
+            r##"{"operations":[{"op":"add_image","path":"a.png","left_pt":0,"top_pt":0,"width_pt":-1}]}"##,
+            r##"{"operations":[{"op":"add_image","path":"a.png","left_pt":0,"top_pt":0,"width_pt":0}]}"##,
+            r##"{"operations":[{"op":"add_image","path":"a.png","top_pt":0}]}"##,
+            r##"{"operations":[{"op":"delete_shape"}]}"##,
+            r##"{"operations":[{"op":"add_slide","layout":"grid"}]}"##,
+            r##"{"operations":[{"op":"select_slide","slide_index":0}]}"##,
+            r##"{"operations":[{"op":"select_slide"}]}"##,
+            r##"{"operations":[{"op":"unknown_op"}]}"##,
+            r##"{"operations":[{"op":"add_textbox","text":"x","left_pt":0,"top_pt":0,"width_pt":1e999,"height_pt":10}]}"##,
+        ];
+        for payload in invalid {
+            let result = parse_tool_call(&request("ppt_edit_slide", payload));
+            assert!(
+                result.is_err(),
+                "invalid ppt_edit_slide must be rejected: {payload}"
+            );
+        }
+        let too_many = vec![r##"{"op":"select_slide","slide_index":1}"##; 31].join(",");
+        let too_many_payload = format!(r##"{{"operations":[{too_many}]}}"##);
+        assert!(parse_tool_call(&request("ppt_edit_slide", &too_many_payload)).is_err());
+    }
+    #[test]
+    fn ppt_tools_reject_non_ascii_colors_without_panicking() {
+        let colors = ["红", "红色", "＃１２３", "🎨"];
+        for color in colors {
+            let payloads = [
+                json!({"operations":[{"op":"set_background","color_hex": color}]}),
+                json!({"operations":[{"op":"update_shape","shape_id":1,"fill_color_hex": color}]}),
+                json!({"operations":[{"op":"update_shape","shape_id":1,"line_color_hex": color}]}),
+                json!({"operations":[{"op":"update_shape","shape_id":1,"font_color_hex": color}]}),
+                json!({"operations":[{"op":"set_background","gradient":{"style":"linear","stops":[{"position":0,"color_hex":color},{"position":1,"color_hex":"#FFFFFF"}]}}]}),
+            ];
+            for payload in payloads {
+                let result = parse_tool_call(&request("ppt_edit_slide", &payload.to_string()));
+                assert!(
+                    result.is_err(),
+                    "non-ASCII color `{color}` must be rejected: {payload}"
+                );
+                let message = result.expect_err("must reject").to_string();
+                let lower = message.to_ascii_lowercase();
+                assert!(
+                    lower.contains("hex") || lower.contains("color"),
+                    "unexpected error message for `{color}`: {message}"
+                );
+            }
+        }
     }
 }

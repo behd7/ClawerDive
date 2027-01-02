@@ -16,7 +16,7 @@ const PLAYBOOKS: &[AppPlaybook] = &[
     AppPlaybook {
         app_id: "PowerPoint",
         process_names: &["powerpnt"],
-        guidance: "查找隐藏或深层功能（设置背景格式/字体颜色/对齐/插图/形状填充）优先按 Alt+Q 打开顶部搜索框输入中文功能名直达，或委托 desktop_find_and_act；修改幻灯片背景前务必先按 Esc 取消选中文本框，并用 desktop_inspect_ui 核对右侧面板标题为「设置背景格式」而非「设置形状格式」；调色板色块/小下拉按钮不要在全屏缩略图盲猜，优先用 desktop_zoom_region 局部放大+编号标框，或走「其他颜色(M)... → 自定义」直接输入 RGB/十六进制色值；可优先利用「设计」选项卡主题与变体快速建立专业封面，再精调标题字体配色与层次。",
+        guidance: "在 Microsoft PowerPoint 中制作/美化/修改幻灯片时，必须优先调用 ppt_inspect_slide 获取当前页真实对象树（画布尺寸、所有 shape_id/坐标/文字），再用 ppt_edit_slide 一次性批量完成背景纯色或渐变、标题/副标题字体（如微软雅黑/黑体）、字号、颜色、对齐、圆角信息卡片与装饰线条（改动会瞬间实时呈现在屏幕上且支持 Ctrl+Z）；每次 ppt_edit_slide 后务必查看最新截屏做视觉审美验收（检查文字溢出、遮挡、对比度、居中与层次），有瑕疵再调 1 次 ppt_edit_slide 精修，通常 2~4 轮即可交付设计师级成片。禁止再手点渐变色标、颜色下拉板或几十次属性对话框，也禁止退去 system_shell 写离线文件脚本！若确需 GUI 兜底（按 Esc 取消选中、Alt+Q 搜索「设置背景格式」、desktop_zoom_region 局部放大）仅在 COM 不可用时使用。",
     },
     AppPlaybook {
         app_id: "Excel",
@@ -87,6 +87,14 @@ mod tests {
                 .map(|p| p.app_id),
             Some("PowerPoint")
         );
+        assert!(ppt.guidance.contains("ppt_inspect_slide"));
+        assert!(ppt.guidance.contains("ppt_edit_slide"));
+        assert!(ppt.guidance.contains("shape_id"));
+        assert!(ppt.guidance.contains("Ctrl+Z"));
+        assert!(ppt.guidance.contains("视觉审美验收"));
+        assert!(ppt.guidance.contains("微软雅黑"));
+        assert!(ppt.guidance.contains("禁止"));
+        assert!(ppt.guidance.contains("system_shell"));
         assert!(ppt.guidance.contains("Alt+Q"));
         assert!(ppt.guidance.contains("设置背景格式"));
         assert!(ppt.guidance.contains("desktop_zoom_region"));

@@ -29,7 +29,7 @@ use dive_windows::win32::window::Win32WindowManager;
 use dive_windows::{
     InputController, MonitorRect, MouseButton, NoopOverlayController, OcrProvider,
     OverlayController, PhysicalPoint, ScrollDirection, VirtualKey, Win32OcrProvider, Win32Overlay,
-    WindowsError,
+    Win32PptBridge, WindowsError,
 };
 use tokio_util::sync::CancellationToken;
 use windows::core::PCWSTR;
@@ -1037,7 +1037,8 @@ pub fn build_runtime_parts(
             dry_run,
         )
         .with_window_manager(Arc::new(Win32WindowManager))
-        .with_overlay(Arc::clone(&overlay_controller)),
+        .with_overlay(Arc::clone(&overlay_controller))
+        .with_ppt_bridge(Arc::new(Win32PptBridge)),
     );
     let kill_config = KillSwitchConfig {
         mouse_override_px: config.safety.mouse_override_px,

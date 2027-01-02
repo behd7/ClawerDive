@@ -14,7 +14,8 @@ use dive_windows::coords::normalized_to_physical;
 use dive_windows::{
     clamp_point_to_monitor, match_uia_control, ClipboardProvider, InputController, MonitorRect,
     MouseButton, NormalizedPoint, OverlayColor, OverlayCommand, OverlayController, PhysicalPoint,
-    UiaControlSnapshot, UiaInspectResult, UiaMatchKind, UiaProvider, UiaQueryOptions, VirtualKey,
+    PptBridge, PptEditReport, PptEditRequest, PptSlideSnapshot, UiaControlSnapshot,
+    UiaInspectResult, UiaMatchKind, UiaProvider, UiaQueryOptions, UnsupportedPptBridge, VirtualKey,
     WindowInfo, WindowManager, WindowsError, DEFAULT_UIA_CONFIDENCE_THRESHOLD,
 };
 use serde_json::{json, Value};
@@ -140,6 +141,7 @@ pub struct DesktopToolExecutor {
     system: Arc<dyn SystemToolRunner + Send + Sync>,
     window_manager: Arc<dyn WindowManager>,
     overlay: Option<Arc<dyn OverlayController>>,
+    ppt: Arc<dyn PptBridge>,
     monitor: MonitorRect,
     dry_run: bool,
 }
@@ -160,6 +162,7 @@ impl DesktopToolExecutor {
             system,
             window_manager: Arc::new(UnsupportedWindowManager),
             overlay: None,
+            ppt: Arc::new(UnsupportedPptBridge),
             monitor,
             dry_run,
         }
@@ -174,6 +177,12 @@ impl DesktopToolExecutor {
     /// Inject an optional Direct2D overlay controller for click ripples.
     pub fn with_overlay(mut self, overlay: Arc<dyn OverlayController>) -> Self {
         self.overlay = Some(overlay);
+        self
+    }
+
+    /// Inject the live PowerPoint COM bridge (`Win32PptBridge` on Windows).
+    pub fn with_ppt_bridge(mut self, ppt: Arc<dyn PptBridge>) -> Self {
+        self.ppt = ppt;
         self
     }
 
@@ -277,6 +286,32 @@ impl DesktopToolExecutor {
             .await
             .map_err(|error| {
                 WindowsError::Platform(format!("blocking deep UIA task failed: {error}"))
+            })?
+    }
+
+    /// Read-only live PowerPoint slide inspection off the Tokio worker thread.
+    pub async fn inspect_ppt_slide(
+        &self,
+        slide_index: Option<u32>,
+    ) -> Result<PptSlideSnapshot, WindowsError> {
+        let ppt = Arc::clone(&self.ppt);
+        tokio::task::spawn_blocking(move || ppt.inspect_slide(slide_index))
+            .await
+            .map_err(|error| {
+                WindowsError::Platform(format!("blocking PowerPoint inspect task failed: {error}"))
+            })?
+    }
+
+    /// Live PowerPoint slide edit off the Tokio worker thread.
+    pub async fn edit_ppt_slide(
+        &self,
+        request: PptEditRequest,
+    ) -> Result<PptEditReport, WindowsError> {
+        let ppt = Arc::clone(&self.ppt);
+        tokio::task::spawn_blocking(move || ppt.edit_slide(&request))
+            .await
+            .map_err(|error| {
+                WindowsError::Platform(format!("blocking PowerPoint edit task failed: {error}"))
             })?
     }
 
@@ -815,6 +850,16 @@ impl DesktopToolExecutor {
                 "desktop_find_and_act is handled by the session engine, not the desktop executor"
                     .to_owned(),
             )),
+            DesktopToolCall::PptInspectSlide { .. } => Err((
+                "unsupported".to_owned(),
+                "ppt_inspect_slide is handled by the session engine, not the desktop executor"
+                    .to_owned(),
+            )),
+            DesktopToolCall::PptEditSlide(_) => Err((
+                "unsupported".to_owned(),
+                "ppt_edit_slide is handled by the session engine, not the desktop executor"
+                    .to_owned(),
+            )),
             DesktopToolCall::SystemShell { command, cwd } => {
                 let system = Arc::clone(&self.system);
                 let command_owned = command.clone();
@@ -990,13 +1035,15 @@ pub fn is_write_like(call: &DesktopToolCall) -> bool {
         | DesktopToolCall::SystemOpenApp { .. }
         | DesktopToolCall::SystemShell { .. } => true,
         DesktopToolCall::SystemClipboard { action, .. } => *action == ClipboardAction::Write,
+        DesktopToolCall::PptEditSlide(_) => true,
         DesktopToolCall::DesktopInspectUi { .. }
         | DesktopToolCall::DesktopFocusWindow { .. }
         | DesktopToolCall::DiscoverMcpTools { .. }
         | DesktopToolCall::DesktopReadScreenText { .. }
         | DesktopToolCall::TaskUpdatePlan { .. }
         | DesktopToolCall::DesktopZoomRegion { .. }
-        | DesktopToolCall::DesktopFindAndAct { .. } => false,
+        | DesktopToolCall::DesktopFindAndAct { .. }
+        | DesktopToolCall::PptInspectSlide { .. } => false,
     }
 }
 

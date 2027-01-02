@@ -27,7 +27,8 @@ use dive_safety::PrivacyFilter;
 use dive_windows::{
     select_best_window, ClipboardProvider, InputController, MonitorRect, MouseButton,
     NormalizedPoint, OcrImageRef, OcrLine, OcrPageResult, OcrProvider, OcrWord, OverlayColor,
-    OverlayCommand, OverlayController, PhysicalPoint, ScrollDirection, UiaControlSnapshot,
+    OverlayCommand, OverlayController, PhysicalPoint, PptBridge, PptEditOpResult, PptEditReport,
+    PptEditRequest, PptShapeInfo, PptSlideSnapshot, ScrollDirection, UiaControlSnapshot,
     UiaProvider, UiaQueryOptions, UiaTreeSnapshot, VirtualKey, WindowInfo, WindowManager,
     WindowsError,
 };
@@ -473,6 +474,172 @@ struct MockTools {
     system_calls: Arc<Mutex<Vec<String>>>,
 }
 
+#[derive(Clone)]
+enum MockPptError {
+    Unsupported(String),
+    Platform(String),
+}
+
+impl MockPptError {
+    fn into_windows_error(self) -> WindowsError {
+        match self {
+            Self::Unsupported(message) => WindowsError::Unsupported(message),
+            Self::Platform(message) => WindowsError::Platform(message),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum MockPptInspectOutcome {
+    Ok(PptSlideSnapshot),
+    Err(MockPptError),
+}
+
+#[derive(Clone)]
+enum MockPptEditOutcome {
+    Ok(PptEditReport),
+    Err(MockPptError),
+}
+
+struct MockPptBridge {
+    inspect_outcome: Mutex<MockPptInspectOutcome>,
+    edit_outcome: Mutex<MockPptEditOutcome>,
+    inspect_calls: AtomicUsize,
+    inspect_args: Mutex<Vec<Option<u32>>>,
+    edit_calls: AtomicUsize,
+    edit_requests: Mutex<Vec<PptEditRequest>>,
+    after_inspect: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl MockPptBridge {
+    fn new(snapshot: PptSlideSnapshot) -> Self {
+        let report = PptEditReport {
+            applied_ops: 1,
+            results: vec![PptEditOpResult {
+                op: "update_shape".to_owned(),
+                ok: true,
+                shape_id: Some(2),
+                message: None,
+            }],
+            slide: snapshot.clone(),
+        };
+        Self {
+            inspect_outcome: Mutex::new(MockPptInspectOutcome::Ok(snapshot)),
+            edit_outcome: Mutex::new(MockPptEditOutcome::Ok(report)),
+            inspect_calls: AtomicUsize::new(0),
+            inspect_args: Mutex::new(Vec::new()),
+            edit_calls: AtomicUsize::new(0),
+            edit_requests: Mutex::new(Vec::new()),
+            after_inspect: Mutex::new(None),
+        }
+    }
+
+    fn with_edit_report(snapshot: PptSlideSnapshot, report: PptEditReport) -> Self {
+        let bridge = Self::new(snapshot);
+        if let Ok(mut slot) = bridge.edit_outcome.lock() {
+            *slot = MockPptEditOutcome::Ok(report);
+        }
+        bridge
+    }
+
+    fn set_inspect_error(&self, error: MockPptError) {
+        if let Ok(mut slot) = self.inspect_outcome.lock() {
+            *slot = MockPptInspectOutcome::Err(error);
+        }
+    }
+
+    fn set_edit_error(&self, error: MockPptError) {
+        if let Ok(mut slot) = self.edit_outcome.lock() {
+            *slot = MockPptEditOutcome::Err(error);
+        }
+    }
+
+    fn set_after_inspect(&self, callback: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.after_inspect.lock() {
+            *slot = callback;
+        }
+    }
+
+    fn inspect_calls(&self) -> usize {
+        self.inspect_calls.load(Ordering::SeqCst)
+    }
+
+    fn inspect_args(&self) -> Vec<Option<u32>> {
+        self.inspect_args.lock().expect("inspect args").clone()
+    }
+
+    fn edit_calls(&self) -> usize {
+        self.edit_calls.load(Ordering::SeqCst)
+    }
+
+    fn edit_requests(&self) -> Vec<PptEditRequest> {
+        self.edit_requests.lock().expect("edit requests").clone()
+    }
+}
+
+impl PptBridge for MockPptBridge {
+    fn inspect_slide(&self, slide_index: Option<u32>) -> Result<PptSlideSnapshot, WindowsError> {
+        self.inspect_calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut args) = self.inspect_args.lock() {
+            args.push(slide_index);
+        }
+        let outcome = self
+            .inspect_outcome
+            .lock()
+            .expect("inspect outcome lock")
+            .clone();
+        if let Ok(callback) = self.after_inspect.lock() {
+            if let Some(callback) = callback.as_ref() {
+                callback();
+            }
+        }
+        match outcome {
+            MockPptInspectOutcome::Ok(snapshot) => Ok(snapshot),
+            MockPptInspectOutcome::Err(error) => Err(error.into_windows_error()),
+        }
+    }
+
+    fn edit_slide(&self, request: &PptEditRequest) -> Result<PptEditReport, WindowsError> {
+        self.edit_calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut requests) = self.edit_requests.lock() {
+            requests.push(request.clone());
+        }
+        let outcome = self.edit_outcome.lock().expect("edit outcome lock").clone();
+        match outcome {
+            MockPptEditOutcome::Ok(report) => Ok(report),
+            MockPptEditOutcome::Err(error) => Err(error.into_windows_error()),
+        }
+    }
+}
+
+fn sample_ppt_snapshot(name: &str, slide_index: u32, shape_text: &str) -> PptSlideSnapshot {
+    PptSlideSnapshot {
+        presentation_name: name.to_owned(),
+        slide_count: 2,
+        slide_index,
+        slide_width_pt: 960.0,
+        slide_height_pt: 540.0,
+        background_fill_type: "gradient".to_owned(),
+        background_color_hex: Some("#6E1111".to_owned()),
+        shapes: vec![PptShapeInfo {
+            shape_id: 2,
+            name: "Title 1".to_owned(),
+            shape_type: "placeholder".to_owned(),
+            left_pt: 120.0,
+            top_pt: 88.0,
+            width_pt: 720.0,
+            height_pt: 188.0,
+            text: Some(shape_text.to_owned()),
+            font_name: Some("Microsoft YaHei".to_owned()),
+            font_size_pt: Some(60.0),
+            font_bold: Some(true),
+            font_color_hex: Some("#FFFFFF".to_owned()),
+            fill_visible: Some(false),
+            fill_color_hex: None,
+        }],
+    }
+}
+
 #[derive(Default)]
 struct MockWindowState {
     windows: Vec<WindowInfo>,
@@ -721,6 +888,27 @@ fn make_executor_custom_with_click_delay(
     monitor_rect: MonitorRect,
     click_delay: Duration,
 ) -> (Arc<DesktopToolExecutor>, MockTools) {
+    make_executor_custom_with_click_delay_and_ppt(
+        controls,
+        dry_run,
+        uia_delay,
+        window_manager,
+        monitor_rect,
+        click_delay,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_executor_custom_with_click_delay_and_ppt(
+    controls: Vec<UiaControlSnapshot>,
+    dry_run: bool,
+    uia_delay: Duration,
+    window_manager: Option<Arc<MockWindowManager>>,
+    monitor_rect: MonitorRect,
+    click_delay: Duration,
+    ppt: Option<Arc<dyn PptBridge>>,
+) -> (Arc<DesktopToolExecutor>, MockTools) {
     let input_calls = Arc::new(Mutex::new(Vec::new()));
     let uia_calls = Arc::new(AtomicUsize::new(0));
     let clipboard = MockClipboard {
@@ -746,6 +934,9 @@ fn make_executor_custom_with_click_delay(
     if let Some(manager) = window_manager {
         executor = executor.with_window_manager(manager);
     }
+    if let Some(ppt) = ppt {
+        executor = executor.with_ppt_bridge(ppt);
+    }
     (
         Arc::new(executor),
         MockTools {
@@ -754,6 +945,22 @@ fn make_executor_custom_with_click_delay(
             clipboard,
             system_calls,
         },
+    )
+}
+
+fn make_executor_with_ppt(
+    ppt: Arc<dyn PptBridge>,
+    dry_run: bool,
+    window_manager: Option<Arc<MockWindowManager>>,
+) -> (Arc<DesktopToolExecutor>, MockTools) {
+    make_executor_custom_with_click_delay_and_ppt(
+        Vec::new(),
+        dry_run,
+        Duration::ZERO,
+        window_manager,
+        monitor(),
+        Duration::ZERO,
+        Some(ppt),
     )
 }
 
@@ -5476,7 +5683,9 @@ async fn discover_mcp_tools_activates_and_updates_session_tools_then_calls_mcp_t
         assert!(tool_names.contains(&"mcp__mock__read_note"));
         assert!(tool_names.contains(&"discover_mcp_tools"));
         assert!(tool_names.contains(&"desktop_click"));
-        assert_eq!(tool_names.len(), 16);
+        assert!(tool_names.contains(&"ppt_inspect_slide"));
+        assert!(tool_names.contains(&"ppt_edit_slide"));
+        assert_eq!(tool_names.len(), 18);
 
         // 3. The activated tool is now callable and returns structured output.
         send_event(
@@ -11369,5 +11578,1580 @@ async fn subagent_privacy_switch_after_write_blocks_verification_upload_and_stop
         .await
         .expect("sub server timed out")
         .expect("sub server panicked");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn ppt_inspect_slide_returns_tree_guide_privacy_and_unavailable_errors() {
+    // Drive: read-only object tree via live bridge, no verification frame.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot(
+            "Deck",
+            2,
+            "封面标题",
+        )));
+        let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+        let (executor, _tools) = make_executor_with_ppt(
+            Arc::clone(&bridge) as Arc<dyn PptBridge>,
+            false,
+            Some(manager),
+        );
+        let metrics = Arc::new(MetricsRegistry::new());
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut engine = start_engine_extended(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+            Some(Arc::clone(&metrics)),
+            None,
+            None,
+            None,
+            0,
+            EngineTestExtras::default(),
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut cmd_rx, "检查幻灯片").await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_ppt_inspect",
+                    "ppt_inspect_slide",
+                    r##"{"slide_index":2}"##,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_ppt_inspect");
+            assert!(trigger);
+            assert!(
+                options.is_none(),
+                "read-only inspect must not attach options/images"
+            );
+            assert_eq!(output["ok"], true);
+            assert_eq!(output["slide"]["presentation_name"], "Deck");
+            assert_eq!(output["slide"]["slide_index"], 2);
+            assert_eq!(output["slide"]["shapes"][0]["shape_id"], 2);
+            assert_eq!(output["slide"]["shapes"][0]["text"], "封面标题");
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.handle_user_text("检查幻灯片"),
+        )
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(bridge.inspect_calls(), 1);
+        assert_eq!(bridge.inspect_args(), vec![Some(2)]);
+        assert_eq!(bridge.edit_calls(), 0);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.tool.tools["ppt_inspect_slide"].calls, 1);
+        assert_eq!(snapshot.tool.tools["ppt_inspect_slide"].successes, 1);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    // Guide: guide_only without touching the bridge.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot("Deck", 1, "标题")));
+        let (executor, _tools) =
+            make_executor_with_ppt(Arc::clone(&bridge) as Arc<dyn PptBridge>, false, None);
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut engine = start_engine(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Guide,
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut cmd_rx, "引导看页").await;
+            send_event(
+                &event_tx,
+                function_call_done("call_ppt_guide", "ppt_inspect_slide", "{}", Some("resp_1")),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_ppt_guide");
+            assert!(trigger);
+            assert!(options.is_none());
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["guide_only"], true);
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("引导看页"))
+            .await
+            .expect("turn timed out")
+            .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(bridge.inspect_calls(), 0);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    // Privacy initial foreground block: never inspect or leak slide content.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot(
+            "SECRET_DECK",
+            1,
+            "TOP_SECRET_TITLE",
+        )));
+        let manager = Arc::new(MockWindowManager::with_foreground(
+            "1Password - Vault",
+            "1Password.exe",
+        ));
+        let (executor, _tools) = make_executor_with_ppt(
+            Arc::clone(&bridge) as Arc<dyn PptBridge>,
+            false,
+            Some(manager),
+        );
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let filter = Arc::new(PrivacyFilter::from_patterns(&["(?i)1password"]).expect("filter"));
+        let mut engine = start_engine_extended(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+            None,
+            None,
+            None,
+            None,
+            0,
+            EngineTestExtras {
+                privacy_filter: Some(filter),
+                ..EngineTestExtras::default()
+            },
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut cmd_rx, "隐私检查").await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_ppt_private",
+                    "ppt_inspect_slide",
+                    "{}",
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_ppt_private");
+            assert!(trigger);
+            assert!(options.is_none());
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["code"], "privacy_paused");
+            let rendered = output.to_string();
+            assert!(!rendered.contains("SECRET_DECK"));
+            assert!(!rendered.contains("TOP_SECRET_TITLE"));
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("隐私检查"))
+            .await
+            .expect("turn timed out")
+            .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(bridge.inspect_calls(), 0);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    // Double privacy gate: window becomes private during inspect; snapshot must be discarded.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot(
+            "SECRET_DECK",
+            1,
+            "TOP_SECRET_TITLE",
+        )));
+        let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+        let manager_cb = Arc::clone(&manager);
+        bridge.set_after_inspect(Some(Arc::new(move || {
+            manager_cb.set_foreground("1Password - Vault", "1Password.exe");
+        })));
+        let (executor, _tools) = make_executor_with_ppt(
+            Arc::clone(&bridge) as Arc<dyn PptBridge>,
+            false,
+            Some(manager),
+        );
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let filter = Arc::new(PrivacyFilter::from_patterns(&["(?i)1password"]).expect("filter"));
+        let mut engine = start_engine_extended(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+            None,
+            None,
+            None,
+            None,
+            0,
+            EngineTestExtras {
+                privacy_filter: Some(filter),
+                ..EngineTestExtras::default()
+            },
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut cmd_rx, "隐私二次检查").await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_ppt_private_after",
+                    "ppt_inspect_slide",
+                    "{}",
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_ppt_private_after");
+            assert!(trigger);
+            assert!(options.is_none());
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["code"], "privacy_paused");
+            assert!(!output.to_string().contains("TOP_SECRET_TITLE"));
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.handle_user_text("隐私二次检查"),
+        )
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(bridge.inspect_calls(), 1);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    // Bridge unsupported -> structured ppt_unavailable error.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot("Deck", 1, "标题")));
+        bridge.set_inspect_error(MockPptError::Unsupported(
+            "PowerPoint COM bridge is only supported on Windows".to_owned(),
+        ));
+        let (executor, _tools) =
+            make_executor_with_ppt(Arc::clone(&bridge) as Arc<dyn PptBridge>, false, None);
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut engine = start_engine(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut cmd_rx, "不可用检查").await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_ppt_unavailable",
+                    "ppt_inspect_slide",
+                    "{}",
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_ppt_unavailable");
+            assert!(trigger);
+            assert!(options.is_none());
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["code"], "ppt_unavailable");
+            assert!(output["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("PowerPoint COM bridge")));
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.handle_user_text("不可用检查"),
+        )
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(bridge.inspect_calls(), 1);
+        engine.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn ppt_edit_slide_drive_applies_batch_pushes_verification_frame_and_returns_tree_hint() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let bridge = Arc::new(MockPptBridge::with_edit_report(
+        sample_ppt_snapshot("Deck", 1, "旧标题"),
+        PptEditReport {
+            applied_ops: 2,
+            results: vec![
+                PptEditOpResult {
+                    op: "set_background".to_owned(),
+                    ok: true,
+                    shape_id: None,
+                    message: None,
+                },
+                PptEditOpResult {
+                    op: "add_textbox".to_owned(),
+                    ok: true,
+                    shape_id: Some(7),
+                    message: None,
+                },
+            ],
+            slide: sample_ppt_snapshot("Deck", 1, "设计师级封面"),
+        },
+    ));
+    let manager = Arc::new(MockWindowManager::with_foreground(
+        "封面.pptx - PowerPoint",
+        "POWERPNT.EXE",
+    ));
+    let (executor, _tools) = make_executor_with_ppt(
+        Arc::clone(&bridge) as Arc<dyn PptBridge>,
+        false,
+        Some(manager),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let signals = CaptureSignals::default();
+    let (frame_tx, frame_rx) = LatestFrameChannel::new();
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let watcher_signals = signals.clone();
+    let watcher_tx = frame_tx.clone();
+    let watcher_force = Arc::clone(&force_encode);
+    let frame_watcher = tokio::spawn(async move {
+        let mut initial_done = false;
+        let mut edited_done = false;
+        loop {
+            if !initial_done && watcher_force.swap(false, Ordering::AcqRel) {
+                watcher_tx.publish_with_tag(test_jpeg_frame(b"TURN_START_FRAME"), 0);
+                initial_done = true;
+            }
+            if !edited_done {
+                let seq = watcher_signals.action_seq.load(Ordering::Acquire);
+                if seq >= 1 {
+                    watcher_tx.publish_with_tag(test_jpeg_frame(b"PPT_EDITED_FRAME"), seq);
+                    edited_done = true;
+                }
+            }
+            if initial_done && edited_done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        Some(frame_rx),
+        Some(Arc::clone(&force_encode)),
+        300,
+        EngineTestExtras {
+            capture_signals: Some(signals.clone()),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) | RealtimeCommand::SetNextRequestOptions(_) => {}
+                RealtimeCommand::SendText { text, .. } => {
+                    assert_eq!(text, "制作设计师封面");
+                    break;
+                }
+                other => panic!("unexpected command before SendText: {other:?}"),
+            }
+        }
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_ppt_edit",
+                "ppt_edit_slide",
+                r##"{
+                    "slide_index": 1,
+                    "operations": [
+                        {"op":"set_background","gradient":{"style":"linear","angle_deg":45,"stops":[{"position":0,"color_hex":"#0B0D14"},{"position":1,"color_hex":"#6E1111"}]}},
+                        {"op":"add_textbox","text":"设计师级封面","left_pt":120,"top_pt":140,"width_pt":720,"height_pt":150,"font_name":"微软雅黑","font_size_pt":60,"bold":true,"font_color_hex":"#FFD166","align":"center","fill_color_hex":"none","line_color_hex":"none"}
+                    ]
+                }"##,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let mut edited_frames = 0usize;
+        let mut saw_options = None;
+        let (call_id, output, trigger) = loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(bytes) => {
+                    if bytes == b"PPT_EDITED_FRAME" {
+                        edited_frames += 1;
+                    }
+                }
+                RealtimeCommand::SetNextRequestOptions(options) => saw_options = Some(options),
+                RealtimeCommand::SendFunctionCallOutput {
+                    output,
+                    trigger_response,
+                } => {
+                    assert!(
+                        edited_frames >= 1,
+                        "edited PowerPoint screen frame must precede function output"
+                    );
+                    let parsed: Value =
+                        serde_json::from_str(&output.output).expect("function output JSON");
+                    break (output.call_id, parsed, trigger_response);
+                }
+                other => {
+                    panic!("unexpected command while awaiting ppt_edit_slide output: {other:?}")
+                }
+            }
+        };
+        assert_eq!(call_id, "call_ppt_edit");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["applied_ops"], 2);
+        assert_eq!(output["results"].as_array().map(Vec::len), Some(2));
+        assert_eq!(output["results"][1]["shape_id"], 7);
+        assert_eq!(output["slide"]["presentation_name"], "Deck");
+        assert_eq!(output["slide"]["shapes"][0]["text"], "设计师级封面");
+        let hint = output["hint"].as_str().expect("hint");
+        assert!(hint.contains("Ctrl+Z"));
+        assert!(hint.contains("ppt_edit_slide"));
+        assert!(hint.contains("截图"));
+        let options = saw_options.expect("PowerPoint playbook options after edit");
+        let note = options.observation_note.as_deref().unwrap_or("");
+        assert!(note.contains("[应用操作提示: PowerPoint]"), "note={note}");
+        assert!(note.contains("ppt_inspect_slide"));
+        assert!(note.contains("ppt_edit_slide"));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(6),
+        engine.handle_user_text("制作设计师封面"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    tokio::time::timeout(Duration::from_secs(2), frame_watcher)
+        .await
+        .expect("frame watcher timed out")
+        .expect("frame watcher panicked");
+    assert_eq!(bridge.edit_calls(), 1);
+    let requests = bridge.edit_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].slide_index, Some(1));
+    assert_eq!(requests[0].operations.len(), 2);
+    assert_eq!(requests[0].operations[0].op_name(), "set_background");
+    assert_eq!(requests[0].operations[1].op_name(), "add_textbox");
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.tool.tools["ppt_edit_slide"].calls, 1);
+    assert_eq!(snapshot.tool.tools["ppt_edit_slide"].successes, 1);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn ppt_edit_slide_ask_confirmation_approves_and_rejects_cleanly() {
+    // Ask approve: confirmation before edit, arm_round again, then apply.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot("Deck", 1, "标题")));
+        let manager = Arc::new(MockWindowManager::with_foreground(
+            "演示文稿 - PowerPoint",
+            "POWERPNT.EXE",
+        ));
+        let (executor, _tools) = make_executor_with_ppt(
+            Arc::clone(&bridge) as Arc<dyn PptBridge>,
+            false,
+            Some(manager),
+        );
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation_calls = Arc::new(Mutex::new(Vec::new()));
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::clone(&confirmation_calls),
+        });
+        let overlay = Arc::new(MockOverlay::new(true));
+        let mut engine = start_engine_extended(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Ask,
+            None,
+            None,
+            None,
+            None,
+            0,
+            EngineTestExtras {
+                overlay: Some(Arc::clone(&overlay) as Arc<dyn OverlayController>),
+                ..EngineTestExtras::default()
+            },
+        )
+        .await;
+        let mut events_rx = engine.subscribe_events();
+        let server = tokio::spawn(async move {
+            expect_send_text_with_options(&mut cmd_rx).await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_ppt_ask_ok",
+                    "ppt_edit_slide",
+                    r##"{"operations":[{"op":"set_background","color_hex":"#0B0D14"}]}"##,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, _options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_ppt_ask_ok");
+            assert!(trigger);
+            assert_eq!(output["ok"], true);
+            assert_eq!(output["applied_ops"], 1);
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("精修标题"))
+            .await
+            .expect("turn timed out")
+            .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        {
+            let calls = confirmation_calls.lock().expect("confirmation calls");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "ppt_edit_slide");
+            assert!(calls[0].1.contains("ops=1"));
+            assert!(calls[0].1.contains("set_background"));
+        }
+        assert_eq!(bridge.edit_calls(), 1);
+        let events = drain_events(&mut events_rx);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::ConfirmationRequested { tool_name, .. } if tool_name == "ppt_edit_slide"
+        )));
+        assert!(overlay
+            .commands()
+            .iter()
+            .any(|command| matches!(command, OverlayCommand::ShowTargetHighlight { .. })));
+        assert_eq!(engine.state(), dive_core::SessionState::Listening);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    // Ask reject: overlay cleared, no bridge call, TurnEnded -> Listening.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot(
+            "SECRET_DECK",
+            1,
+            "TOP_SECRET",
+        )));
+        let manager = Arc::new(MockWindowManager::with_foreground(
+            "演示文稿 - PowerPoint",
+            "POWERPNT.EXE",
+        ));
+        let (executor, _tools) = make_executor_with_ppt(
+            Arc::clone(&bridge) as Arc<dyn PptBridge>,
+            false,
+            Some(manager),
+        );
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation_calls = Arc::new(Mutex::new(Vec::new()));
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: false,
+            calls: Arc::clone(&confirmation_calls),
+        });
+        let overlay = Arc::new(MockOverlay::new(true));
+        let mut engine = start_engine_extended(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Ask,
+            None,
+            None,
+            None,
+            None,
+            0,
+            EngineTestExtras {
+                overlay: Some(Arc::clone(&overlay) as Arc<dyn OverlayController>),
+                ..EngineTestExtras::default()
+            },
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text_with_options(&mut cmd_rx).await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_ppt_ask_no",
+                    "ppt_edit_slide",
+                    r##"{"operations":[{"op":"delete_shape","shape_name":"Title 1"}]}"##,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            let (call_id, output, trigger, _options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_ppt_ask_no");
+            assert!(
+                !trigger,
+                "rejection ends the turn without triggering another response"
+            );
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["code"], "user_rejected");
+        });
+        tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("拒绝编辑"))
+            .await
+            .expect("turn timed out")
+            .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(confirmation_calls.lock().expect("confirm calls").len(), 1);
+        assert_eq!(bridge.edit_calls(), 0);
+        assert!(overlay
+            .commands()
+            .iter()
+            .any(|command| matches!(command, OverlayCommand::Clear)));
+        assert_eq!(engine.state(), dive_core::SessionState::Listening);
+        engine.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn ppt_edit_slide_dry_run_privacy_guide_and_bridge_error_flow() {
+    // Dry-run: never touches the PowerPoint bridge.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot("Deck", 1, "标题")));
+        let (executor, _tools) =
+            make_executor_with_ppt(Arc::clone(&bridge) as Arc<dyn PptBridge>, true, None);
+        let metrics = Arc::new(MetricsRegistry::new());
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut engine = start_engine_extended(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+            Some(Arc::clone(&metrics)),
+            None,
+            None,
+            None,
+            0,
+            EngineTestExtras::default(),
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut cmd_rx, "演练编辑").await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_ppt_dry",
+                    "ppt_edit_slide",
+                    r##"{"operations":[{"op":"set_background","color_hex":"#0B0D14"},{"op":"add_slide"}]}"##,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_ppt_dry");
+            assert!(trigger);
+            assert!(options.is_none());
+            assert_eq!(output["ok"], true);
+            assert_eq!(output["dry_run"], true);
+            assert_eq!(output["operation_count"], 2);
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("演练编辑"))
+            .await
+            .expect("turn timed out")
+            .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(bridge.edit_calls(), 0);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.tool.tools["ppt_edit_slide"].calls, 1);
+        assert_eq!(snapshot.tool.tools["ppt_edit_slide"].successes, 1);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    // Guide mode: guide_only without bridge call.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot("Deck", 1, "标题")));
+        let (executor, _tools) =
+            make_executor_with_ppt(Arc::clone(&bridge) as Arc<dyn PptBridge>, false, None);
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut engine = start_engine(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Guide,
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut cmd_rx, "引导编辑").await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_ppt_edit_guide",
+                    "ppt_edit_slide",
+                    r##"{"operations":[{"op":"add_slide"}]}"##,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_ppt_edit_guide");
+            assert!(trigger);
+            assert!(options.is_none());
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["guide_only"], true);
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("引导编辑"))
+            .await
+            .expect("turn timed out")
+            .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(bridge.edit_calls(), 0);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    // Privacy window: block before touching the bridge or leaking slide data.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot(
+            "SECRET_DECK",
+            1,
+            "TOP_SECRET",
+        )));
+        let manager = Arc::new(MockWindowManager::with_foreground(
+            "1Password - Vault",
+            "1Password.exe",
+        ));
+        let (executor, _tools) = make_executor_with_ppt(
+            Arc::clone(&bridge) as Arc<dyn PptBridge>,
+            false,
+            Some(manager),
+        );
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let filter = Arc::new(PrivacyFilter::from_patterns(&["(?i)1password"]).expect("filter"));
+        let mut engine = start_engine_extended(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+            None,
+            None,
+            None,
+            None,
+            0,
+            EngineTestExtras {
+                privacy_filter: Some(filter),
+                ..EngineTestExtras::default()
+            },
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut cmd_rx, "隐私编辑").await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_ppt_edit_private",
+                    "ppt_edit_slide",
+                    r##"{"operations":[{"op":"add_slide"}]}"##,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_ppt_edit_private");
+            assert!(trigger);
+            assert!(options.is_none());
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["code"], "privacy_paused");
+            assert!(!output.to_string().contains("SECRET_DECK"));
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("隐私编辑"))
+            .await
+            .expect("turn timed out")
+            .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(bridge.edit_calls(), 0);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    // Bridge errors: structured ppt_error, failure counter triggers thinking on second failure.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot("Deck", 1, "标题")));
+        bridge.set_edit_error(MockPptError::Platform("COM boom".to_owned()));
+        let (executor, _tools) =
+            make_executor_with_ppt(Arc::clone(&bridge) as Arc<dyn PptBridge>, false, None);
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut engine = start_engine(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut cmd_rx, "连续编辑失败").await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_ppt_err_1",
+                    "ppt_edit_slide",
+                    r##"{"operations":[{"op":"add_slide"}]}"##,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_ppt_err_1");
+            assert!(trigger);
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["code"], "ppt_error");
+            assert!(output["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("COM boom")));
+            assert!(
+                options.and_then(|options| options.thinking).is_none(),
+                "first failure must not enable thinking yet"
+            );
+
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_ppt_err_2",
+                    "ppt_edit_slide",
+                    r##"{"operations":[{"op":"delete_shape","shape_name":"Title 1"}]}"##,
+                    Some("resp_2"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_2")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_ppt_err_2");
+            assert!(trigger);
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["code"], "ppt_error");
+            assert_eq!(
+                options
+                    .expect("second failure should enable thinking")
+                    .thinking
+                    .as_deref(),
+                Some("enabled")
+            );
+            send_event(&event_tx, response_done("resp_3")).await;
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.handle_user_text("连续编辑失败"),
+        )
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(bridge.edit_calls(), 2);
+        engine.shutdown().await.expect("shutdown");
+    }
+}
+
+struct SwitchForegroundConfirmation {
+    manager: Arc<MockWindowManager>,
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl ConfirmationHandler for SwitchForegroundConfirmation {
+    fn confirm<'a>(&'a self, tool_name: &'a str, summary: &'a str) -> BoxFuture<'a, bool> {
+        let tool_name = tool_name.to_owned();
+        let summary = summary.to_owned();
+        let calls = Arc::clone(&self.calls);
+        set_mock_foreground_pid(
+            &self.manager,
+            0x900,
+            std::process::id(),
+            "ClawerDive",
+            "clawerdive.exe",
+        );
+        Box::pin(async move {
+            if let Ok(mut calls) = calls.lock() {
+                calls.push((tool_name, summary));
+            }
+            true
+        })
+    }
+}
+
+#[tokio::test]
+async fn ppt_edit_slide_all_ops_failed_returns_error_without_verification_frame() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let initial = sample_ppt_snapshot("Deck", 1, "旧标题");
+    let bridge = Arc::new(MockPptBridge::with_edit_report(
+        initial.clone(),
+        PptEditReport {
+            applied_ops: 0,
+            results: vec![
+                PptEditOpResult {
+                    op: "set_background".to_owned(),
+                    ok: false,
+                    shape_id: None,
+                    message: Some("background failed".to_owned()),
+                },
+                PptEditOpResult {
+                    op: "update_shape".to_owned(),
+                    ok: false,
+                    shape_id: None,
+                    message: Some("shape not found".to_owned()),
+                },
+            ],
+            slide: initial,
+        },
+    ));
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, _tools) = make_executor_with_ppt(
+        Arc::clone(&bridge) as Arc<dyn PptBridge>,
+        false,
+        Some(manager),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let signals = CaptureSignals::default();
+    let (frame_tx, frame_rx) = LatestFrameChannel::new();
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let watcher_tx = frame_tx.clone();
+    let watcher_force = Arc::clone(&force_encode);
+    let frame_watcher = tokio::spawn(async move {
+        loop {
+            if watcher_force.swap(false, Ordering::AcqRel) {
+                watcher_tx.publish_with_tag(test_jpeg_frame(b"TURN_START_FRAME"), 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        Some(frame_rx),
+        Some(Arc::clone(&force_encode)),
+        300,
+        EngineTestExtras {
+            capture_signals: Some(signals),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let server = tokio::spawn(async move {
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) | RealtimeCommand::SetNextRequestOptions(_) => {}
+                RealtimeCommand::SendText { text, .. } => {
+                    assert_eq!(text, "全失败编辑");
+                    break;
+                }
+                other => panic!("unexpected command before SendText: {other:?}"),
+            }
+        }
+        let started = Instant::now();
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_ppt_all_failed",
+                "ppt_edit_slide",
+                r##"{"operations":[
+                    {"op":"set_background","color_hex":"#0B0D14"},
+                    {"op":"update_shape","shape_name":"Missing","text":"x"}
+                ]}"##,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger) = loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) => {}
+                RealtimeCommand::SetNextRequestOptions(_) => {}
+                RealtimeCommand::SendFunctionCallOutput {
+                    output,
+                    trigger_response,
+                } => {
+                    let elapsed = started.elapsed();
+                    assert!(
+                        elapsed < Duration::from_millis(300),
+                        "all-failed edit must not wait for verification frame, elapsed={elapsed:?}"
+                    );
+                    let parsed: Value =
+                        serde_json::from_str(&output.output).expect("function output JSON");
+                    break (output.call_id, parsed, trigger_response);
+                }
+                other => panic!("unexpected command while waiting all-failed output: {other:?}"),
+            }
+        };
+        assert_eq!(call_id, "call_ppt_all_failed");
+        assert!(trigger);
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["partial"], false);
+        assert_eq!(output["applied_ops"], 0);
+        assert_eq!(output["failed_ops"], 2);
+        assert_eq!(output["results"].as_array().map(Vec::len), Some(2));
+        assert_eq!(output["results"][0]["ok"], false);
+        assert_eq!(output["results"][1]["ok"], false);
+        assert_eq!(output["slide"]["shapes"][0]["text"], "旧标题");
+        let hint = output["hint"].as_str().expect("hint");
+        assert!(hint.contains("results"));
+        assert!(hint.contains("slide"));
+        assert!(hint.contains("错误信息"));
+        assert!(hint.contains("修正参数"));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("全失败编辑"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    tokio::time::timeout(Duration::from_secs(2), frame_watcher)
+        .await
+        .expect("frame watcher timed out")
+        .expect("frame watcher panicked");
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.tool.tools["ppt_edit_slide"].calls, 1);
+    assert_eq!(snapshot.tool.tools["ppt_edit_slide"].successes, 0);
+    assert_eq!(snapshot.tool.tools["ppt_edit_slide"].failures, 1);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn ppt_edit_slide_partial_failure_refreshes_frame_and_reports_partial() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let initial = sample_ppt_snapshot("Deck", 1, "旧标题");
+    let mut updated = sample_ppt_snapshot("Deck", 1, "部分成功标题");
+    updated.slide_index = 1;
+    let bridge = Arc::new(MockPptBridge::with_edit_report(
+        initial,
+        PptEditReport {
+            applied_ops: 1,
+            results: vec![
+                PptEditOpResult {
+                    op: "update_shape".to_owned(),
+                    ok: true,
+                    shape_id: Some(2),
+                    message: None,
+                },
+                PptEditOpResult {
+                    op: "add_textbox".to_owned(),
+                    ok: false,
+                    shape_id: None,
+                    message: Some("textbox failed".to_owned()),
+                },
+            ],
+            slide: updated,
+        },
+    ));
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, _tools) = make_executor_with_ppt(
+        Arc::clone(&bridge) as Arc<dyn PptBridge>,
+        false,
+        Some(manager),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let signals = CaptureSignals::default();
+    let (frame_tx, frame_rx) = LatestFrameChannel::new();
+    let force_encode = Arc::new(AtomicBool::new(false));
+    let watcher_signals = signals.clone();
+    let watcher_tx = frame_tx.clone();
+    let watcher_force = Arc::clone(&force_encode);
+    let frame_watcher = tokio::spawn(async move {
+        let mut initial_done = false;
+        let mut edited_done = false;
+        loop {
+            if !initial_done && watcher_force.swap(false, Ordering::AcqRel) {
+                watcher_tx.publish_with_tag(test_jpeg_frame(b"TURN_START_FRAME"), 0);
+                initial_done = true;
+            }
+            if !edited_done {
+                let seq = watcher_signals.action_seq.load(Ordering::Acquire);
+                if seq >= 1 {
+                    watcher_tx.publish_with_tag(test_jpeg_frame(b"PPT_PARTIAL_FRAME"), seq);
+                    edited_done = true;
+                }
+            }
+            if initial_done && edited_done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        Some(Arc::clone(&metrics)),
+        None,
+        Some(frame_rx),
+        Some(Arc::clone(&force_encode)),
+        300,
+        EngineTestExtras {
+            capture_signals: Some(signals),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let server = tokio::spawn(async move {
+        loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) | RealtimeCommand::SetNextRequestOptions(_) => {}
+                RealtimeCommand::SendText { text, .. } => {
+                    assert_eq!(text, "部分失败编辑");
+                    break;
+                }
+                other => panic!("unexpected command before SendText: {other:?}"),
+            }
+        }
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_ppt_partial",
+                "ppt_edit_slide",
+                r##"{"operations":[
+                    {"op":"update_shape","shape_id":2,"text":"部分成功标题"},
+                    {"op":"add_textbox","text":"New","left_pt":10,"top_pt":10,"width_pt":100,"height_pt":40}
+                ]}"##,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let mut edited_frames = 0usize;
+        let (call_id, output, trigger) = loop {
+            match recv_command(&mut cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(bytes) => {
+                    if bytes == b"PPT_PARTIAL_FRAME" {
+                        edited_frames += 1;
+                    }
+                }
+                RealtimeCommand::SetNextRequestOptions(_) => {}
+                RealtimeCommand::SendFunctionCallOutput {
+                    output,
+                    trigger_response,
+                } => {
+                    assert!(
+                        edited_frames >= 1,
+                        "partial failure with applied_ops > 0 must refresh one verification frame"
+                    );
+                    let parsed: Value =
+                        serde_json::from_str(&output.output).expect("function output JSON");
+                    break (output.call_id, parsed, trigger_response);
+                }
+                other => panic!("unexpected command while waiting partial output: {other:?}"),
+            }
+        };
+        assert_eq!(call_id, "call_ppt_partial");
+        assert!(trigger);
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["partial"], true);
+        assert_eq!(output["applied_ops"], 1);
+        assert_eq!(output["failed_ops"], 1);
+        assert_eq!(output["results"].as_array().map(Vec::len), Some(2));
+        assert_eq!(output["results"][0]["ok"], true);
+        assert_eq!(output["results"][1]["ok"], false);
+        assert_eq!(output["results"][1]["message"], "textbox failed");
+        assert_eq!(output["slide"]["shapes"][0]["text"], "部分成功标题");
+        let hint = output["hint"].as_str().expect("hint");
+        assert!(hint.contains("Ctrl+Z"));
+        assert!(hint.contains("ppt_edit_slide"));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("部分失败编辑"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    tokio::time::timeout(Duration::from_secs(2), frame_watcher)
+        .await
+        .expect("frame watcher timed out")
+        .expect("frame watcher panicked");
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.tool.tools["ppt_edit_slide"].calls, 1);
+    assert_eq!(snapshot.tool.tools["ppt_edit_slide"].successes, 0);
+    assert_eq!(snapshot.tool.tools["ppt_edit_slide"].failures, 1);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn ppt_platform_not_running_and_no_active_presentation_maps_to_unavailable() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot("Deck", 1, "标题")));
+    bridge.set_inspect_error(MockPptError::Platform(
+        "PowerPoint is not running or has no active presentation".to_owned(),
+    ));
+    let (executor, _tools) =
+        make_executor_with_ppt(Arc::clone(&bridge) as Arc<dyn PptBridge>, false, None);
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+    )
+    .await;
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "检查未打开").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_ppt_not_running",
+                "ppt_inspect_slide",
+                "{}",
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_ppt_not_running");
+        assert!(trigger);
+        assert!(options.is_none());
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["code"], "ppt_unavailable");
+        assert!(output["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("PowerPoint is not running")));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("检查未打开"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(bridge.inspect_calls(), 1);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn ppt_edit_ask_confirmation_self_process_foreground_keeps_powerpoint_playbook() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot("Deck", 1, "标题")));
+    let manager = Arc::new(MockWindowManager::with_foreground(
+        "演示文稿 - PowerPoint",
+        "POWERPNT.EXE",
+    ));
+    let (executor, _tools) = make_executor_with_ppt(
+        Arc::clone(&bridge) as Arc<dyn PptBridge>,
+        false,
+        Some(Arc::clone(&manager)),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation_calls = Arc::new(Mutex::new(Vec::new()));
+    let confirmation = Arc::new(SwitchForegroundConfirmation {
+        manager: Arc::clone(&manager),
+        calls: Arc::clone(&confirmation_calls),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Ask,
+    )
+    .await;
+    let server = tokio::spawn(async move {
+        let (text, trigger, initial_options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "确认后保持提示词");
+        assert!(trigger);
+        let initial_note = initial_options
+            .and_then(|options| options.observation_note)
+            .unwrap_or_default();
+        assert!(
+            initial_note.contains("[应用操作提示: PowerPoint]"),
+            "initial note={initial_note}"
+        );
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_ppt_self_pid",
+                "ppt_edit_slide",
+                r##"{"operations":[{"op":"set_background","color_hex":"#0B0D14"}]}"##,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_ppt_self_pid");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["partial"], false);
+        assert_eq!(output["applied_ops"], 1);
+        assert_eq!(output["failed_ops"], 0);
+        let options = options.expect("next round options should include PowerPoint playbook");
+        let note = options.observation_note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("[应用操作提示: PowerPoint]"),
+            "self-process foreground must not overwrite POWERPNT playbook, note={note}"
+        );
+        assert!(note.contains("ppt_inspect_slide"));
+        assert!(note.contains("ppt_edit_slide"));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("确认后保持提示词"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(confirmation_calls.lock().expect("calls").len(), 1);
+    assert_eq!(bridge.edit_calls(), 1);
+    let foreground = manager
+        .foreground_window()
+        .expect("foreground")
+        .expect("window");
+    assert_eq!(foreground.pid, std::process::id());
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn ppt_inspect_blocks_when_privacy_flag_set_even_if_own_process_is_foreground() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let bridge = Arc::new(MockPptBridge::new(sample_ppt_snapshot(
+        "SECRET_DECK",
+        1,
+        "TOP_SECRET",
+    )));
+    let manager = Arc::new(MockWindowManager::default());
+    set_mock_foreground_pid(
+        &manager,
+        0x901,
+        std::process::id(),
+        "ClawerDive",
+        "clawerdive.exe",
+    );
+    let (executor, _tools) = make_executor_with_ppt(
+        Arc::clone(&bridge) as Arc<dyn PptBridge>,
+        false,
+        Some(manager),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let signals = CaptureSignals::default();
+    signals.privacy_paused.store(true, Ordering::Release);
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            capture_signals: Some(signals),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "隐私标志检查").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_ppt_privacy_flag",
+                "ppt_inspect_slide",
+                "{}",
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_ppt_privacy_flag");
+        assert!(trigger);
+        assert!(options.is_none());
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["code"], "privacy_paused");
+        assert!(!output.to_string().contains("SECRET_DECK"));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("隐私标志检查"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert_eq!(bridge.inspect_calls(), 0);
     engine.shutdown().await.expect("shutdown");
 }
