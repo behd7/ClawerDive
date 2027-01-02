@@ -727,6 +727,7 @@ impl SessionEngine {
                 thinking: None,
                 disable_tools: true,
                 observation_note: Some(note),
+                extra_images: Vec::new(),
             };
         }
         if self.next_turn_needs_thinking {
@@ -759,6 +760,7 @@ impl SessionEngine {
             } else {
                 Some(note_parts.join("\n"))
             },
+            extra_images: Vec::new(),
         }
     }
 

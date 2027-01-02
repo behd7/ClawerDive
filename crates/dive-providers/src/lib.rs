@@ -19,7 +19,8 @@ pub use openai_compat::{
     OPENAI_COMPAT_EVENT_CHANNEL_CAPACITY,
 };
 pub use realtime::{
-    BoxFuture, FunctionCallOutput, FunctionCallRequest, NextRequestOptions, RealtimeCommand,
-    RealtimeConnection, RealtimeEvent, RealtimeEventStream, RealtimeModality, RealtimeProvider,
-    RealtimeSender, RealtimeSessionConfig, TokenUsage, ToolDefinition, VadMode, WireTraceSink,
+    BoxFuture, ExtraImage, FunctionCallOutput, FunctionCallRequest, NextRequestOptions,
+    RealtimeCommand, RealtimeConnection, RealtimeEvent, RealtimeEventStream, RealtimeModality,
+    RealtimeProvider, RealtimeSender, RealtimeSessionConfig, TokenUsage, ToolDefinition, VadMode,
+    WireTraceSink,
 };

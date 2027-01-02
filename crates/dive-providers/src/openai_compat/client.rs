@@ -24,7 +24,7 @@ use crate::realtime::{
 use super::protocol::{
     assistant_message, build_chat_request, parse_sse_data, sanitize_wire_value,
     strip_reasoning_content, summarize_error_body, tool_message, trim_history_if_needed,
-    user_message, CompletedToolCall, SseAccumulator, SsePayload,
+    user_message, user_message_with_extra_images, CompletedToolCall, SseAccumulator, SsePayload,
 };
 
 /// Bounded capacity of the command channel.
@@ -348,14 +348,30 @@ impl SessionState {
             .as_deref()
             .map(str::trim)
             .filter(|note| !note.is_empty());
+        let has_extra_images = options
+            .extra_images
+            .iter()
+            .any(|image| !image.jpeg_bytes.is_empty());
         if observe_with_screenshot {
             if let Some(jpeg) = self.latest_jpeg.clone() {
                 let observation_text = match note {
                     Some(note) => format!("{OBSERVATION_TEXT}\n\n{note}"),
                     None => OBSERVATION_TEXT.to_owned(),
                 };
-                self.history
-                    .push(user_message(&observation_text, Some(&jpeg)));
+                self.history.push(user_message_with_extra_images(
+                    &observation_text,
+                    Some(&jpeg),
+                    &options.extra_images,
+                ));
+            } else if has_extra_images {
+                // No fresh full screenshot, but extra high-resolution images:
+                // still deliver the transient note (if any) with the extras.
+                let text = note.unwrap_or(OBSERVATION_TEXT);
+                self.history.push(user_message_with_extra_images(
+                    text,
+                    None,
+                    &options.extra_images,
+                ));
             } else if let Some(note) = note {
                 // No fresh screenshot: still deliver the transient note as a
                 // plain text user message so wrap-up guidance reaches the model.
@@ -444,8 +460,11 @@ impl SessionState {
                         text.push_str("\n\n");
                         text.push_str(note);
                     }
-                    self.history
-                        .push(user_message(&text, self.latest_jpeg.as_deref()));
+                    self.history.push(user_message_with_extra_images(
+                        &text,
+                        self.latest_jpeg.as_deref(),
+                        &options.extra_images,
+                    ));
                     self.start_request_with_options(false, options);
                 } else {
                     self.history

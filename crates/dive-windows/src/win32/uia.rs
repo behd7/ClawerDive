@@ -1,33 +1,45 @@
-//! Basic UIA tree snapshot using `IUIAutomationCacheRequest` batching.
+//! Deep desktop-DOM UIA capture with same-process popup penetration and
+//! batched `FindAllBuildCache` traversal.
 //!
-//! COM is initialized for the calling thread; traversal is bounded by an
-//! 80 ms wall-clock budget, depth 16 and at most 150 returned controls.
+//! COM is initialized for the calling thread; traversal is bounded by a wall
+//! clock budget, depth and a hard element cap. `FindAllBuildCache` is the
+//! primary path for each root window and falls back to bounded BFS walking if
+//! the bulk query fails.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
-use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, RPC_E_CHANGED_MODE, VARIANT_BOOL};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    TreeScope_Element, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-    UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-    UIA_NamePropertyId,
+    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
+    IUIAutomationElement, IUIAutomationTreeWalker, TreeScope, TreeScope_Element, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_NamePropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible,
+};
 
 use crate::coords::MonitorRect;
 use crate::error::WindowsError;
 use crate::uia::{
-    uia_control_type_name, UiaCollector, UiaControlSnapshot, UiaProvider, UiaTreeSnapshot,
-    UIA_MAX_DEPTH, UIA_TIMEOUT_MS,
+    control_matches_query, is_interactive_control_type_name, is_valid_control_snapshot,
+    rects_intersect, uia_control_type_name, UiaControlSnapshot, UiaInspectResult, UiaProvider,
+    UiaQueryOptions, UiaTreeSnapshot, UIA_DEEP_MAX_ELEMENTS, UIA_DEEP_TIMEOUT_MS, UIA_MAX_DEPTH,
+    UIA_MAX_ELEMENTS, UIA_TIMEOUT_MS,
 };
 
 /// Safety cap on queued (not yet visited) elements to avoid unbounded BFS
 /// queues for windows with thousands of children.
 const UIA_MAX_PENDING_ELEMENTS: usize = 600;
+/// Maximum number of visible same-process popup/menu/dialog windows scanned.
+const POPUP_WINDOW_LIMIT: usize = 6;
 
 struct ComInit {
     should_uninitialize: bool,
@@ -65,16 +77,15 @@ fn map_uia_error(operation: &str, error: windows::core::Error) -> WindowsError {
     WindowsError::Platform(format!("UIA {operation} failed: {error}"))
 }
 
-fn elapsed_exceeded(start: Instant) -> bool {
-    // Stop a few milliseconds before the hard 80 ms budget so the final COM
-    // call and bookkeeping still finish within the limit on a busy system.
-    const SAFETY_MARGIN_MS: u64 = 8;
-    let budget_ms = UIA_TIMEOUT_MS.saturating_sub(SAFETY_MARGIN_MS);
-    start.elapsed().as_millis() >= u128::from(budget_ms)
+fn elapsed_exceeded(start: Instant, budget_ms: u64) -> bool {
+    let safety_margin_ms = if budget_ms >= 200 { 12 } else { 8 };
+    let effective = budget_ms.saturating_sub(safety_margin_ms);
+    start.elapsed().as_millis() >= u128::from(effective)
 }
 
 fn build_cache_request(
     automation: &IUIAutomation,
+    scope: TreeScope,
 ) -> Result<IUIAutomationCacheRequest, WindowsError> {
     let cache = unsafe { automation.CreateCacheRequest() }
         .map_err(|error| map_uia_error("CreateCacheRequest", error))?;
@@ -89,9 +100,31 @@ fn build_cache_request(
         unsafe { cache.AddProperty(property) }
             .map_err(|error| map_uia_error("CacheRequest::AddProperty", error))?;
     }
-    unsafe { cache.SetTreeScope(TreeScope_Element) }
+    unsafe { cache.SetTreeScope(scope) }
         .map_err(|error| map_uia_error("CacheRequest::SetTreeScope", error))?;
     Ok(cache)
+}
+
+fn visible_elements_condition(automation: &IUIAutomation) -> Option<IUIAutomationCondition> {
+    let value = VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_BOOL,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: VARIANT_0_0_0 {
+                    boolVal: VARIANT_BOOL(0),
+                },
+            }),
+        },
+    };
+    if let Ok(condition) =
+        unsafe { automation.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &value) }
+    {
+        return Some(condition);
+    }
+    unsafe { automation.CreateTrueCondition() }.ok()
 }
 
 fn read_cached_snapshot(element: &IUIAutomationElement) -> Option<UiaControlSnapshot> {
@@ -137,8 +170,305 @@ fn read_cached_snapshot(element: &IUIAutomationElement) -> Option<UiaControlSnap
     })
 }
 
-/// Capture a bounded cached UIA snapshot of the current foreground window.
-pub fn capture_foreground_ui_tree(limit: usize) -> Result<UiaTreeSnapshot, WindowsError> {
+struct PopupEnumContext {
+    pid: u32,
+    foreground: isize,
+    results: Vec<HWND>,
+}
+
+unsafe extern "system" fn popup_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if hwnd.0.is_null() || lparam.0 == 0 {
+        return BOOL(1);
+    }
+    let context = unsafe { &mut *(lparam.0 as *mut PopupEnumContext) };
+    if context.results.len() >= POPUP_WINDOW_LIMIT {
+        return BOOL(0);
+    }
+    if hwnd.0 as isize == context.foreground {
+        return BOOL(1);
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid != context.pid || pid == 0 {
+        return BOOL(1);
+    }
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
+        || rect.right <= rect.left
+        || rect.bottom <= rect.top
+    {
+        return BOOL(1);
+    }
+    context.results.push(hwnd);
+    if context.results.len() >= POPUP_WINDOW_LIMIT {
+        BOOL(0)
+    } else {
+        BOOL(1)
+    }
+}
+
+/// Collect visible, non-minimized same-process top-level popup/menu/dialog
+/// windows in EnumWindows Z-order (front-most first), excluding the foreground
+/// window itself and capped at six windows.
+fn enumerate_same_process_popups(foreground: HWND) -> Vec<HWND> {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(foreground, Some(&mut pid));
+    }
+    if pid == 0 {
+        return Vec::new();
+    }
+    let mut context = PopupEnumContext {
+        pid,
+        foreground: foreground.0 as isize,
+        results: Vec::new(),
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(popup_enum_proc),
+            LPARAM(&mut context as *mut PopupEnumContext as isize),
+        )
+    };
+    context.results
+}
+
+#[derive(Debug)]
+struct ScanCandidate {
+    root_order: usize,
+    category: u8,
+    sequence: usize,
+    snapshot: UiaControlSnapshot,
+}
+
+struct ScanState {
+    limit: usize,
+    region: Option<MonitorRect>,
+    query: Option<String>,
+    filters_active: bool,
+    candidates: Vec<ScanCandidate>,
+    seen: HashSet<(i32, i32, u32, u32, String, String)>,
+    sequence: usize,
+    visited_nodes: usize,
+    truncated: bool,
+    timed_out: bool,
+    start: Instant,
+    budget_ms: u64,
+}
+
+impl ScanState {
+    fn new(options: &UiaQueryOptions, start: Instant, budget_ms: u64, limit: usize) -> Self {
+        let query = options
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        Self {
+            limit: limit.clamp(1, UIA_DEEP_MAX_ELEMENTS),
+            region: options.region,
+            filters_active: options.region.is_some() || query.is_some(),
+            query,
+            candidates: Vec::new(),
+            seen: HashSet::new(),
+            sequence: 0,
+            visited_nodes: 0,
+            truncated: false,
+            timed_out: false,
+            start,
+            budget_ms,
+        }
+    }
+
+    fn timed_out_now(&self) -> bool {
+        elapsed_exceeded(self.start, self.budget_ms)
+    }
+
+    fn is_done(&self) -> bool {
+        self.timed_out || (!self.filters_active && self.candidates.len() >= self.limit)
+    }
+
+    fn offer(&mut self, snapshot: UiaControlSnapshot, root_order: usize) {
+        if !is_valid_control_snapshot(&snapshot) {
+            return;
+        }
+        if let Some(region) = self.region {
+            if !rects_intersect(snapshot.bounds, region) {
+                return;
+            }
+        }
+        if let Some(query) = self.query.as_deref() {
+            if !control_matches_query(&snapshot, query) {
+                return;
+            }
+        }
+        let dedup_key = (
+            snapshot.bounds.origin_x,
+            snapshot.bounds.origin_y,
+            snapshot.bounds.width,
+            snapshot.bounds.height,
+            snapshot.name.clone(),
+            snapshot.control_type.clone(),
+        );
+        if !self.seen.insert(dedup_key) {
+            return;
+        }
+        let category = if is_interactive_control_type_name(&snapshot.control_type) {
+            0
+        } else if matches!(snapshot.control_type.as_str(), "Pane" | "Window" | "Text")
+            && !snapshot.name.trim().is_empty()
+        {
+            1
+        } else {
+            2
+        };
+        self.sequence = self.sequence.saturating_add(1);
+        let candidate = ScanCandidate {
+            root_order,
+            category,
+            sequence: self.sequence,
+            snapshot,
+        };
+        if self.candidates.len() < self.limit {
+            self.candidates.push(candidate);
+            if !self.filters_active && self.candidates.len() >= self.limit {
+                self.truncated = true;
+            }
+            return;
+        }
+        self.truncated = true;
+        if !self.filters_active {
+            return;
+        }
+        // When filtering, reserve capacity for interactive controls and named
+        // panels/titles even if generic containers appeared earlier.
+        if let Some((worst_index, _)) = self
+            .candidates
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, existing)| (existing.root_order, existing.category, existing.sequence))
+        {
+            let worst = &self.candidates[worst_index];
+            if (candidate.root_order, candidate.category) < (worst.root_order, worst.category) {
+                self.candidates[worst_index] = candidate;
+            }
+        }
+    }
+
+    fn finish(mut self) -> (Vec<UiaControlSnapshot>, usize, bool, bool) {
+        self.candidates.sort_by_key(|candidate| {
+            (candidate.root_order, candidate.category, candidate.sequence)
+        });
+        let controls = self
+            .candidates
+            .into_iter()
+            .take(self.limit)
+            .map(|candidate| candidate.snapshot)
+            .collect();
+        (controls, self.visited_nodes, self.truncated, self.timed_out)
+    }
+}
+
+fn collect_root_bulk(
+    root: &IUIAutomationElement,
+    bulk_cache: &IUIAutomationCacheRequest,
+    condition: &IUIAutomationCondition,
+    root_order: usize,
+    scan: &mut ScanState,
+) -> windows::core::Result<()> {
+    let array = unsafe { root.FindAllBuildCache(TreeScope_Subtree, condition, bulk_cache) }?;
+    let length = unsafe { array.Length() }?;
+    let count = usize::try_from(length.max(0)).unwrap_or(0);
+    for index in 0..count {
+        if scan.timed_out_now() {
+            scan.timed_out = true;
+            break;
+        }
+        let element = match i32::try_from(index)
+            .map_err(|_| ())
+            .and_then(|index| unsafe { array.GetElement(index) }.map_err(|_| ()))
+        {
+            Ok(element) => element,
+            Err(_) => continue,
+        };
+        scan.visited_nodes = scan.visited_nodes.saturating_add(1);
+        if let Some(snapshot) = read_cached_snapshot(&element) {
+            scan.offer(snapshot, root_order);
+        }
+        if scan.is_done() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn collect_root_bfs(
+    root: IUIAutomationElement,
+    walker: &IUIAutomationTreeWalker,
+    cache: &IUIAutomationCacheRequest,
+    root_order: usize,
+    scan: &mut ScanState,
+) {
+    let mut queue: VecDeque<(IUIAutomationElement, u32)> = VecDeque::new();
+    queue.push_back((root, 0));
+    let mut depth_limited = false;
+    let mut queue_limited = false;
+
+    while let Some((element, depth)) = queue.pop_front() {
+        if scan.timed_out_now() {
+            scan.timed_out = true;
+            break;
+        }
+        scan.visited_nodes = scan.visited_nodes.saturating_add(1);
+        if let Some(snapshot) = read_cached_snapshot(&element) {
+            scan.offer(snapshot, root_order);
+        }
+        if scan.is_done() {
+            break;
+        }
+        if scan.timed_out_now() {
+            scan.timed_out = true;
+            break;
+        }
+        if depth >= UIA_MAX_DEPTH as u32 {
+            depth_limited = true;
+            continue;
+        }
+        let mut next_child = unsafe { walker.GetFirstChildElementBuildCache(&element, cache) };
+        loop {
+            let child = match next_child {
+                Ok(child) => child,
+                Err(_) => break,
+            };
+            if scan.timed_out_now() {
+                scan.timed_out = true;
+                break;
+            }
+            if queue.len() >= UIA_MAX_PENDING_ELEMENTS {
+                queue_limited = true;
+                break;
+            }
+            let sibling = unsafe { walker.GetNextSiblingElementBuildCache(&child, cache) };
+            queue.push_back((child, depth.saturating_add(1)));
+            next_child = sibling;
+        }
+        if scan.timed_out {
+            break;
+        }
+    }
+    if depth_limited || queue_limited {
+        scan.truncated = true;
+    }
+}
+
+fn capture_foreground_with_options(
+    options: &UiaQueryOptions,
+    budget_ms: u64,
+) -> Result<UiaInspectResult, WindowsError> {
     let start = Instant::now();
     let _com = ComInit::new()?;
 
@@ -152,79 +482,89 @@ pub fn capture_foreground_ui_tree(limit: usize) -> Result<UiaTreeSnapshot, Windo
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
             .map_err(|error| map_uia_error("CoCreateInstance(CUIAutomation)", error))?;
-    let cache = build_cache_request(&automation)?;
+    let element_cache = build_cache_request(&automation, TreeScope_Element)?;
+    let bulk_cache = build_cache_request(&automation, TreeScope_Subtree)?;
     let walker = unsafe { automation.ControlViewWalker() }
         .map_err(|error| map_uia_error("ControlViewWalker", error))?;
+    let condition = visible_elements_condition(&automation);
 
-    let root = unsafe { automation.ElementFromHandleBuildCache(hwnd, &cache) }
-        .map_err(|error| map_uia_error("ElementFromHandleBuildCache", error))?;
+    let popups = if options.include_same_process_popups {
+        enumerate_same_process_popups(hwnd)
+    } else {
+        Vec::new()
+    };
+    let popup_window_count = popups.len();
+    let limit = options.limit.clamp(1, UIA_DEEP_MAX_ELEMENTS);
+    let mut scan = ScanState::new(options, start, budget_ms, limit);
 
-    let mut collector = UiaCollector::new(limit);
-    let mut queue: VecDeque<(IUIAutomationElement, u32)> = VecDeque::new();
-    queue.push_back((root, 0));
+    let mut roots: Vec<(HWND, bool)> = popups.into_iter().map(|popup| (popup, false)).collect();
+    roots.push((hwnd, true));
 
-    let mut visited_nodes = 0usize;
-    let mut timed_out = false;
-    let mut depth_limited = false;
-    let mut queue_limited = false;
-    let mut limit_reached = false;
-
-    while let Some((element, depth)) = queue.pop_front() {
-        if elapsed_exceeded(start) {
-            timed_out = true;
+    for (root_order, (window_hwnd, is_main)) in roots.into_iter().enumerate() {
+        if scan.timed_out_now() {
+            scan.timed_out = true;
             break;
         }
-        visited_nodes = visited_nodes.saturating_add(1);
-
-        if let Some(snapshot) = read_cached_snapshot(&element) {
-            collector.offer(snapshot);
-        }
-        if collector.is_full() {
-            limit_reached = true;
+        if scan.is_done() {
             break;
         }
-        if elapsed_exceeded(start) {
-            timed_out = true;
-            break;
-        }
-
-        if depth >= UIA_MAX_DEPTH as u32 {
-            depth_limited = true;
-            continue;
-        }
-
-        let mut next_child = unsafe { walker.GetFirstChildElementBuildCache(&element, &cache) };
-        loop {
-            let child = match next_child {
-                Ok(child) => child,
-                Err(_) => break,
+        let root =
+            match unsafe { automation.ElementFromHandleBuildCache(window_hwnd, &element_cache) } {
+                Ok(root) => root,
+                Err(error) => {
+                    if is_main {
+                        return Err(map_uia_error("ElementFromHandleBuildCache", error));
+                    }
+                    continue;
+                }
             };
-            if elapsed_exceeded(start) {
-                timed_out = true;
-                break;
+        let mut bulk_succeeded = false;
+        if let Some(condition) = condition.as_ref() {
+            if collect_root_bulk(&root, &bulk_cache, condition, root_order, &mut scan).is_ok() {
+                bulk_succeeded = true;
             }
-            if queue.len() >= UIA_MAX_PENDING_ELEMENTS {
-                queue_limited = true;
-                break;
-            }
-            let sibling = unsafe { walker.GetNextSiblingElementBuildCache(&child, &cache) };
-            queue.push_back((child, depth.saturating_add(1)));
-            next_child = sibling;
         }
-        if timed_out {
-            break;
+        if !bulk_succeeded {
+            collect_root_bfs(root, &walker, &element_cache, root_order, &mut scan);
         }
     }
 
-    let truncated =
-        collector.truncated() || timed_out || depth_limited || queue_limited || limit_reached;
-    Ok(UiaTreeSnapshot {
-        controls: collector.into_controls(),
+    let focused = if options.include_focused {
+        match unsafe { automation.GetFocusedElementBuildCache(&element_cache) } {
+            Ok(element) => read_cached_snapshot(&element),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let (controls, visited_nodes, truncated, timed_out) = scan.finish();
+    let tree = UiaTreeSnapshot {
+        controls,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         visited_nodes,
         truncated,
         timed_out,
+    };
+    Ok(UiaInspectResult {
+        tree,
+        focused,
+        popup_window_count,
     })
+}
+
+/// Capture a bounded cached UIA snapshot of the current foreground window.
+/// The fast path still scans visible same-process popups first and uses the
+/// batched `FindAllBuildCache` walker, but enforces the 80 ms fast budget.
+pub fn capture_foreground_ui_tree(limit: usize) -> Result<UiaTreeSnapshot, WindowsError> {
+    let options = UiaQueryOptions {
+        limit: limit.clamp(1, UIA_MAX_ELEMENTS),
+        region: None,
+        query: None,
+        include_same_process_popups: true,
+        include_focused: false,
+    };
+    capture_foreground_with_options(&options, UIA_TIMEOUT_MS).map(|result| result.tree)
 }
 
 /// Windows UI Automation provider backed by `IUIAutomationCacheRequest`.
@@ -234,5 +574,47 @@ pub struct Win32UiaProvider;
 impl UiaProvider for Win32UiaProvider {
     fn foreground_tree(&self, limit: usize) -> Result<UiaTreeSnapshot, WindowsError> {
         capture_foreground_ui_tree(limit)
+    }
+
+    fn inspect_with_options(
+        &self,
+        options: &UiaQueryOptions,
+    ) -> Result<UiaInspectResult, WindowsError> {
+        let clamped = UiaQueryOptions {
+            limit: options.limit.clamp(1, UIA_DEEP_MAX_ELEMENTS),
+            region: options.region,
+            query: options.query.clone(),
+            include_same_process_popups: options.include_same_process_popups,
+            include_focused: options.include_focused,
+        };
+        capture_foreground_with_options(&clamped, UIA_DEEP_TIMEOUT_MS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win32_uia_deep_inspect_smoke_is_readonly_and_bounded() {
+        let provider = Win32UiaProvider;
+        let started = Instant::now();
+        let result = provider
+            .inspect_with_options(&UiaQueryOptions::default())
+            .expect("deep UIA inspect should succeed on the interactive desktop");
+        assert!(
+            started.elapsed().as_millis() < 1500,
+            "deep UIA inspect took too long: {}ms",
+            started.elapsed().as_millis()
+        );
+        assert!(result.tree.elapsed_ms >= 0.0);
+        assert!(result.tree.controls.len() <= UIA_DEEP_MAX_ELEMENTS);
+        assert!(result.popup_window_count <= POPUP_WINDOW_LIMIT);
+        let _ = result.focused;
+
+        let fast = provider
+            .foreground_tree(150)
+            .expect("fast foreground tree works");
+        assert!(fast.controls.len() <= UIA_MAX_ELEMENTS);
     }
 }

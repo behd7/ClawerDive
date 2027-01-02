@@ -6,8 +6,8 @@ use dive_core::config::{RealtimeProviderConfig, VadMode};
 use dive_core::secret::SecretString;
 use dive_providers::openai_compat::OpenAiCompatVlmProvider;
 use dive_providers::realtime::{
-    FunctionCallOutput, NextRequestOptions, RealtimeEvent, RealtimeModality, RealtimeProvider,
-    RealtimeSender, RealtimeSessionConfig, TokenUsage, ToolDefinition,
+    ExtraImage, FunctionCallOutput, NextRequestOptions, RealtimeEvent, RealtimeModality,
+    RealtimeProvider, RealtimeSender, RealtimeSessionConfig, TokenUsage, ToolDefinition,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -493,6 +493,7 @@ async fn next_request_options_one_shot_overrides_notes_and_cancel() {
             thinking: Some("enabled".to_owned()),
             disable_tools: true,
             observation_note: Some("任务板：步骤 1/3".to_owned()),
+            extra_images: Vec::new(),
         })
         .await
         .expect("set options");
@@ -532,6 +533,7 @@ async fn next_request_options_one_shot_overrides_notes_and_cancel() {
             thinking: Some("enabled".to_owned()),
             disable_tools: true,
             observation_note: Some("不应出现".to_owned()),
+            extra_images: Vec::new(),
         })
         .await
         .expect("set options");
@@ -554,6 +556,7 @@ async fn next_request_options_one_shot_overrides_notes_and_cancel() {
             thinking: Some("enabled".to_owned()),
             disable_tools: false,
             observation_note: Some("任务板：最后一轮".to_owned()),
+            extra_images: Vec::new(),
         })
         .await
         .expect("set options");
@@ -625,6 +628,7 @@ async fn observation_note_without_screenshot_and_reasoning_content_lifecycle() {
             thinking: None,
             disable_tools: false,
             observation_note: Some("收尾提示：请直接回答，不要再调用工具".to_owned()),
+            extra_images: Vec::new(),
         })
         .await
         .expect("set options");
@@ -720,6 +724,7 @@ async fn observation_note_is_appended_to_screenshot_observation_message() {
             thinking: None,
             disable_tools: false,
             observation_note: Some("任务板：剩余 2 步".to_owned()),
+            extra_images: Vec::new(),
         })
         .await
         .expect("set options");
@@ -748,6 +753,234 @@ async fn observation_note_is_appended_to_screenshot_observation_message() {
         .as_str()
         .expect("image url")
         .starts_with("data:image/jpeg;base64,"));
+    collect_until_response_done(&mut events).await;
+    let _ = sender.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extra_images_send_once_compress_in_history_and_redact_wire() {
+    let (port, mut requests) = spawn_scripted_server(vec![
+        text_sse(&["一"]),
+        text_sse(&["二"]),
+        text_sse(&["三"]),
+    ])
+    .await;
+    let wire_events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let wire_capture = Arc::clone(&wire_events);
+    let provider = provider_for(port).with_wire_sink(Arc::new(move |direction, value| {
+        if let Ok(mut guard) = wire_capture.lock() {
+            guard.push((direction.to_owned(), value.clone()));
+        }
+    }));
+    let connection = provider
+        .connect(single_tool_session())
+        .await
+        .expect("connect");
+    let (sender, mut events): (RealtimeSender, _) = connection.split();
+    let main_jpeg = vec![0xFF, 0xD8, 0x11, 0x22, 0x33, 0xFF, 0xD9];
+    let zoom_jpeg = vec![0xFF, 0xD8, 0x44, 0x55, 0x66, 0x77, 0xFF, 0xD9];
+    sender
+        .send_image_jpeg(main_jpeg.clone())
+        .await
+        .expect("send main image");
+
+    // One-shot options with one usable extra image and one empty entry.
+    sender
+        .set_next_request_options(NextRequestOptions {
+            thinking: None,
+            disable_tools: false,
+            observation_note: Some("请看局部放大图".to_owned()),
+            extra_images: vec![
+                ExtraImage {
+                    caption: "SoM 局部放大：色块 1".to_owned(),
+                    jpeg_bytes: zoom_jpeg.clone(),
+                },
+                ExtraImage {
+                    caption: "空图应跳过".to_owned(),
+                    jpeg_bytes: Vec::new(),
+                },
+            ],
+        })
+        .await
+        .expect("set options");
+    sender.send_text("看这里", true).await.expect("send text");
+    let request1 = next_request(&mut requests).await;
+    let body1: Value = serde_json::from_str(&request1.body).expect("request1 json");
+    let messages1 = body1["messages"].as_array().expect("messages1");
+    assert_eq!(messages1[0]["role"], "system");
+    let last1 = messages1.last().expect("last1");
+    assert_eq!(last1["role"], "user");
+    let parts1 = last1["content"].as_array().expect("request1 parts");
+    assert_eq!(
+        parts1.len(),
+        4,
+        "main text + main image + caption + zoom image"
+    );
+    let main_text = parts1[0]["text"].as_str().expect("main text");
+    assert!(main_text.contains("看这里"));
+    assert!(main_text.contains("请看局部放大图"));
+    let primary_url = parts1[1]["image_url"]["url"].as_str().expect("primary url");
+    let zoom_url = parts1[3]["image_url"]["url"].as_str().expect("zoom url");
+    assert!(primary_url.starts_with("data:image/jpeg;base64,"));
+    assert!(zoom_url.starts_with("data:image/jpeg;base64,"));
+    assert_ne!(primary_url, zoom_url);
+    assert_eq!(parts1[2]["type"], "text");
+    assert!(parts1[2]["text"]
+        .as_str()
+        .expect("caption")
+        .contains("SoM 局部放大：色块 1"));
+    assert!(!body1.to_string().contains("空图应跳过"));
+    collect_until_response_done(&mut events).await;
+
+    // Next turn: extras are one-shot (no caption/stale note), only the main
+    // image remains; the previous turn's main + zoom images are compressed out.
+    sender.send_text("下一轮", true).await.expect("send next");
+    let request2 = next_request(&mut requests).await;
+    let body2: Value = serde_json::from_str(&request2.body).expect("request2 json");
+    let messages2 = body2["messages"].as_array().expect("messages2");
+    let last2 = messages2.last().expect("last2");
+    let parts2 = last2["content"].as_array().expect("request2 parts");
+    assert_eq!(
+        parts2.len(),
+        2,
+        "only annotated text + main screenshot remain"
+    );
+    let text2 = parts2[0]["text"].as_str().expect("text2");
+    assert!(text2.starts_with("下一轮"));
+    assert!(!text2.contains("请看局部放大图"));
+    assert_eq!(
+        body2.to_string().matches("data:image/jpeg;base64,").count(),
+        1
+    );
+    let previous_user = messages2
+        .iter()
+        .find(|message| message["role"] == "user")
+        .expect("previous user message");
+    let previous_json = previous_user.to_string();
+    assert!(!previous_json.contains("data:image/jpeg"));
+    assert_eq!(
+        previous_json
+            .matches("[previous screenshot omitted]")
+            .count(),
+        2,
+        "both the old main image and old zoom image are omitted"
+    );
+    assert!(previous_json.contains("SoM 局部放大：色块 1"));
+    collect_until_response_done(&mut events).await;
+    let _ = sender.close().await;
+
+    // Wire trace: every data:image URL (main + extras, all requests) is redacted.
+    let entries = wire_events.lock().expect("wire events lock");
+    assert!(!entries.is_empty());
+    let mut redacted_count = 0usize;
+    for (_, value) in entries.iter() {
+        let text = value.to_string();
+        assert!(!text.contains("data:image"), "raw data URL leaked: {text}");
+        assert!(!text.contains("base64,"), "raw base64 leaked: {text}");
+        redacted_count += text.matches("[REDACTED_MEDIA:").count();
+    }
+    assert!(
+        redacted_count >= 3,
+        "expected redacted media markers for request1 (2) and request2 (1), got {redacted_count}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extra_images_attach_to_tool_observation_and_restore_next_turn() {
+    let (port, mut requests) = spawn_scripted_server(vec![
+        sse_body(&[json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_z","function":{"name":"desktop_click","arguments":"{\"x\":1}"}}]}}]})]),
+        text_sse(&["好"]),
+        text_sse(&["结束"]),
+    ])
+    .await;
+    let provider = provider_for(port);
+    let connection = provider
+        .connect(single_tool_session())
+        .await
+        .expect("connect");
+    let (sender, mut events): (RealtimeSender, _) = connection.split();
+    sender
+        .send_image_jpeg(vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9])
+        .await
+        .expect("send main image");
+    sender.send_text("点击", true).await.expect("send text");
+    let _request1 = next_request(&mut requests).await;
+    let (_d1, calls1, _t1, _id1, _u1) = collect_until_response_done(&mut events).await;
+    assert_eq!(calls1.len(), 1);
+
+    sender
+        .set_next_request_options(NextRequestOptions {
+            thinking: None,
+            disable_tools: false,
+            observation_note: Some("局部放大见附图".to_owned()),
+            extra_images: vec![ExtraImage {
+                caption: "放大图 A".to_owned(),
+                jpeg_bytes: vec![0xFF, 0xD8, 0xCC, 0xDD, 0xFF, 0xD9],
+            }],
+        })
+        .await
+        .expect("set options");
+    sender
+        .send_function_call_output(
+            FunctionCallOutput {
+                call_id: "call_z".to_owned(),
+                output: "{\"ok\":true}".to_owned(),
+            },
+            true,
+        )
+        .await
+        .expect("send output");
+    let request2 = next_request(&mut requests).await;
+    let body2: Value = serde_json::from_str(&request2.body).expect("request2 json");
+    let messages2 = body2["messages"].as_array().expect("messages2");
+    assert_eq!(messages2[0]["role"], "system");
+    assert_eq!(messages2[0]["content"], "You are a test desktop assistant.");
+    let last2 = messages2.last().expect("last2");
+    assert_eq!(last2["role"], "user");
+    let parts2 = last2["content"].as_array().expect("observation parts");
+    assert_eq!(
+        parts2.len(),
+        4,
+        "observation text + main image + extra caption + extra image"
+    );
+    let observation_text = parts2[0]["text"].as_str().expect("observation text");
+    assert!(observation_text.contains("这是操作后的最新屏幕截图"));
+    assert!(observation_text.contains("局部放大见附图"));
+    assert!(parts2[1]["image_url"]["url"]
+        .as_str()
+        .expect("main url")
+        .starts_with("data:image/jpeg;base64,"));
+    assert_eq!(parts2[2]["type"], "text");
+    assert!(parts2[2]["text"]
+        .as_str()
+        .expect("caption")
+        .contains("放大图 A"));
+    assert!(parts2[3]["image_url"]["url"]
+        .as_str()
+        .expect("zoom url")
+        .starts_with("data:image/jpeg;base64,"));
+    assert_eq!(
+        body2.to_string().matches("data:image/jpeg;base64,").count(),
+        2
+    );
+    collect_until_response_done(&mut events).await;
+
+    // Following user turn drops the one-shot extras again.
+    sender.send_text("结束", true).await.expect("send end");
+    let request3 = next_request(&mut requests).await;
+    let body3: Value = serde_json::from_str(&request3.body).expect("request3 json");
+    let messages3 = body3["messages"].as_array().expect("messages3");
+    let parts3 = messages3.last().expect("last3")["content"]
+        .as_array()
+        .expect("parts3");
+    assert_eq!(parts3.len(), 2);
+    assert!(!parts3.iter().any(|part| part["text"]
+        .as_str()
+        .is_some_and(|text| text.contains("放大图 A"))));
+    assert_eq!(
+        body3.to_string().matches("data:image/jpeg;base64,").count(),
+        1
+    );
     collect_until_response_done(&mut events).await;
     let _ = sender.close().await;
 }

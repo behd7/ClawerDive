@@ -46,9 +46,10 @@ pub use overlay::{
     RIPPLE_START_RADIUS,
 };
 pub use uia::{
-    is_interactive_control_type_name, is_valid_control_snapshot, uia_control_type_name,
-    UiaCollector, UiaControlSnapshot, UiaProvider, UiaTreeSnapshot, UIA_MAX_DEPTH,
-    UIA_MAX_ELEMENTS, UIA_TIMEOUT_MS,
+    control_matches_query, filter_tree_snapshot, is_interactive_control_type_name,
+    is_valid_control_snapshot, rects_intersect, uia_control_type_name, UiaCollector,
+    UiaControlSnapshot, UiaInspectResult, UiaProvider, UiaQueryOptions, UiaTreeSnapshot,
+    UIA_DEEP_MAX_ELEMENTS, UIA_DEEP_TIMEOUT_MS, UIA_MAX_DEPTH, UIA_MAX_ELEMENTS, UIA_TIMEOUT_MS,
 };
 pub use uia_matcher::{
     match_uia_control, normalize_uia_label, rank_uia_controls, UiaMatchKind, UiaMatchResult,

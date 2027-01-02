@@ -12,6 +12,7 @@ pub mod stream;
 pub mod types;
 #[cfg(target_os = "windows")]
 pub mod windows_backend;
+pub mod zoom;
 
 pub use diff::{
     compute_frame_diff, FrameDiffConfig, FrameDiffResult, FrameThumbnail, THUMBNAIL_HEIGHT,
@@ -26,3 +27,6 @@ pub use stream::{HighResFrameCache, LatestFrameChannel, LatestFrameReceiver, Lat
 pub use types::{CapturedFrame, FrameFormat, FrameSource, MonitorBounds};
 #[cfg(target_os = "windows")]
 pub use windows_backend::{BackendSelection, CaptureBackendKind, WindowsFrameSource};
+pub use zoom::{
+    crop_and_annotate_region, SomMark, ZoomEncodeOptions, ZoomedRegionFrame, MIN_ZOOM_CROP_SIDE,
+};

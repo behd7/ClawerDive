@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
-use crate::realtime::{TokenUsage, ToolDefinition};
+use crate::realtime::{ExtraImage, TokenUsage, ToolDefinition};
 
 /// Hysteresis watermark: trigger one block trim only above 200 messages.
 pub(crate) const HISTORY_HIGH_WATERMARK: usize = 200;
@@ -452,23 +452,78 @@ pub(crate) fn build_chat_request(
 }
 
 pub(crate) fn user_message(text: &str, jpeg: Option<&[u8]>) -> Value {
-    let Some(bytes) = jpeg else {
-        return json!({"role": "user", "content": text});
+    user_message_with_extra_images(text, jpeg, &[])
+}
+
+/// Build a user/observation message with an optional primary screenshot and
+/// additional high-resolution images (for example zoomed region crops).
+///
+/// Order of content parts when images are present:
+/// 1. main annotated text (with `[当前截图尺寸: ...]` when the primary JPEG
+///    carries readable dimensions);
+/// 2. primary `image_url` part (when `primary_jpeg` is set);
+/// 3. for each non-empty extra image: a caption text part (caption plus
+///    `[局部图尺寸: ...]` when dimensions are readable) followed by its
+///    `image_url` part.
+///
+/// Empty `jpeg_bytes` entries are skipped safely. Without any usable image
+/// this returns the legacy plain string content message.
+pub(crate) fn user_message_with_extra_images(
+    text: &str,
+    primary_jpeg: Option<&[u8]>,
+    extra_images: &[ExtraImage],
+) -> Value {
+    let usable_extras: Vec<&ExtraImage> = extra_images
+        .iter()
+        .filter(|image| !image.jpeg_bytes.is_empty())
+        .collect();
+    let Some(primary) = primary_jpeg else {
+        if usable_extras.is_empty() {
+            return json!({"role": "user", "content": text});
+        }
+        let mut parts = Vec::with_capacity(1 + usable_extras.len() * 2);
+        parts.push(json!({"type": "text", "text": text}));
+        for image in usable_extras {
+            parts.push(extra_image_caption_part(image));
+            parts.push(extra_image_url_part(&image.jpeg_bytes));
+        }
+        return json!({"role": "user", "content": parts});
     };
     let mut annotated = text.to_owned();
-    if let Some((width, height)) = dive_core::jpeg_dimensions(bytes) {
+    if let Some((width, height)) = dive_core::jpeg_dimensions(primary) {
         annotated.push_str(&format!(
             "\n[当前截图尺寸: {width}x{height} 像素，使用 desktop_click 的 image_xy 可直接填图上像素坐标 [x, y]]"
         ));
     }
-    let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes));
-    json!({
-        "role": "user",
-        "content": [
-            {"type": "text", "text": annotated},
-            {"type": "image_url", "image_url": {"url": url}}
-        ]
-    })
+    let mut parts = Vec::with_capacity(2 + usable_extras.len() * 2);
+    parts.push(json!({"type": "text", "text": annotated}));
+    parts.push(extra_image_url_part(primary));
+    for image in usable_extras {
+        parts.push(extra_image_caption_part(image));
+        parts.push(extra_image_url_part(&image.jpeg_bytes));
+    }
+    json!({"role": "user", "content": parts})
+}
+
+fn extra_image_caption_part(image: &ExtraImage) -> Value {
+    let mut caption = image.caption.trim().to_owned();
+    if let Some((width, height)) = dive_core::jpeg_dimensions(&image.jpeg_bytes) {
+        if !caption.is_empty() {
+            caption.push('\n');
+        }
+        caption.push_str(&format!(
+            "[局部图尺寸: {width}x{height} 像素，使用 desktop_click 的 image_xy 可直接填图上像素坐标 [x, y]]"
+        ));
+    }
+    if caption.is_empty() {
+        caption.push_str("附加局部图");
+    }
+    json!({"type": "text", "text": caption})
+}
+
+fn extra_image_url_part(jpeg: &[u8]) -> Value {
+    let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg));
+    json!({"type": "image_url", "image_url": {"url": url}})
 }
 
 pub(crate) fn tool_message(call_id: &str, content: &str) -> Value {
@@ -1018,5 +1073,136 @@ mod tests {
         // Text-only messages keep the plain string content shape.
         let no_image = user_message("纯文本", None);
         assert_eq!(no_image["content"], "纯文本");
+    }
+
+    #[test]
+    fn user_message_with_extra_images_orders_captions_and_skips_empty_extras() {
+        let primary = synthetic_jpeg(1280, 800);
+        let zoom = synthetic_jpeg(600, 900);
+        let extra = vec![
+            ExtraImage {
+                caption: "SoM 局部放大：色块 1".to_owned(),
+                jpeg_bytes: zoom.clone(),
+            },
+            ExtraImage {
+                caption: "empty should be skipped".to_owned(),
+                jpeg_bytes: Vec::new(),
+            },
+            ExtraImage {
+                caption: "   ".to_owned(),
+                jpeg_bytes: vec![1, 2, 3],
+            },
+        ];
+        let message = user_message_with_extra_images("请看主图与局部放大", Some(&primary), &extra);
+        let parts = message["content"].as_array().expect("content parts");
+        // main text + primary image + extra1 caption + extra1 image + extra3 caption + extra3 image
+        assert_eq!(parts.len(), 6);
+        let main_text = parts[0]["text"].as_str().expect("main text");
+        assert!(main_text.contains("请看主图与局部放大"));
+        assert!(main_text.contains("1280x800"));
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .expect("primary url")
+            .starts_with("data:image/jpeg;base64,"));
+        let caption_text = parts[2]["text"].as_str().expect("extra caption");
+        assert!(caption_text.contains("SoM 局部放大：色块 1"));
+        assert!(caption_text.contains("600x900"));
+        assert!(caption_text.contains("局部图尺寸"));
+        assert!(parts[3]["image_url"]["url"]
+            .as_str()
+            .expect("zoom url")
+            .starts_with("data:image/jpeg;base64,"));
+        // Empty-bytes entry skipped; caption-only entry falls back safely.
+        assert_eq!(parts[4]["text"].as_str(), Some("附加局部图"));
+        assert!(parts[5]["image_url"]["url"]
+            .as_str()
+            .expect("third url")
+            .starts_with("data:image/jpeg;base64,"));
+
+        // No primary image but extra images: text part + extras still sent.
+        let without_primary = user_message_with_extra_images("仅局部图", None, &extra[..1]);
+        let parts = without_primary["content"]
+            .as_array()
+            .expect("parts without primary");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["text"], "仅局部图");
+        assert!(parts[1]["text"].as_str().expect("caption").contains("SoM"));
+
+        // Legacy shape when extras are empty or all empty.
+        let legacy = user_message_with_extra_images("纯文本", None, &extra[1..2]);
+        assert_eq!(legacy["content"], "纯文本");
+        let legacy_image = user_message_with_extra_images("占位", Some(b"FAKE"), &[]);
+        let parts = legacy_image["content"].as_array().expect("legacy parts");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["text"], "占位");
+
+        let debug = format!("{:?}", extra[0]);
+        assert!(debug.contains("caption_len"));
+        assert!(!debug.contains("色块 1"));
+    }
+
+    #[test]
+    fn compress_old_images_omits_old_zoom_extras_and_keeps_latest_multi_image_message() {
+        let primary = synthetic_jpeg(1280, 800);
+        let zoom = synthetic_jpeg(600, 900);
+        let old_message = user_message_with_extra_images(
+            "旧请求",
+            Some(&primary),
+            &[ExtraImage {
+                caption: "旧局部图".to_owned(),
+                jpeg_bytes: zoom.clone(),
+            }],
+        );
+        let latest_message = user_message_with_extra_images(
+            "新请求",
+            Some(&primary),
+            &[ExtraImage {
+                caption: "新局部图".to_owned(),
+                jpeg_bytes: zoom.clone(),
+            }],
+        );
+        let assistant = json!({"role": "assistant", "content": "ok"});
+        let messages = vec![old_message, assistant, latest_message];
+        let compressed = compress_old_images(&messages);
+        let old_json = compressed[0].to_string();
+        assert!(old_json.contains("[previous screenshot omitted]"));
+        assert!(!old_json.contains("data:image/jpeg"));
+        assert!(old_json.contains("旧局部图"));
+        let latest_json = compressed[2].to_string();
+        assert!(!latest_json.contains("[previous screenshot omitted]"));
+        assert_eq!(latest_json.matches("data:image/jpeg;base64,").count(), 2);
+        let latest_parts = compressed[2]["content"].as_array().expect("parts");
+        assert_eq!(latest_parts.len(), 4);
+    }
+
+    #[test]
+    fn sanitize_wire_value_redacts_all_extra_image_data_urls() {
+        let primary = synthetic_jpeg(1280, 800);
+        let zoom = synthetic_jpeg(600, 900);
+        let message = user_message_with_extra_images(
+            "看这些图",
+            Some(&primary),
+            &[ExtraImage {
+                caption: "局部放大".to_owned(),
+                jpeg_bytes: zoom.clone(),
+            }],
+        );
+        let body = json!({
+            "model": "test-vlm",
+            "messages": [
+                {"role": "system", "content": "static"},
+                message,
+            ],
+        });
+        let sanitized = sanitize_wire_value(&body, &["sk-secret"]);
+        let serialized = sanitized.to_string();
+        assert!(!serialized.contains("data:image/jpeg"));
+        assert!(!serialized.contains("base64,"));
+        assert_eq!(serialized.matches("[REDACTED_MEDIA:").count(), 2);
+        assert_eq!(sanitized["messages"][1]["content"][0]["text"], "看这些图\n[当前截图尺寸: 1280x800 像素，使用 desktop_click 的 image_xy 可直接填图上像素坐标 [x, y]]");
+        assert!(sanitized["messages"][1]["content"][2]["text"]
+            .as_str()
+            .expect("caption")
+            .contains("局部放大"));
     }
 }

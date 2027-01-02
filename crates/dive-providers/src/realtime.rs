@@ -209,6 +209,26 @@ impl fmt::Debug for RealtimeEvent {
     }
 }
 
+/// One extra image attached to the next outbound request (for example a
+/// high-resolution zoomed region crop).
+///
+/// `Debug` only reports the caption length and byte length, never the caption
+/// text or raw JPEG bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExtraImage {
+    pub caption: String,
+    pub jpeg_bytes: Vec<u8>,
+}
+
+impl fmt::Debug for ExtraImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtraImage")
+            .field("caption_len", &self.caption.chars().count())
+            .field("jpeg_bytes_len", &self.jpeg_bytes.len())
+            .finish()
+    }
+}
+
 /// One-shot overrides applied to the next outbound request only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NextRequestOptions {
@@ -223,11 +243,14 @@ pub struct NextRequestOptions {
     /// message (e.g. pinned task-plan progress board & budget warning),
     /// keeping the static system prompt immutable for KV prompt-cache hits.
     pub observation_note: Option<String>,
+    /// Extra images attached to the next outbound user/observation message
+    /// (for example a zoomed region crop with optional SoM marks).
+    pub extra_images: Vec<ExtraImage>,
 }
 
 impl NextRequestOptions {
     /// Returns `true` when no field would change the next request (blank
-    /// thinking / observation notes count as empty).
+    /// thinking / observation notes and empty extra images count as unset).
     pub fn is_empty(&self) -> bool {
         self.thinking
             .as_deref()
@@ -239,6 +262,10 @@ impl NextRequestOptions {
                 .as_deref()
                 .map(str::trim)
                 .is_none_or(str::is_empty)
+            && self
+                .extra_images
+                .iter()
+                .all(|image| image.jpeg_bytes.is_empty())
     }
 }
 
@@ -301,6 +328,7 @@ impl fmt::Debug for RealtimeCommand {
                         .map(|note| note.chars().count())
                         .unwrap_or(0),
                 )
+                .field("extra_images_count", &options.extra_images.len())
                 .finish(),
             Self::CancelResponse => f.write_str("CancelResponse"),
             Self::Close => f.write_str("Close"),
@@ -488,6 +516,7 @@ mod tests {
             thinking: Some("   ".to_owned()),
             disable_tools: false,
             observation_note: Some("\n\t".to_owned()),
+            extra_images: Vec::new(),
         }
         .is_empty());
         assert!(!NextRequestOptions {
@@ -514,6 +543,7 @@ mod tests {
             thinking: Some("enabled".to_owned()),
             disable_tools: true,
             observation_note: Some(secret_note.to_owned()),
+            extra_images: Vec::new(),
         });
         let debug = format!("{command:?}");
         assert!(debug.contains("SetNextRequestOptions"));
@@ -538,6 +568,7 @@ mod tests {
             thinking: Some("enabled".to_owned()),
             disable_tools: true,
             observation_note: Some("任务板".to_owned()),
+            extra_images: Vec::new(),
         };
         sender
             .set_next_request_options(options.clone())
@@ -547,5 +578,61 @@ mod tests {
             RealtimeCommand::SetNextRequestOptions(received) => assert_eq!(received, options),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn extra_image_debug_never_leaks_caption_or_bytes() {
+        let image = ExtraImage {
+            caption: "秘密局部标题 hunter2".to_owned(),
+            jpeg_bytes: vec![0xFF, 0xD8, 0xAB, 0xCD, 0xD9],
+        };
+        let debug = format!("{image:?}");
+        assert!(debug.contains("ExtraImage"));
+        assert!(debug.contains(&format!("caption_len: {}", image.caption.chars().count())));
+        assert!(debug.contains("jpeg_bytes_len: 5"));
+        assert!(!debug.contains("hunter2"));
+        assert!(!debug.contains("秘密局部"));
+        assert!(!debug.contains("171"));
+        assert!(!debug.contains("205"));
+    }
+
+    #[test]
+    fn next_request_options_is_empty_accounts_for_extra_images() {
+        assert!(NextRequestOptions {
+            extra_images: vec![ExtraImage {
+                caption: "caption only".to_owned(),
+                jpeg_bytes: Vec::new(),
+            }],
+            ..NextRequestOptions::default()
+        }
+        .is_empty());
+        let with_image = NextRequestOptions {
+            extra_images: vec![ExtraImage {
+                caption: "放大图".to_owned(),
+                jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            }],
+            ..NextRequestOptions::default()
+        };
+        assert!(!with_image.is_empty());
+
+        let command = RealtimeCommand::SetNextRequestOptions(NextRequestOptions {
+            thinking: None,
+            disable_tools: false,
+            observation_note: Some("任务板".to_owned()),
+            extra_images: vec![
+                ExtraImage {
+                    caption: "secRET_caption".to_owned(),
+                    jpeg_bytes: vec![1, 2, 3, 4],
+                },
+                ExtraImage {
+                    caption: "second".to_owned(),
+                    jpeg_bytes: vec![5],
+                },
+            ],
+        });
+        let debug = format!("{command:?}");
+        assert!(debug.contains("extra_images_count: 2"));
+        assert!(!debug.contains("secRET_caption"));
+        assert!(!debug.contains("second"));
     }
 }
