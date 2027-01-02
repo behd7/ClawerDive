@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,10 +25,11 @@ use dive_providers::{
 };
 use dive_safety::PrivacyFilter;
 use dive_windows::{
-    select_best_window, ClipboardProvider, InputController, MonitorRect, MouseButton, OcrImageRef,
-    OcrLine, OcrPageResult, OcrProvider, OcrWord, OverlayColor, OverlayCommand, OverlayController,
-    PhysicalPoint, ScrollDirection, UiaControlSnapshot, UiaProvider, UiaTreeSnapshot, VirtualKey,
-    WindowInfo, WindowManager, WindowsError,
+    select_best_window, ClipboardProvider, InputController, MonitorRect, MouseButton,
+    NormalizedPoint, OcrImageRef, OcrLine, OcrPageResult, OcrProvider, OcrWord, OverlayColor,
+    OverlayCommand, OverlayController, PhysicalPoint, ScrollDirection, UiaControlSnapshot,
+    UiaProvider, UiaQueryOptions, UiaTreeSnapshot, VirtualKey, WindowInfo, WindowManager,
+    WindowsError,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -37,7 +39,9 @@ use super::engine::{
     CaptureSignals, EngineDependencies, EngineError, EngineOptions, HighResFrameSource, KillSwitch,
     KillSwitchAbortInfo, KillSwitchFactory, SessionEngine,
 };
-use super::executor::{ConfirmationHandler, DesktopToolExecutor, ShellOutput, SystemToolRunner};
+use super::executor::{
+    ConfirmationHandler, DesktopToolExecutor, LocalizationAttempt, ShellOutput, SystemToolRunner,
+};
 use super::tools::core_tool_definitions;
 
 const SAVED_BUTTON: (&str, i32, i32, u32, u32) = ("保存", 100, 200, 80, 30);
@@ -798,6 +802,8 @@ struct EngineTestExtras {
     overlay: Option<Arc<dyn OverlayController>>,
     ocr: Option<Arc<dyn OcrProvider>>,
     cursor_glide_delay_ms: Option<u64>,
+    realtime_provider: Option<Arc<dyn RealtimeProvider>>,
+    metrics: Option<Arc<MetricsRegistry>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -862,6 +868,7 @@ async fn start_engine_extended(
         stream_max_width: 1280,
         mcp_router: extras.mcp_router,
         overlay: extras.overlay,
+        realtime_provider: extras.realtime_provider,
     };
     let options = EngineOptions {
         mode,
@@ -5469,7 +5476,7 @@ async fn discover_mcp_tools_activates_and_updates_session_tools_then_calls_mcp_t
         assert!(tool_names.contains(&"mcp__mock__read_note"));
         assert!(tool_names.contains(&"discover_mcp_tools"));
         assert!(tool_names.contains(&"desktop_click"));
-        assert_eq!(tool_names.len(), 14);
+        assert_eq!(tool_names.len(), 16);
 
         // 3. The activated tool is now callable and returns structured output.
         send_event(
@@ -8967,5 +8974,2400 @@ async fn desktop_batch_records_l1_5_localization_metrics_per_step() {
         tools.input_calls.lock().expect("input calls").as_slice(),
         &["click:560,220,Left".to_owned()]
     );
+    engine.shutdown().await.expect("shutdown");
+}
+
+fn deep_control(
+    name: &str,
+    automation_id: &str,
+    control_type: &str,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> UiaControlSnapshot {
+    UiaControlSnapshot {
+        name: name.to_owned(),
+        automation_id: automation_id.to_owned(),
+        control_type: control_type.to_owned(),
+        bounds: MonitorRect {
+            origin_x: x,
+            origin_y: y,
+            width,
+            height,
+        },
+        is_enabled: true,
+        is_offscreen: false,
+    }
+}
+
+struct MockDeepUia {
+    controls: Vec<UiaControlSnapshot>,
+    focused: Option<UiaControlSnapshot>,
+    popup_window_count: usize,
+    options_log: Arc<Mutex<Vec<UiaQueryOptions>>>,
+}
+
+impl UiaProvider for MockDeepUia {
+    fn foreground_tree(&self, limit: usize) -> Result<UiaTreeSnapshot, WindowsError> {
+        Ok(UiaTreeSnapshot {
+            controls: self.controls.iter().take(limit).cloned().collect(),
+            elapsed_ms: 1.0,
+            visited_nodes: self.controls.len(),
+            truncated: self.controls.len() > limit,
+            timed_out: false,
+        })
+    }
+
+    fn inspect_with_options(
+        &self,
+        options: &UiaQueryOptions,
+    ) -> Result<dive_windows::UiaInspectResult, WindowsError> {
+        if let Ok(mut log) = self.options_log.lock() {
+            log.push(options.clone());
+        }
+        let snapshot = UiaTreeSnapshot {
+            controls: self.controls.clone(),
+            elapsed_ms: 2.5,
+            visited_nodes: self.controls.len(),
+            truncated: false,
+            timed_out: false,
+        };
+        let tree = dive_windows::filter_tree_snapshot(snapshot, options);
+        Ok(dive_windows::UiaInspectResult {
+            tree,
+            focused: if options.include_focused {
+                self.focused.clone()
+            } else {
+                None
+            },
+            popup_window_count: if options.include_same_process_popups {
+                self.popup_window_count
+            } else {
+                0
+            },
+        })
+    }
+}
+
+fn make_executor_with_uia_provider(
+    uia: Arc<dyn UiaProvider + Send + Sync>,
+    manager: Option<Arc<MockWindowManager>>,
+    overlay: Option<Arc<dyn OverlayController>>,
+    monitor_rect: MonitorRect,
+) -> (Arc<DesktopToolExecutor>, MockTools) {
+    let input_calls = Arc::new(Mutex::new(Vec::new()));
+    let uia_calls = Arc::new(AtomicUsize::new(0));
+    let clipboard = MockClipboard {
+        state: Arc::new(Mutex::new(Some("original-clipboard".to_owned()))),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let system_calls = Arc::new(Mutex::new(Vec::new()));
+    let input = Box::new(MockInput {
+        calls: Arc::clone(&input_calls),
+        click_delay: Duration::ZERO,
+    });
+    let clipboard_trait: Arc<dyn ClipboardProvider + Send + Sync> = Arc::new(clipboard.clone());
+    let system: Arc<dyn SystemToolRunner + Send + Sync> = Arc::new(MockSystem {
+        calls: Arc::clone(&system_calls),
+    });
+    let mut executor =
+        DesktopToolExecutor::new(input, uia, clipboard_trait, system, monitor_rect, false);
+    if let Some(manager) = manager {
+        executor = executor.with_window_manager(manager);
+    }
+    if let Some(overlay) = overlay {
+        executor = executor.with_overlay(overlay);
+    }
+    (
+        Arc::new(executor),
+        MockTools {
+            input_calls,
+            uia_calls,
+            clipboard,
+            system_calls,
+        },
+    )
+}
+
+fn set_mock_foreground_pid(
+    manager: &Arc<MockWindowManager>,
+    hwnd: isize,
+    pid: u32,
+    title: &str,
+    process: &str,
+) {
+    if let Ok(mut state) = manager.state.lock() {
+        state.windows = vec![WindowInfo {
+            hwnd,
+            pid,
+            title: title.to_owned(),
+            process_name: process.to_owned(),
+            bounds: monitor(),
+            is_visible: true,
+            is_minimized: false,
+            is_foreground: true,
+        }];
+    }
+}
+
+struct ScriptedSubagentProvider {
+    connections: Mutex<VecDeque<RealtimeConnection>>,
+    sessions: Arc<Mutex<Vec<RealtimeSessionConfig>>>,
+}
+
+impl RealtimeProvider for ScriptedSubagentProvider {
+    fn provider_name(&self) -> &str {
+        "scripted-subagent-provider"
+    }
+
+    fn model_name(&self) -> &str {
+        "scripted-subagent-model"
+    }
+
+    fn connect(
+        &self,
+        session: RealtimeSessionConfig,
+    ) -> BoxFuture<'_, Result<RealtimeConnection, ProviderError>> {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.push(session);
+        }
+        let connection = self
+            .connections
+            .lock()
+            .ok()
+            .and_then(|mut queue| queue.pop_front());
+        Box::pin(async move {
+            connection.ok_or_else(|| {
+                ProviderError::Connection("scripted provider has no connection".to_owned())
+            })
+        })
+    }
+}
+
+async fn start_engine_with_dyn_provider(
+    provider: &Arc<dyn RealtimeProvider>,
+    executor: Arc<DesktopToolExecutor>,
+    confirmation: Arc<dyn ConfirmationHandler>,
+    factory: Arc<MockKillSwitchFactory>,
+    mode: ExecutionMode,
+    extras: EngineTestExtras,
+) -> SessionEngine {
+    let dependencies = EngineDependencies {
+        executor,
+        confirmation,
+        kill_switch_factory: factory,
+        frames: None,
+        force_encode: None,
+        metrics: extras.metrics,
+        telemetry: None,
+        redactor: None,
+        grounding: extras.grounding,
+        high_res_frame: extras.high_res_frame,
+        ocr: extras.ocr,
+        grounding_max_width: 1920,
+        jpeg_quality: 70,
+        privacy_filter: extras.privacy_filter,
+        capture_signals: extras.capture_signals,
+        stream_max_width: 1280,
+        mcp_router: extras.mcp_router,
+        overlay: extras.overlay,
+        realtime_provider: Some(Arc::clone(provider)),
+    };
+    let options = EngineOptions {
+        mode,
+        confirm_high_risk: true,
+        idle_fps: 0.5,
+        include_sensitive_content: false,
+        verify_delay_ms: 0,
+        max_tool_rounds: extras
+            .max_tool_rounds
+            .unwrap_or(dive_core::config::DEFAULT_MAX_TOOL_ROUNDS),
+        cursor_glide_delay_ms: extras.cursor_glide_delay_ms.unwrap_or(0),
+    };
+    let session = RealtimeSessionConfig {
+        modalities: vec![RealtimeModality::Text, RealtimeModality::Audio],
+        instructions: Some("test session".to_owned()),
+        voice: Some("Cherry".to_owned()),
+        input_audio_format: None,
+        vad_mode: VadMode::SemanticVad,
+        tools: core_tool_definitions(),
+    };
+    SessionEngine::start(provider.as_ref(), session, dependencies, options)
+        .await
+        .expect("dynamic provider engine should start")
+}
+
+#[tokio::test]
+async fn desktop_inspect_ui_returns_image_xy_focused_popups_and_blocks_privacy() {
+    let controls = vec![
+        deep_control("设置背景格式", "bgPane", "Pane", 200, 100, 300, 40),
+        deep_control("背景图案", "bgPattern", "Button", 1500, 900, 120, 40),
+    ];
+    let focused = deep_control("字体颜色", "fontColor", "SplitButton", 400, 150, 80, 30);
+    let options_log = Arc::new(Mutex::new(Vec::new()));
+    let uia = Arc::new(MockDeepUia {
+        controls,
+        focused: Some(focused),
+        popup_window_count: 2,
+        options_log: Arc::clone(&options_log),
+    });
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, _tools) = make_executor_with_uia_provider(uia, Some(manager), None, monitor());
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_with(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "检查面板").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_inspect_deep",
+                "desktop_inspect_ui",
+                r#"{"limit":10,"query":"背景","region_image_xy":[0,0,960,540],"include_popups":true,"include_focused":true}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_inspect_deep");
+        assert!(trigger);
+        assert!(options.is_none());
+        assert_eq!(output["ok"], true);
+        let controls = output["controls"].as_array().expect("controls");
+        assert_eq!(controls.len(), 1);
+        assert_eq!(controls[0]["name"], "设置背景格式");
+        assert_eq!(controls[0]["automation_id"], "bgPane");
+        assert_eq!(controls[0]["control_type"], "Pane");
+        assert_eq!(controls[0]["enabled"], true);
+        assert_eq!(controls[0]["image_xy"], serde_json::json!([350, 120]));
+        assert_eq!(controls[0]["bounds"]["origin_x"], 200);
+        assert_eq!(output["focused"]["name"], "字体颜色");
+        assert_eq!(output["focused"]["control_type"], "SplitButton");
+        assert_eq!(output["focused"]["automation_id"], "fontColor");
+        assert_eq!(output["focused"]["image_xy"], serde_json::json!([440, 165]));
+        assert_eq!(output["popup_window_count"], 2);
+        assert_eq!(output["foreground_window"]["title"], "QQ Main");
+        assert_eq!(output["foreground_window"]["process_name"], "QQ.exe");
+        assert_eq!(output["truncated"], false);
+        assert_eq!(output["timed_out"], false);
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("检查面板"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    let recorded = options_log.lock().expect("options log").clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].limit, 10);
+    assert_eq!(recorded[0].query.as_deref(), Some("背景"));
+    let region = recorded[0].region.expect("local region mapped");
+    assert_eq!(
+        (
+            region.origin_x,
+            region.origin_y,
+            region.width,
+            region.height
+        ),
+        (0, 0, 960, 540)
+    );
+    assert!(recorded[0].include_same_process_popups);
+    assert!(recorded[0].include_focused);
+    engine.shutdown().await.expect("shutdown");
+
+    // Privacy: both initial gate and secret control text must stay hidden.
+    let secret = deep_control(
+        "SECRET_CONTROL_NEVER_LEAK",
+        "secret",
+        "Button",
+        10,
+        10,
+        50,
+        30,
+    );
+    let options_log = Arc::new(Mutex::new(Vec::new()));
+    let uia = Arc::new(MockDeepUia {
+        controls: vec![secret],
+        focused: None,
+        popup_window_count: 0,
+        options_log: Arc::clone(&options_log),
+    });
+    let manager = Arc::new(MockWindowManager::with_foreground(
+        "1Password - Vault",
+        "1Password.exe",
+    ));
+    let (executor, _tools) = make_executor_with_uia_provider(uia, Some(manager), None, monitor());
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let filter = Arc::new(PrivacyFilter::from_patterns(&["(?i)1password"]).expect("filter"));
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            privacy_filter: Some(filter),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "读控件").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_inspect_private",
+                "desktop_inspect_ui",
+                "{}",
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_inspect_private");
+        assert!(trigger);
+        assert!(options.is_none());
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["code"], "privacy_paused");
+        assert!(!output.to_string().contains("SECRET_CONTROL_NEVER_LEAK"));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("读控件"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert!(
+        options_log.lock().expect("options log").is_empty(),
+        "privacy window must block before any UIA query"
+    );
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn localize_with_uia_uses_local_region_then_global_query_penetration() {
+    let mut controls = Vec::new();
+    for index in 0..180 {
+        controls.push(deep_control(
+            &format!("噪声按钮{index}"),
+            &format!("noise{index}"),
+            "Button",
+            1050,
+            200 + (index % 40) * 10,
+            80,
+            24,
+        ));
+    }
+    controls.push(deep_control(
+        "设置背景格式",
+        "bgPane",
+        "Pane",
+        620,
+        300,
+        160,
+        40,
+    ));
+    let options_log = Arc::new(Mutex::new(Vec::new()));
+    let uia = Arc::new(MockDeepUia {
+        controls,
+        focused: None,
+        popup_window_count: 1,
+        options_log: Arc::clone(&options_log),
+    });
+    let (executor, _tools) = make_executor_with_uia_provider(uia, None, None, monitor());
+
+    let approx = NormalizedPoint { x: 250.0, y: 300.0 };
+    let local = executor
+        .localize_with_uia("设置背景格式", Some(approx))
+        .await;
+    match local {
+        LocalizationAttempt::Resolved(resolved) => {
+            assert_eq!(resolved.point, PhysicalPoint { x: 700, y: 320 });
+        }
+        other => panic!("local region UIA should resolve, got {other:?}"),
+    }
+    let recorded = options_log.lock().expect("options log").clone();
+    assert_eq!(recorded.len(), 1);
+    let region = recorded[0].region.expect("local region present");
+    assert_eq!((region.origin_x, region.origin_y), (160, 4));
+    assert_eq!((region.width, region.height), (640, 640));
+    assert!(recorded[0].query.is_none());
+    assert!(recorded[0].include_same_process_popups);
+
+    // Without approx_xy (or when local misses), global keyword query still resolves.
+    let global = executor.localize_with_uia("设置背景格式", None).await;
+    match global {
+        LocalizationAttempt::Resolved(resolved) => {
+            assert_eq!(resolved.point, PhysicalPoint { x: 700, y: 320 });
+        }
+        other => panic!("global query UIA should resolve, got {other:?}"),
+    }
+    let recorded = options_log.lock().expect("options log").clone();
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded[1].region.is_none());
+    assert_eq!(recorded[1].query.as_deref(), Some("设置背景格式"));
+    assert!(recorded[1].include_same_process_popups);
+}
+
+#[tokio::test]
+async fn power_point_playbook_is_injected_into_observation_note_without_touching_system_prompt() {
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let manager = Arc::new(MockWindowManager::with_foreground(
+        "演示文稿 - PowerPoint",
+        "POWERPNT.EXE",
+    ));
+    let (executor, _tools) =
+        make_executor_with_window_manager(Vec::new(), false, Duration::ZERO, Some(manager));
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+    )
+    .await;
+    let server = tokio::spawn(async move {
+        let (text, trigger, options) = expect_send_text_with_options(&mut cmd_rx).await;
+        assert_eq!(text, "制作封面");
+        assert!(trigger);
+        let options = options.expect("PowerPoint playbook should add observation note");
+        assert!(!options.disable_tools);
+        assert!(options.extra_images.is_empty());
+        let note = options.observation_note.as_deref().unwrap_or("");
+        assert!(note.contains("[应用操作提示: PowerPoint]"), "note={note}");
+        assert!(note.contains("Alt+Q"));
+        assert!(note.contains("设置背景格式"));
+        assert!(note.contains("desktop_zoom_region"));
+        send_event(&event_tx, response_done("resp_1")).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("制作封面"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    let instructions = provider
+        .last_session
+        .lock()
+        .expect("session lock")
+        .as_ref()
+        .and_then(|session| session.instructions.clone());
+    assert_eq!(instructions.as_deref(), Some("test session"));
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_batch_does_not_false_stop_on_same_process_menu_and_stops_on_dialog_or_cross_process(
+) {
+    // Case B: same-process untitled menu then returning to known main window.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let manager = Arc::new(MockWindowManager::with_foreground("Main App", "demo.exe"));
+        set_mock_foreground_pid(&manager, 0x100, 500, "Main App", "demo.exe");
+        let (executor, tools) = make_executor_with_window_manager(
+            saved_controls(),
+            false,
+            Duration::ZERO,
+            Some(Arc::clone(&manager)),
+        );
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut engine = start_engine(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+        )
+        .await;
+        let m1 = Arc::clone(&manager);
+        let m2 = Arc::clone(&manager);
+        let server = tokio::spawn(async move {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                set_mock_foreground_pid(&m1, 0x200, 500, "", "demo.exe");
+            });
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                set_mock_foreground_pid(&m2, 0x100, 500, "Main App", "demo.exe");
+            });
+            expect_send_text(&mut cmd_rx, "同进程菜单").await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_batch_same_process",
+                    "desktop_batch",
+                    r#"{"goal":"菜单返回不误熔断","steps":[{"op":"wait","ms":150},{"op":"wait","ms":150},{"op":"click","target":"保存"}]}"#,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_batch_same_process");
+            assert!(trigger);
+            assert!(options.is_none());
+            assert_eq!(output["ok"], true);
+            assert_eq!(output["partial"], false);
+            assert_eq!(output["completed_steps"], 3);
+            assert_eq!(output["stopped_reason"], serde_json::Value::Null);
+            assert_eq!(output["same_process_dialog"], false);
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.handle_user_text("同进程菜单"),
+        )
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(
+            tools.input_calls.lock().expect("input calls").as_slice(),
+            &["click:140,215,Left".to_owned()]
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    // Case C: same-process brand-new named modal dialog stops and flags same_process_dialog.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let manager = Arc::new(MockWindowManager::with_foreground("Main App", "demo.exe"));
+        set_mock_foreground_pid(&manager, 0x100, 500, "Main App", "demo.exe");
+        let (executor, tools) = make_executor_with_window_manager(
+            saved_controls(),
+            false,
+            Duration::ZERO,
+            Some(Arc::clone(&manager)),
+        );
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut engine = start_engine(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+        )
+        .await;
+        let m = Arc::clone(&manager);
+        let server = tokio::spawn(async move {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                set_mock_foreground_pid(&m, 0x300, 500, "字体", "demo.exe");
+            });
+            expect_send_text(&mut cmd_rx, "同进程弹窗").await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_batch_modal",
+                    "desktop_batch",
+                    r#"{"goal":"同进程模态熔断","steps":[{"op":"wait","ms":150},{"op":"click","target":"保存"}]}"#,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_batch_modal");
+            assert!(trigger);
+            assert_eq!(
+                options.expect("stop thinking").thinking.as_deref(),
+                Some("enabled")
+            );
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["stopped_reason"], "foreground_window_changed");
+            assert_eq!(output["same_process_dialog"], true);
+            assert_eq!(output["stopped_at_step"], 2);
+            assert_eq!(output["foreground_window"]["title"], "字体");
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.handle_user_text("同进程弹窗"),
+        )
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert!(tools.input_calls.lock().expect("input calls").is_empty());
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    // Case A: cross-process focus steal hard-stops immediately.
+    {
+        let (provider, mut cmd_rx, event_tx) = mock_provider();
+        let manager = Arc::new(MockWindowManager::with_foreground("Main App", "demo.exe"));
+        set_mock_foreground_pid(&manager, 0x100, 500, "Main App", "demo.exe");
+        let (executor, tools) = make_executor_with_window_manager(
+            saved_controls(),
+            false,
+            Duration::ZERO,
+            Some(Arc::clone(&manager)),
+        );
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut engine = start_engine(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+        )
+        .await;
+        let m = Arc::clone(&manager);
+        let server = tokio::spawn(async move {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                set_mock_foreground_pid(&m, 0x400, 600, "Chrome", "chrome.exe");
+            });
+            expect_send_text(&mut cmd_rx, "跨进程抢焦").await;
+            send_event(
+                &event_tx,
+                function_call_done(
+                    "call_batch_cross",
+                    "desktop_batch",
+                    r#"{"goal":"跨进程熔断","steps":[{"op":"wait","ms":150},{"op":"click","target":"保存"}]}"#,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut cmd_rx).await;
+            assert_eq!(call_id, "call_batch_cross");
+            assert!(trigger);
+            assert_eq!(
+                options.expect("stop thinking").thinking.as_deref(),
+                Some("enabled")
+            );
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["stopped_reason"], "foreground_window_changed");
+            assert_eq!(output["same_process_dialog"], false);
+            assert_eq!(output["foreground_window"]["hwnd"], 0x400);
+            assert_eq!(output["foreground_window"]["process_name"], "chrome.exe");
+            send_event(&event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.handle_user_text("跨进程抢焦"),
+        )
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert!(tools.input_calls.lock().expect("input calls").is_empty());
+        engine.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn desktop_zoom_region_crops_marks_attaches_extra_image_and_blocks_privacy() {
+    let monitor_rect = MonitorRect {
+        origin_x: 0,
+        origin_y: 0,
+        width: 640,
+        height: 400,
+    };
+    let controls = vec![
+        deep_control("红色色块", "redSwatch", "DataItem", 150, 150, 40, 40),
+        deep_control("蓝色色块", "blueSwatch", "DataItem", 250, 150, 40, 40),
+    ];
+    let focused = deep_control("红色色块", "redSwatch", "DataItem", 150, 150, 40, 40);
+    let options_log = Arc::new(Mutex::new(Vec::new()));
+    let uia = Arc::new(MockDeepUia {
+        controls,
+        focused: Some(focused),
+        popup_window_count: 1,
+        options_log: Arc::clone(&options_log),
+    });
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, _tools) =
+        make_executor_with_uia_provider(uia, Some(manager), None, monitor_rect);
+    let (high_res, _high_res_calls) = mock_high_res_with_raw(raw_bgra_frame(640, 400));
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            high_res_frame: Some(high_res),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "放大区域").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_zoom",
+                "desktop_zoom_region",
+                r#"{"region_image_xy":[100,100,400,300],"annotate_som":true,"query":"红","max_marks":10}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_zoom");
+        assert!(trigger);
+        let options = options.expect("zoom output should attach ExtraImage options");
+        assert_eq!(options.extra_images.len(), 1);
+        assert!(options.extra_images[0].jpeg_bytes.len() > 100);
+        assert!(options.extra_images[0]
+            .caption
+            .contains("局部高清放大图（区域 [100,100,400,300]，含 1 个编号标框）"));
+        assert_eq!(output["ok"], true);
+        assert_eq!(
+            output["crop_image_xy"],
+            serde_json::json!([100, 100, 400, 300])
+        );
+        assert!(output["output_dims"][0].as_u64().is_some_and(|w| w > 0));
+        assert_eq!(output["rendered_marks"], 1);
+        assert_eq!(output["marks"][0]["id"], 1);
+        assert_eq!(output["marks"][0]["name"], "红色色块");
+        assert_eq!(output["marks"][0]["control_type"], "DataItem");
+        assert_eq!(
+            output["marks"][0]["image_xy"],
+            serde_json::json!([170, 170])
+        );
+        assert_eq!(output["focused"]["name"], "红色色块");
+        assert!(output["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("desktop_click")));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("放大区域"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+
+    // Privacy: zoom must not crop or upload any extra image.
+    let options_log = Arc::new(Mutex::new(Vec::new()));
+    let uia = Arc::new(MockDeepUia {
+        controls: Vec::new(),
+        focused: None,
+        popup_window_count: 0,
+        options_log: Arc::clone(&options_log),
+    });
+    let manager = Arc::new(MockWindowManager::with_foreground(
+        "1Password - Vault",
+        "1Password.exe",
+    ));
+    let (executor, _tools) =
+        make_executor_with_uia_provider(uia, Some(manager), None, monitor_rect);
+    let (high_res, _high_res_calls) = mock_high_res_with_raw(raw_bgra_frame(640, 400));
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let filter = Arc::new(PrivacyFilter::from_patterns(&["(?i)1password"]).expect("filter"));
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            high_res_frame: Some(high_res),
+            privacy_filter: Some(filter),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "隐私放大").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_zoom_private",
+                "desktop_zoom_region",
+                r#"{"region_image_xy":[100,100,400,300]}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(call_id, "call_zoom_private");
+        assert!(trigger);
+        assert!(
+            options.is_none(),
+            "privacy block must not attach extra image"
+        );
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["code"], "privacy_paused");
+        assert!(!output.to_string().contains("jpeg"));
+        send_event(&event_tx, response_done("resp_2")).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("隐私放大"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    assert!(options_log.lock().expect("options log").is_empty());
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_find_and_act_runs_isolated_subagent_zoom_click_and_delivers_compact_package() {
+    let (main_cmd_tx, mut main_cmd_rx) = mpsc::channel::<RealtimeCommand>(64);
+    let (main_event_tx, main_event_rx) = mpsc::channel::<RealtimeEvent>(64);
+    let main_connection = RealtimeConnection::from_channels(main_cmd_tx, main_event_rx);
+    let (sub_cmd_tx, mut sub_cmd_rx) = mpsc::channel::<RealtimeCommand>(64);
+    let (sub_event_tx, sub_event_rx) = mpsc::channel::<RealtimeEvent>(64);
+    let sub_connection = RealtimeConnection::from_channels(sub_cmd_tx, sub_event_rx);
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn RealtimeProvider> = Arc::new(ScriptedSubagentProvider {
+        connections: Mutex::new(VecDeque::from([main_connection, sub_connection])),
+        sessions: Arc::clone(&sessions),
+    });
+
+    let monitor_rect = MonitorRect {
+        origin_x: 0,
+        origin_y: 0,
+        width: 640,
+        height: 400,
+    };
+    let controls = vec![
+        deep_control("保存", "btn_save", "Button", 100, 200, 80, 30),
+        deep_control("红色色块", "redSwatch", "DataItem", 150, 150, 40, 40),
+    ];
+    let focused = deep_control("红色色块", "redSwatch", "DataItem", 150, 150, 40, 40);
+    let uia = Arc::new(MockDeepUia {
+        controls,
+        focused: Some(focused),
+        popup_window_count: 1,
+        options_log: Arc::new(Mutex::new(Vec::new())),
+    });
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, tools) = make_executor_with_uia_provider(uia, Some(manager), None, monitor_rect);
+    let (high_res, _high_res_calls) = mock_high_res_with_raw(raw_bgra_frame(640, 400));
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let metrics = Arc::new(MetricsRegistry::new());
+    let mut engine = start_engine_with_dyn_provider(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        EngineTestExtras {
+            high_res_frame: Some(high_res),
+            metrics: Some(Arc::clone(&metrics)),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let main_server = tokio::spawn(async move {
+        expect_send_text(&mut main_cmd_rx, "定位并点击").await;
+        send_event(
+            &main_event_tx,
+            function_call_done(
+                "call_find",
+                "desktop_find_and_act",
+                r#"{"goal":"放大查看并点击保存","region_hint_image_xy":[50,50,350,260],"max_steps":5}"#,
+                Some("resp_main_1"),
+            ),
+        )
+        .await;
+        send_event(&main_event_tx, response_done("resp_main_1")).await;
+        let mut main_images = 0usize;
+        let mut main_options = Vec::new();
+        let (call_id, output, trigger) = loop {
+            match recv_command(&mut main_cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) => main_images += 1,
+                RealtimeCommand::SetNextRequestOptions(options) => main_options.push(options),
+                RealtimeCommand::SendFunctionCallOutput {
+                    output,
+                    trigger_response,
+                } => {
+                    let parsed: Value = serde_json::from_str(&output.output).expect("json output");
+                    break (output.call_id, parsed, trigger_response);
+                }
+                other => panic!("unexpected main command while waiting find_and_act: {other:?}"),
+            }
+        };
+        assert_eq!(call_id, "call_find");
+        assert!(trigger);
+        assert!(
+            main_options.is_empty(),
+            "main connection must not receive subagent extra images/options: {main_options:?}"
+        );
+        assert!(
+            main_images >= 1,
+            "main should receive verification screenshot"
+        );
+        assert_eq!(output["ok"], true);
+        assert_eq!(output["goal"], "放大查看并点击保存");
+        assert_eq!(output["steps_used"], 2);
+        assert_eq!(output["max_steps"], 5);
+        let summary = output["summary"].as_str().expect("summary");
+        assert!(summary.contains("已点击保存按钮"), "summary={summary}");
+        let actions = output["executed_actions"].as_array().expect("actions");
+        assert!(actions.iter().any(|action| action == "desktop_zoom_region"));
+        assert!(actions.iter().any(|action| action
+            .as_str()
+            .is_some_and(|label| label.starts_with("desktop_click"))));
+        assert!(output["stopped_reason"].is_null());
+        assert_eq!(output["foreground_window"]["title"], "QQ Main");
+        assert_eq!(output["focused_control"]["name"], "红色色块");
+        send_event(&main_event_tx, response_done("resp_main_2")).await;
+    });
+
+    let sub_server = tokio::spawn(async move {
+        let mut initial_image = false;
+        let mut initial_extra = false;
+        loop {
+            match recv_command(&mut sub_cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) => initial_image = true,
+                RealtimeCommand::SetNextRequestOptions(options) => {
+                    if options.extra_images.len() == 1 {
+                        initial_extra = true;
+                        assert!(options.extra_images[0].caption.contains("局部高清放大图"));
+                    }
+                }
+                RealtimeCommand::SendText {
+                    text,
+                    trigger_response,
+                } => {
+                    assert!(text.contains("放大查看并点击保存"));
+                    assert!(trigger_response);
+                    break;
+                }
+                other => panic!("unexpected sub command before SendText: {other:?}"),
+            }
+        }
+        assert!(initial_image, "subagent should receive initial screen JPEG");
+        assert!(
+            initial_extra,
+            "region_hint should attach initial SoM zoom image"
+        );
+        send_event(
+            &sub_event_tx,
+            function_call_done(
+                "sub_call_zoom",
+                "desktop_zoom_region",
+                r#"{"region_image_xy":[120,100,360,260],"annotate_som":true,"query":"红","max_marks":5}"#,
+                Some("sub_resp_1"),
+            ),
+        )
+        .await;
+        let (zoom_call_id, zoom_output, zoom_trigger, zoom_options) =
+            expect_function_output_with_options(&mut sub_cmd_rx).await;
+        assert_eq!(zoom_call_id, "sub_call_zoom");
+        assert!(zoom_trigger);
+        let zoom_options =
+            zoom_options.expect("subagent zoom should attach extra image to sub only");
+        assert_eq!(zoom_options.extra_images.len(), 1);
+        assert_eq!(zoom_output["ok"], true);
+        assert_eq!(zoom_output["rendered_marks"], 1);
+        assert_eq!(zoom_output["marks"][0]["name"], "红色色块");
+        send_event(&sub_event_tx, response_done("sub_resp_1")).await;
+        send_event(
+            &sub_event_tx,
+            function_call_done(
+                "sub_call_click",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("sub_resp_2"),
+            ),
+        )
+        .await;
+        let mut saw_click_image = false;
+        let (click_call_id, click_output, click_trigger) = loop {
+            match recv_command(&mut sub_cmd_rx).await {
+                RealtimeCommand::SendImageJpeg(_) => saw_click_image = true,
+                RealtimeCommand::SetNextRequestOptions(_) => {}
+                RealtimeCommand::SendFunctionCallOutput {
+                    output,
+                    trigger_response,
+                } => {
+                    let parsed: Value = serde_json::from_str(&output.output).expect("json output");
+                    break (output.call_id, parsed, trigger_response);
+                }
+                other => panic!("unexpected sub command while waiting click output: {other:?}"),
+            }
+        };
+        assert_eq!(click_call_id, "sub_call_click");
+        assert!(click_trigger);
+        assert_eq!(click_output["ok"], true);
+        assert_eq!(click_output["x"], 140);
+        assert_eq!(click_output["y"], 215);
+        assert!(
+            saw_click_image,
+            "subagent write action should refresh verification screenshot to sub"
+        );
+        send_event(&sub_event_tx, response_done("sub_resp_2")).await;
+        send_event(
+            &sub_event_tx,
+            RealtimeEvent::TextDone {
+                text: "已点击保存按钮".to_owned(),
+                response_id: Some("sub_resp_final".to_owned()),
+            },
+        )
+        .await;
+        send_event(&sub_event_tx, response_done("sub_resp_final")).await;
+        loop {
+            match recv_command(&mut sub_cmd_rx).await {
+                RealtimeCommand::Close => break,
+                RealtimeCommand::SendImageJpeg(_) | RealtimeCommand::SetNextRequestOptions(_) => {}
+                RealtimeCommand::SendFunctionCallOutput { .. } => {}
+                other => panic!("unexpected sub command before Close: {other:?}"),
+            }
+        }
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        engine.handle_user_text("定位并点击"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), main_server)
+        .await
+        .expect("main server timed out")
+        .expect("main server panicked");
+    tokio::time::timeout(Duration::from_secs(5), sub_server)
+        .await
+        .expect("sub server timed out")
+        .expect("sub server panicked");
+    assert_eq!(
+        tools.input_calls.lock().expect("input calls").as_slice(),
+        &["click:140,215,Left".to_owned()]
+    );
+    let recorded = sessions.lock().expect("sessions").clone();
+    assert_eq!(recorded.len(), 2, "main + one isolated subagent connection");
+    let sub_tools: Vec<&str> = recorded[1]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert_eq!(sub_tools.len(), 7);
+    for allowed in [
+        "desktop_inspect_ui",
+        "desktop_zoom_region",
+        "desktop_read_screen_text",
+        "desktop_click",
+        "desktop_type",
+        "desktop_hotkey",
+        "desktop_scroll",
+    ] {
+        assert!(sub_tools.contains(&allowed), "missing {allowed}");
+    }
+    for forbidden in [
+        "desktop_find_and_act",
+        "desktop_batch",
+        "system_shell",
+        "system_open_app",
+        "task_update_plan",
+        "discover_mcp_tools",
+    ] {
+        assert!(!sub_tools.contains(&forbidden), "leaked {forbidden}");
+    }
+    let prompt = recorded[1].instructions.as_deref().unwrap_or("");
+    assert!(prompt.contains("放大查看并点击保存"));
+    assert!(prompt.contains("最多有 5 步预算"));
+    assert_eq!(recorded[1].modalities, vec![RealtimeModality::Text]);
+    let snapshot = engine.metrics_snapshot();
+    assert_eq!(
+        snapshot.tool.tools["desktop_find_and_act"].calls, 1,
+        "outer find_and_act metric should stay single"
+    );
+    assert_eq!(
+        snapshot.tool.tools["desktop_zoom_region"].calls, 1,
+        "subagent zoom step should record its own tool metric"
+    );
+    assert_eq!(
+        snapshot.tool.tools["desktop_click"].calls, 1,
+        "subagent click step should record its own tool metric"
+    );
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[allow(clippy::type_complexity)]
+fn make_scripted_provider(
+    include_sub: bool,
+) -> (
+    Arc<dyn RealtimeProvider>,
+    Arc<Mutex<Vec<RealtimeSessionConfig>>>,
+    mpsc::Receiver<RealtimeCommand>,
+    mpsc::Sender<RealtimeEvent>,
+    Option<mpsc::Receiver<RealtimeCommand>>,
+    Option<mpsc::Sender<RealtimeEvent>>,
+) {
+    let (main_cmd_tx, main_cmd_rx) = mpsc::channel::<RealtimeCommand>(64);
+    let (main_event_tx, main_event_rx) = mpsc::channel::<RealtimeEvent>(64);
+    let main_connection = RealtimeConnection::from_channels(main_cmd_tx, main_event_rx);
+    let mut connections = VecDeque::from([main_connection]);
+    let mut sub_cmd_rx = None;
+    let mut sub_event_tx = None;
+    if include_sub {
+        let (sub_cmd_tx, sub_cmd_rx_inner) = mpsc::channel::<RealtimeCommand>(64);
+        let (sub_event_tx_inner, sub_event_rx) = mpsc::channel::<RealtimeEvent>(64);
+        connections.push_back(RealtimeConnection::from_channels(sub_cmd_tx, sub_event_rx));
+        sub_cmd_rx = Some(sub_cmd_rx_inner);
+        sub_event_tx = Some(sub_event_tx_inner);
+    }
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn RealtimeProvider> = Arc::new(ScriptedSubagentProvider {
+        connections: Mutex::new(connections),
+        sessions: Arc::clone(&sessions),
+    });
+    (
+        provider,
+        sessions,
+        main_cmd_rx,
+        main_event_tx,
+        sub_cmd_rx,
+        sub_event_tx,
+    )
+}
+
+#[tokio::test]
+async fn desktop_find_and_act_subagent_max_steps_stops_and_enables_thinking() {
+    let (provider, sessions, mut main_cmd_rx, main_event_tx, sub_cmd_rx, sub_event_tx) =
+        make_scripted_provider(true);
+    let mut sub_cmd_rx = sub_cmd_rx.expect("sub cmd rx");
+    let sub_event_tx = sub_event_tx.expect("sub event tx");
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let uia = Arc::new(MockDeepUia {
+        controls: Vec::new(),
+        focused: None,
+        popup_window_count: 0,
+        options_log: Arc::new(Mutex::new(Vec::new())),
+    });
+    let (executor, _tools) = make_executor_with_uia_provider(uia, Some(manager), None, monitor());
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_with_dyn_provider(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        EngineTestExtras::default(),
+    )
+    .await;
+    let main_server = tokio::spawn(async move {
+        expect_send_text(&mut main_cmd_rx, "子流程步数").await;
+        send_event(
+            &main_event_tx,
+            function_call_done(
+                "call_find_cap",
+                "desktop_find_and_act",
+                r#"{"goal":"检查控件但不超步数","max_steps":1}"#,
+                Some("resp_main_1"),
+            ),
+        )
+        .await;
+        send_event(&main_event_tx, response_done("resp_main_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut main_cmd_rx).await;
+        assert_eq!(call_id, "call_find_cap");
+        assert!(trigger);
+        assert_eq!(
+            options
+                .expect("max steps failure should enable thinking")
+                .thinking
+                .as_deref(),
+            Some("enabled")
+        );
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["stopped_reason"], "subagent_max_steps_reached");
+        assert_eq!(output["steps_used"], 1);
+        assert_eq!(output["max_steps"], 1);
+        send_event(&main_event_tx, response_done("resp_main_2")).await;
+    });
+    let sub_server = tokio::spawn(async move {
+        loop {
+            match recv_command(&mut sub_cmd_rx).await {
+                RealtimeCommand::SendText {
+                    trigger_response, ..
+                } => {
+                    assert!(trigger_response);
+                    break;
+                }
+                RealtimeCommand::SendImageJpeg(_) | RealtimeCommand::SetNextRequestOptions(_) => {}
+                other => panic!("unexpected sub command before SendText: {other:?}"),
+            }
+        }
+        send_event(
+            &sub_event_tx,
+            function_call_done("sub_step_1", "desktop_inspect_ui", "{}", Some("sub_resp_1")),
+        )
+        .await;
+        let (call_id, output, trigger, _) =
+            expect_function_output_with_options(&mut sub_cmd_rx).await;
+        assert_eq!(call_id, "sub_step_1");
+        assert!(trigger);
+        assert_eq!(output["ok"], true);
+        send_event(&sub_event_tx, response_done("sub_resp_1")).await;
+        send_event(
+            &sub_event_tx,
+            function_call_done("sub_step_2", "desktop_inspect_ui", "{}", Some("sub_resp_2")),
+        )
+        .await;
+        loop {
+            match recv_command(&mut sub_cmd_rx).await {
+                RealtimeCommand::Close => break,
+                RealtimeCommand::SendFunctionCallOutput { .. } => {
+                    panic!("subagent over-budget step must not execute");
+                }
+                RealtimeCommand::SendImageJpeg(_) | RealtimeCommand::SetNextRequestOptions(_) => {}
+                other => panic!("unexpected sub command before Close: {other:?}"),
+            }
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        engine.handle_user_text("子流程步数"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), main_server)
+        .await
+        .expect("main server timed out")
+        .expect("main server panicked");
+    tokio::time::timeout(Duration::from_secs(5), sub_server)
+        .await
+        .expect("sub server timed out")
+        .expect("sub server panicked");
+    assert_eq!(sessions.lock().expect("sessions").len(), 2);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn desktop_find_and_act_subagent_aborts_immediately_on_kill_or_user_abort_and_closes() {
+    for via_abort_handle in [false, true] {
+        let (provider, sessions, mut main_cmd_rx, main_event_tx, sub_cmd_rx, sub_event_tx) =
+            make_scripted_provider(true);
+        let mut sub_cmd_rx = sub_cmd_rx.expect("sub cmd rx");
+        let _sub_event_tx = sub_event_tx.expect("sub event tx");
+        let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+        let uia = Arc::new(MockDeepUia {
+            controls: Vec::new(),
+            focused: None,
+            popup_window_count: 0,
+            options_log: Arc::new(Mutex::new(Vec::new())),
+        });
+        let (executor, _tools) =
+            make_executor_with_uia_provider(uia, Some(manager), None, monitor());
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut engine = start_engine_with_dyn_provider(
+            &provider,
+            executor,
+            confirmation,
+            Arc::clone(&factory),
+            ExecutionMode::Drive,
+            EngineTestExtras::default(),
+        )
+        .await;
+        let abort_handle = engine.abort_handle();
+        let (started_tx, mut started_rx) = mpsc::channel::<()>(1);
+        let main_server = tokio::spawn(async move {
+            expect_send_text(&mut main_cmd_rx, "急停子流程").await;
+            send_event(
+                &main_event_tx,
+                function_call_done(
+                    "call_find_abort",
+                    "desktop_find_and_act",
+                    r#"{"goal":"等待被中断","max_steps":3}"#,
+                    Some("resp_main_abort"),
+                ),
+            )
+            .await;
+            send_event(&main_event_tx, response_done("resp_main_abort")).await;
+        });
+        let sub_server = tokio::spawn(async move {
+            loop {
+                match recv_command(&mut sub_cmd_rx).await {
+                    RealtimeCommand::SendText { .. } => break,
+                    RealtimeCommand::SendImageJpeg(_)
+                    | RealtimeCommand::SetNextRequestOptions(_) => {}
+                    other => panic!("unexpected sub command before SendText: {other:?}"),
+                }
+            }
+            let _ = started_tx.send(()).await;
+            loop {
+                match recv_command(&mut sub_cmd_rx).await {
+                    RealtimeCommand::Close => break,
+                    RealtimeCommand::SendFunctionCallOutput { .. } => {
+                        panic!("aborted subagent must not emit function output");
+                    }
+                    RealtimeCommand::SendImageJpeg(_)
+                    | RealtimeCommand::SetNextRequestOptions(_) => {}
+                    other => panic!("unexpected sub command while aborting: {other:?}"),
+                }
+            }
+        });
+        let mut turn = Box::pin(engine.handle_user_text("急停子流程"));
+        tokio::select! {
+            result = &mut turn => panic!("turn ended before subagent started: {result:?}"),
+            started = started_rx.recv() => assert!(started.is_some()),
+        }
+        if via_abort_handle {
+            abort_handle.cancel();
+        } else {
+            factory.current_token().cancel();
+        }
+        tokio::time::timeout(Duration::from_secs(5), &mut turn)
+            .await
+            .expect("abort timed out")
+            .expect("aborted turn should finish cleanly");
+        drop(turn);
+        tokio::time::timeout(Duration::from_secs(5), main_server)
+            .await
+            .expect("main server timed out")
+            .expect("main server panicked");
+        tokio::time::timeout(Duration::from_secs(5), sub_server)
+            .await
+            .expect("sub server timed out")
+            .expect("sub server panicked");
+        assert_eq!(engine.state(), dive_core::SessionState::Listening);
+        assert_eq!(
+            sessions.lock().expect("sessions").len(),
+            2,
+            "main + sub connection should have been opened"
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn desktop_find_and_act_subagent_confirmation_approval_and_rejection() {
+    for allow in [true, false] {
+        let (provider, _sessions, mut main_cmd_rx, main_event_tx, sub_cmd_rx, sub_event_tx) =
+            make_scripted_provider(true);
+        let mut sub_cmd_rx = sub_cmd_rx.expect("sub cmd rx");
+        let sub_event_tx = sub_event_tx.expect("sub event tx");
+        let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+        let uia = Arc::new(MockDeepUia {
+            controls: high_risk_delete_controls(),
+            focused: None,
+            popup_window_count: 0,
+            options_log: Arc::new(Mutex::new(Vec::new())),
+        });
+        let overlay = Arc::new(MockOverlay::new(true));
+        let overlay_trait: Arc<dyn OverlayController> = overlay.clone();
+        let (executor, tools) = make_executor_with_uia_provider(
+            uia,
+            Some(manager),
+            Some(Arc::clone(&overlay_trait)),
+            monitor(),
+        );
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation_calls = Arc::new(Mutex::new(Vec::new()));
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow,
+            calls: Arc::clone(&confirmation_calls),
+        });
+        let mut engine = start_engine_with_dyn_provider(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+            EngineTestExtras {
+                overlay: Some(overlay_trait),
+                ..EngineTestExtras::default()
+            },
+        )
+        .await;
+        let main_server = tokio::spawn(async move {
+            expect_send_text(&mut main_cmd_rx, "子流程删除").await;
+            send_event(
+                &main_event_tx,
+                function_call_done(
+                    "call_find_confirm",
+                    "desktop_find_and_act",
+                    r#"{"goal":"删除条目","max_steps":3}"#,
+                    Some("resp_main_1"),
+                ),
+            )
+            .await;
+            send_event(&main_event_tx, response_done("resp_main_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut main_cmd_rx).await;
+            assert_eq!(call_id, "call_find_confirm");
+            if allow {
+                assert!(trigger);
+                assert!(options.is_none());
+                assert_eq!(output["ok"], true);
+                assert!(output["summary"]
+                    .as_str()
+                    .is_some_and(|summary| summary.contains("已删除")));
+                send_event(&main_event_tx, response_done("resp_main_2")).await;
+            } else {
+                assert!(!trigger);
+                assert!(options.is_none());
+                assert_eq!(output["ok"], false);
+                assert_eq!(output["stopped_reason"], "user_rejected");
+                assert_eq!(output["code"], "user_rejected");
+            }
+        });
+        let sub_server = tokio::spawn(async move {
+            loop {
+                match recv_command(&mut sub_cmd_rx).await {
+                    RealtimeCommand::SendText { .. } => break,
+                    RealtimeCommand::SendImageJpeg(_)
+                    | RealtimeCommand::SetNextRequestOptions(_) => {}
+                    other => panic!("unexpected sub command before SendText: {other:?}"),
+                }
+            }
+            send_event(
+                &sub_event_tx,
+                function_call_done(
+                    "sub_delete_click",
+                    "desktop_click",
+                    r#"{"target":"删除"}"#,
+                    Some("sub_resp_1"),
+                ),
+            )
+            .await;
+            if allow {
+                let (call_id, output, trigger, _) =
+                    expect_function_output_with_options(&mut sub_cmd_rx).await;
+                assert_eq!(call_id, "sub_delete_click");
+                assert!(trigger);
+                assert_eq!(output["ok"], true);
+                assert_eq!(output["x"], 250);
+                assert_eq!(output["y"], 320);
+                send_event(&sub_event_tx, response_done("sub_resp_1")).await;
+                send_event(
+                    &sub_event_tx,
+                    RealtimeEvent::TextDone {
+                        text: "已删除".to_owned(),
+                        response_id: Some("sub_resp_final".to_owned()),
+                    },
+                )
+                .await;
+                send_event(&sub_event_tx, response_done("sub_resp_final")).await;
+            }
+            loop {
+                match recv_command(&mut sub_cmd_rx).await {
+                    RealtimeCommand::Close => break,
+                    RealtimeCommand::SendFunctionCallOutput { .. } if !allow => {
+                        panic!("rejected subagent click must not emit output");
+                    }
+                    RealtimeCommand::SendFunctionCallOutput { .. }
+                    | RealtimeCommand::SendImageJpeg(_)
+                    | RealtimeCommand::SetNextRequestOptions(_) => {}
+                    other => panic!("unexpected sub command before Close: {other:?}"),
+                }
+            }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            engine.handle_user_text("子流程删除"),
+        )
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), main_server)
+            .await
+            .expect("main server timed out")
+            .expect("main server panicked");
+        tokio::time::timeout(Duration::from_secs(5), sub_server)
+            .await
+            .expect("sub server timed out")
+            .expect("sub server panicked");
+        assert_eq!(confirmation_calls.lock().expect("calls").len(), 1);
+        if allow {
+            assert_eq!(
+                tools.input_calls.lock().expect("input calls").as_slice(),
+                &["click:250,320,Left".to_owned()]
+            );
+        } else {
+            assert!(tools.input_calls.lock().expect("input calls").is_empty());
+            assert!(overlay.commands().contains(&OverlayCommand::Clear));
+        }
+        assert_eq!(engine.state(), dive_core::SessionState::Listening);
+        engine.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn desktop_find_and_act_guide_privacy_and_missing_provider_paths() {
+    // Guide mode: guide_only, no sub connection.
+    {
+        let (provider, sessions, mut main_cmd_rx, main_event_tx, _sub_rx, _sub_tx) =
+            make_scripted_provider(false);
+        let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+        let uia = Arc::new(MockDeepUia {
+            controls: Vec::new(),
+            focused: None,
+            popup_window_count: 0,
+            options_log: Arc::new(Mutex::new(Vec::new())),
+        });
+        let (executor, _tools) =
+            make_executor_with_uia_provider(uia, Some(manager), None, monitor());
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut engine = start_engine_with_dyn_provider(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Guide,
+            EngineTestExtras::default(),
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut main_cmd_rx, "查找控件").await;
+            send_event(
+                &main_event_tx,
+                function_call_done(
+                    "call_find_guide",
+                    "desktop_find_and_act",
+                    r#"{"goal":"查找控件"}"#,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&main_event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut main_cmd_rx).await;
+            assert_eq!(call_id, "call_find_guide");
+            assert!(trigger);
+            assert!(options.is_none());
+            assert_eq!(output["guide_only"], true);
+            send_event(&main_event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("查找控件"))
+            .await
+            .expect("turn timed out")
+            .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(sessions.lock().expect("sessions").len(), 1);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    // Privacy window: privacy_paused, no sub connection.
+    {
+        let (provider, sessions, mut main_cmd_rx, main_event_tx, _sub_rx, _sub_tx) =
+            make_scripted_provider(false);
+        let manager = Arc::new(MockWindowManager::with_foreground(
+            "1Password - Vault",
+            "1Password.exe",
+        ));
+        let uia = Arc::new(MockDeepUia {
+            controls: Vec::new(),
+            focused: None,
+            popup_window_count: 0,
+            options_log: Arc::new(Mutex::new(Vec::new())),
+        });
+        let (executor, _tools) =
+            make_executor_with_uia_provider(uia, Some(manager), None, monitor());
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let filter = Arc::new(PrivacyFilter::from_patterns(&["(?i)1password"]).expect("filter"));
+        let mut engine = start_engine_with_dyn_provider(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+            EngineTestExtras {
+                privacy_filter: Some(filter),
+                ..EngineTestExtras::default()
+            },
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut main_cmd_rx, "隐私定位").await;
+            send_event(
+                &main_event_tx,
+                function_call_done(
+                    "call_find_private",
+                    "desktop_find_and_act",
+                    r#"{"goal":"查找控件"}"#,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&main_event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut main_cmd_rx).await;
+            assert_eq!(call_id, "call_find_private");
+            assert!(trigger);
+            assert!(options.is_none());
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["code"], "privacy_paused");
+            send_event(&main_event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("隐私定位"))
+            .await
+            .expect("turn timed out")
+            .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        assert_eq!(sessions.lock().expect("sessions").len(), 1);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    // Missing realtime_provider injection: graceful subagent_unavailable.
+    {
+        let (provider, mut main_cmd_rx, main_event_tx) = mock_provider();
+        let (executor, _tools) = make_executor(Vec::new(), false, Duration::ZERO);
+        let factory = Arc::new(MockKillSwitchFactory::new());
+        let confirmation = Arc::new(MockConfirmationHandler {
+            allow: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut engine = start_engine(
+            &provider,
+            executor,
+            confirmation,
+            factory,
+            ExecutionMode::Drive,
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            expect_send_text(&mut main_cmd_rx, "无Provider定位").await;
+            send_event(
+                &main_event_tx,
+                function_call_done(
+                    "call_find_unavailable",
+                    "desktop_find_and_act",
+                    r#"{"goal":"查找控件"}"#,
+                    Some("resp_1"),
+                ),
+            )
+            .await;
+            send_event(&main_event_tx, response_done("resp_1")).await;
+            let (call_id, output, trigger, options) =
+                expect_function_output_with_options(&mut main_cmd_rx).await;
+            assert_eq!(call_id, "call_find_unavailable");
+            assert!(trigger);
+            assert!(options.is_none());
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["code"], "subagent_unavailable");
+            assert_eq!(
+                output["message"],
+                "未配置子流程 Provider，请直接使用 desktop_inspect_ui / desktop_zoom_region 完成定位。"
+            );
+            send_event(&main_event_tx, response_done("resp_2")).await;
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.handle_user_text("无Provider定位"),
+        )
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server panicked");
+        engine.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn parallel_zoom_and_task_plan_keep_extra_images_sticky_until_response_done() {
+    let monitor_rect = MonitorRect {
+        origin_x: 0,
+        origin_y: 0,
+        width: 640,
+        height: 400,
+    };
+    let uia = Arc::new(MockDeepUia {
+        controls: vec![deep_control(
+            "红色色块",
+            "redSwatch",
+            "DataItem",
+            150,
+            150,
+            40,
+            40,
+        )],
+        focused: None,
+        popup_window_count: 0,
+        options_log: Arc::new(Mutex::new(Vec::new())),
+    });
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    let (executor, _tools) =
+        make_executor_with_uia_provider(uia, Some(manager), None, monitor_rect);
+    let (high_res, _high_res_calls) = mock_high_res_with_raw(raw_bgra_frame(640, 400));
+    let (provider, mut cmd_rx, event_tx) = mock_provider();
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut engine = start_engine_extended(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        None,
+        None,
+        None,
+        None,
+        0,
+        EngineTestExtras {
+            high_res_frame: Some(high_res),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+
+    let server = tokio::spawn(async move {
+        expect_send_text(&mut cmd_rx, "并行放大").await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_zoom_parallel",
+                "desktop_zoom_region",
+                r#"{"region_image_xy":[100,100,400,300],"max_marks":5}"#,
+                Some("resp_parallel"),
+            ),
+        )
+        .await;
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_plan_parallel",
+                "task_update_plan",
+                r#"{"goal":"并行覆盖测试","steps":[{"title":"查看色块","status":"in_progress"}]}"#,
+                Some("resp_parallel"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_parallel")).await;
+
+        let (zoom_id, zoom_output, zoom_trigger, zoom_options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(zoom_id, "call_zoom_parallel");
+        assert!(zoom_trigger);
+        assert_eq!(zoom_output["ok"], true);
+        let zoom_options = zoom_options.expect("zoom options");
+        assert_eq!(zoom_options.extra_images.len(), 1);
+
+        let (plan_id, plan_output, plan_trigger, plan_options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(plan_id, "call_plan_parallel");
+        assert!(plan_trigger);
+        assert_eq!(plan_output["ok"], true);
+        let plan_options = plan_options.expect("parallel plan options");
+        assert_eq!(
+            plan_options.extra_images.len(),
+            1,
+            "parallel sibling must not overwrite/drop sticky zoom extra_images"
+        );
+        assert!(plan_options
+            .observation_note
+            .as_deref()
+            .is_some_and(|note| note.contains("[当前任务进度]")));
+
+        send_event(
+            &event_tx,
+            function_call_done(
+                "call_after_parallel",
+                "desktop_inspect_ui",
+                "{}",
+                Some("resp_after"),
+            ),
+        )
+        .await;
+        send_event(&event_tx, response_done("resp_after")).await;
+        let (after_id, after_output, after_trigger, after_options) =
+            expect_function_output_with_options(&mut cmd_rx).await;
+        assert_eq!(after_id, "call_after_parallel");
+        assert!(after_trigger);
+        assert_eq!(after_output["ok"], true);
+        let after_options = after_options.expect("plan note still present");
+        assert!(
+            after_options.extra_images.is_empty(),
+            "extra_images must clear after ResponseDone, got {:?}",
+            after_options.extra_images
+        );
+        send_event(&event_tx, response_done("resp_final")).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.handle_user_text("并行放大"))
+        .await
+        .expect("turn timed out")
+        .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server timed out")
+        .expect("server panicked");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn apply_batch_drift_guard_ignores_own_process_and_expires_openapp_grace() {
+    let mut expected_hwnd = Some(0x100);
+    let mut expected_pid = Some(500);
+    let mut seen: std::collections::HashSet<isize> = std::collections::HashSet::from([0x100]);
+    let mut expect_window_change = false;
+    let mut until: Option<Instant> = None;
+    let own_process_window = WindowInfo {
+        hwnd: 0x999,
+        pid: std::process::id(),
+        title: "ClawerDive".to_owned(),
+        process_name: "clawerdive.exe".to_owned(),
+        bounds: monitor(),
+        is_visible: true,
+        is_minimized: false,
+        is_foreground: true,
+    };
+    let drift = super::engine::apply_batch_drift_guard(
+        &mut expected_hwnd,
+        &mut expected_pid,
+        &mut seen,
+        &mut expect_window_change,
+        &mut until,
+        Some(&own_process_window),
+        false,
+    );
+    assert!(drift.is_none());
+    assert_eq!(expected_hwnd, Some(0x100));
+    assert_eq!(expected_pid, Some(500));
+    assert!(!seen.contains(&0x999));
+    assert!(seen.contains(&0x100));
+
+    let other_process_window = WindowInfo {
+        hwnd: 0x888,
+        pid: 600,
+        title: "Chrome".to_owned(),
+        process_name: "chrome.exe".to_owned(),
+        bounds: monitor(),
+        is_visible: true,
+        is_minimized: false,
+        is_foreground: true,
+    };
+    // Expired OpenApp grace: cross-process focus steal must hard stop.
+    expect_window_change = true;
+    until = Some(Instant::now() - Duration::from_millis(1));
+    let drift = super::engine::apply_batch_drift_guard(
+        &mut expected_hwnd,
+        &mut expected_pid,
+        &mut seen,
+        &mut expect_window_change,
+        &mut until,
+        Some(&other_process_window),
+        false,
+    );
+    assert_eq!(drift, Some(false));
+    assert_eq!(expected_hwnd, Some(0x100));
+    assert_eq!(expected_pid, Some(500));
+
+    // Active grace still rebaselines to the OpenApp target window.
+    expect_window_change = true;
+    until = Some(Instant::now() + Duration::from_secs(1));
+    let drift = super::engine::apply_batch_drift_guard(
+        &mut expected_hwnd,
+        &mut expected_pid,
+        &mut seen,
+        &mut expect_window_change,
+        &mut until,
+        Some(&other_process_window),
+        false,
+    );
+    assert!(drift.is_none());
+    assert_eq!(expected_hwnd, Some(0x888));
+    assert_eq!(expected_pid, Some(600));
+    assert!(!expect_window_change);
+}
+
+#[tokio::test]
+async fn localize_with_uia_skips_global_deep_query_after_slow_local_region() {
+    struct SlowLocalDeepUia {
+        calls: Arc<AtomicUsize>,
+    }
+    impl UiaProvider for SlowLocalDeepUia {
+        fn foreground_tree(&self, _limit: usize) -> Result<UiaTreeSnapshot, WindowsError> {
+            Ok(UiaTreeSnapshot {
+                controls: Vec::new(),
+                elapsed_ms: 1.0,
+                visited_nodes: 0,
+                truncated: false,
+                timed_out: false,
+            })
+        }
+        fn inspect_with_options(
+            &self,
+            options: &UiaQueryOptions,
+        ) -> Result<dive_windows::UiaInspectResult, WindowsError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if options.region.is_some() {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Ok(dive_windows::UiaInspectResult {
+                tree: UiaTreeSnapshot {
+                    controls: Vec::new(),
+                    elapsed_ms: 250.0,
+                    visited_nodes: 0,
+                    truncated: false,
+                    timed_out: false,
+                },
+                focused: None,
+                popup_window_count: 0,
+            })
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let uia = Arc::new(SlowLocalDeepUia {
+        calls: Arc::clone(&calls),
+    });
+    let (executor, _tools) = make_executor_with_uia_provider(uia, None, None, monitor());
+    let started = Instant::now();
+    let attempt = executor
+        .localize_with_uia("自绘目标", Some(NormalizedPoint { x: 500.0, y: 500.0 }))
+        .await;
+    assert!(matches!(attempt, LocalizationAttempt::NeedsGrounding(_)));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "slow local region query must skip the second global deep scan"
+    );
+    assert!(started.elapsed() < Duration::from_millis(450));
+}
+
+struct PrivacySwitchingProvider {
+    connections: Mutex<VecDeque<RealtimeConnection>>,
+    sessions: Arc<Mutex<Vec<RealtimeSessionConfig>>>,
+    manager: Arc<MockWindowManager>,
+}
+
+impl RealtimeProvider for PrivacySwitchingProvider {
+    fn provider_name(&self) -> &str {
+        "privacy-switching-provider"
+    }
+
+    fn model_name(&self) -> &str {
+        "privacy-switching-model"
+    }
+
+    fn connect(
+        &self,
+        session: RealtimeSessionConfig,
+    ) -> BoxFuture<'_, Result<RealtimeConnection, ProviderError>> {
+        let index = if let Ok(mut sessions) = self.sessions.lock() {
+            let index = sessions.len();
+            sessions.push(session);
+            index
+        } else {
+            0
+        };
+        if index == 1 {
+            set_mock_foreground_pid(
+                &self.manager,
+                0x444,
+                600,
+                "1Password - Vault",
+                "1Password.exe",
+            );
+        }
+        let connection = self
+            .connections
+            .lock()
+            .ok()
+            .and_then(|mut queue| queue.pop_front());
+        Box::pin(async move {
+            connection.ok_or_else(|| {
+                ProviderError::Connection("privacy provider has no connection".to_owned())
+            })
+        })
+    }
+}
+
+struct PrivacyAfterClickInput {
+    manager: Arc<MockWindowManager>,
+}
+
+impl InputController for PrivacyAfterClickInput {
+    fn move_cursor(&mut self, _point: PhysicalPoint) -> Result<(), WindowsError> {
+        Ok(())
+    }
+    fn click(&mut self, _point: PhysicalPoint, _button: MouseButton) -> Result<(), WindowsError> {
+        set_mock_foreground_pid(
+            &self.manager,
+            0x444,
+            600,
+            "1Password - Vault",
+            "1Password.exe",
+        );
+        Ok(())
+    }
+    fn double_click(&mut self, _point: PhysicalPoint) -> Result<(), WindowsError> {
+        Ok(())
+    }
+    fn scroll(
+        &mut self,
+        _direction: ScrollDirection,
+        _amount: i32,
+        _at: Option<PhysicalPoint>,
+    ) -> Result<(), WindowsError> {
+        Ok(())
+    }
+    fn hotkey(&mut self, _keys: &[VirtualKey]) -> Result<(), WindowsError> {
+        Ok(())
+    }
+    fn type_text(&mut self, _text: &str) -> Result<(), WindowsError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn subagent_privacy_switch_after_connect_blocks_before_any_image_upload() {
+    let (main_cmd_tx, mut main_cmd_rx) = mpsc::channel::<RealtimeCommand>(64);
+    let (main_event_tx, main_event_rx) = mpsc::channel::<RealtimeEvent>(64);
+    let main_connection = RealtimeConnection::from_channels(main_cmd_tx, main_event_rx);
+    let (sub_cmd_tx, mut sub_cmd_rx) = mpsc::channel::<RealtimeCommand>(64);
+    let (sub_event_tx, sub_event_rx) = mpsc::channel::<RealtimeEvent>(64);
+    let _sub_event_tx = sub_event_tx;
+    let sub_connection = RealtimeConnection::from_channels(sub_cmd_tx, sub_event_rx);
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    set_mock_foreground_pid(&manager, 0x100, 500, "QQ Main", "QQ.exe");
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn RealtimeProvider> = Arc::new(PrivacySwitchingProvider {
+        connections: Mutex::new(VecDeque::from([main_connection, sub_connection])),
+        sessions: Arc::clone(&sessions),
+        manager: Arc::clone(&manager),
+    });
+    let uia = Arc::new(MockDeepUia {
+        controls: Vec::new(),
+        focused: None,
+        popup_window_count: 0,
+        options_log: Arc::new(Mutex::new(Vec::new())),
+    });
+    let (executor, _tools) =
+        make_executor_with_uia_provider(uia, Some(Arc::clone(&manager)), None, monitor());
+    let (high_res, _high_res_calls) = mock_high_res_with_raw(raw_bgra_frame(640, 400));
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let filter = Arc::new(PrivacyFilter::from_patterns(&["(?i)1password"]).expect("filter"));
+    let mut engine = start_engine_with_dyn_provider(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        EngineTestExtras {
+            high_res_frame: Some(high_res),
+            privacy_filter: Some(filter),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let main_server = tokio::spawn(async move {
+        expect_send_text(&mut main_cmd_rx, "隐私切换定位").await;
+        send_event(
+            &main_event_tx,
+            function_call_done(
+                "call_find_privacy_connect",
+                "desktop_find_and_act",
+                r#"{"goal":"找按钮"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&main_event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut main_cmd_rx).await;
+        assert_eq!(call_id, "call_find_privacy_connect");
+        assert!(trigger);
+        assert!(options.is_none());
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["code"], "privacy_paused");
+        assert_eq!(output["stopped_reason"], "privacy_paused");
+        send_event(&main_event_tx, response_done("resp_2")).await;
+    });
+    let sub_server = tokio::spawn(async move {
+        match recv_command(&mut sub_cmd_rx).await {
+            RealtimeCommand::Close => {}
+            RealtimeCommand::SendImageJpeg(_) => {
+                panic!("privacy window must not upload initial image to sub")
+            }
+            RealtimeCommand::SendText { .. } | RealtimeCommand::SendFunctionCallOutput { .. } => {
+                panic!("privacy switch after connect must early-exit before sub loop")
+            }
+            RealtimeCommand::SetNextRequestOptions(_) => {
+                panic!("privacy switch after connect must not attach sub options")
+            }
+            other => panic!("unexpected sub command: {other:?}"),
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("隐私切换定位"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), main_server)
+        .await
+        .expect("main server timed out")
+        .expect("main server panicked");
+    tokio::time::timeout(Duration::from_secs(5), sub_server)
+        .await
+        .expect("sub server timed out")
+        .expect("sub server panicked");
+    assert_eq!(sessions.lock().expect("sessions").len(), 2);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn subagent_privacy_switch_after_write_blocks_verification_upload_and_stops() {
+    let (main_cmd_tx, mut main_cmd_rx) = mpsc::channel::<RealtimeCommand>(64);
+    let (main_event_tx, main_event_rx) = mpsc::channel::<RealtimeEvent>(64);
+    let main_connection = RealtimeConnection::from_channels(main_cmd_tx, main_event_rx);
+    let (sub_cmd_tx, mut sub_cmd_rx) = mpsc::channel::<RealtimeCommand>(64);
+    let (sub_event_tx, sub_event_rx) = mpsc::channel::<RealtimeEvent>(64);
+    let sub_connection = RealtimeConnection::from_channels(sub_cmd_tx, sub_event_rx);
+    let manager = Arc::new(MockWindowManager::with_foreground("QQ Main", "QQ.exe"));
+    set_mock_foreground_pid(&manager, 0x100, 500, "QQ Main", "QQ.exe");
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn RealtimeProvider> = Arc::new(ScriptedSubagentProvider {
+        connections: Mutex::new(VecDeque::from([main_connection, sub_connection])),
+        sessions: Arc::clone(&sessions),
+    });
+    let uia = Arc::new(MockDeepUia {
+        controls: vec![deep_control("保存", "btn_save", "Button", 100, 200, 80, 30)],
+        focused: None,
+        popup_window_count: 0,
+        options_log: Arc::new(Mutex::new(Vec::new())),
+    });
+    let clipboard = MockClipboard {
+        state: Arc::new(Mutex::new(Some("original".to_owned()))),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let system = MockSystem {
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let executor = Arc::new(
+        DesktopToolExecutor::new(
+            Box::new(PrivacyAfterClickInput {
+                manager: Arc::clone(&manager),
+            }),
+            uia,
+            Arc::new(clipboard),
+            Arc::new(system),
+            monitor(),
+            false,
+        )
+        .with_window_manager(manager),
+    );
+    let factory = Arc::new(MockKillSwitchFactory::new());
+    let confirmation = Arc::new(MockConfirmationHandler {
+        allow: true,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let filter = Arc::new(PrivacyFilter::from_patterns(&["(?i)1password"]).expect("filter"));
+    let mut engine = start_engine_with_dyn_provider(
+        &provider,
+        executor,
+        confirmation,
+        factory,
+        ExecutionMode::Drive,
+        EngineTestExtras {
+            privacy_filter: Some(filter),
+            ..EngineTestExtras::default()
+        },
+    )
+    .await;
+    let main_server = tokio::spawn(async move {
+        expect_send_text(&mut main_cmd_rx, "隐私写操作").await;
+        send_event(
+            &main_event_tx,
+            function_call_done(
+                "call_find_privacy_write",
+                "desktop_find_and_act",
+                r#"{"goal":"点击保存并触发隐私"}"#,
+                Some("resp_1"),
+            ),
+        )
+        .await;
+        send_event(&main_event_tx, response_done("resp_1")).await;
+        let (call_id, output, trigger, options) =
+            expect_function_output_with_options(&mut main_cmd_rx).await;
+        assert_eq!(call_id, "call_find_privacy_write");
+        assert!(trigger);
+        assert_eq!(
+            options
+                .expect("failure should enable thinking")
+                .thinking
+                .as_deref(),
+            Some("enabled")
+        );
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["stopped_reason"], "privacy_paused");
+        send_event(&main_event_tx, response_done("resp_2")).await;
+    });
+    let sub_server = tokio::spawn(async move {
+        loop {
+            match recv_command(&mut sub_cmd_rx).await {
+                RealtimeCommand::SendText { .. } => break,
+                RealtimeCommand::SendImageJpeg(_) | RealtimeCommand::SetNextRequestOptions(_) => {}
+                other => panic!("unexpected sub command before SendText: {other:?}"),
+            }
+        }
+        send_event(
+            &sub_event_tx,
+            function_call_done(
+                "sub_privacy_click",
+                "desktop_click",
+                r#"{"target":"保存"}"#,
+                Some("sub_resp_1"),
+            ),
+        )
+        .await;
+        match recv_command(&mut sub_cmd_rx).await {
+            RealtimeCommand::Close => {}
+            RealtimeCommand::SendImageJpeg(_) => {
+                panic!("privacy switch after write must not send verification image to sub")
+            }
+            RealtimeCommand::SendFunctionCallOutput { output, .. } => {
+                panic!(
+                    "privacy switch after write must stop before forwarding output: {}",
+                    output.output
+                )
+            }
+            RealtimeCommand::SetNextRequestOptions(_) => {
+                panic!("privacy switch after write must not attach further options")
+            }
+            other => panic!("unexpected sub command after click: {other:?}"),
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.handle_user_text("隐私写操作"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn succeeded");
+    tokio::time::timeout(Duration::from_secs(5), main_server)
+        .await
+        .expect("main server timed out")
+        .expect("main server panicked");
+    tokio::time::timeout(Duration::from_secs(5), sub_server)
+        .await
+        .expect("sub server timed out")
+        .expect("sub server panicked");
     engine.shutdown().await.expect("shutdown");
 }

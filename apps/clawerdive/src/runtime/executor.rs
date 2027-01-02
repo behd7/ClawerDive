@@ -5,7 +5,7 @@
 //! no Win32 calls and is exercised with mocks in unit tests.
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dive_core::metrics::LocalizationSource;
 use dive_core::ActionId;
@@ -14,8 +14,8 @@ use dive_windows::coords::normalized_to_physical;
 use dive_windows::{
     clamp_point_to_monitor, match_uia_control, ClipboardProvider, InputController, MonitorRect,
     MouseButton, NormalizedPoint, OverlayColor, OverlayCommand, OverlayController, PhysicalPoint,
-    UiaControlSnapshot, UiaMatchKind, UiaProvider, VirtualKey, WindowInfo, WindowManager,
-    WindowsError, DEFAULT_UIA_CONFIDENCE_THRESHOLD,
+    UiaControlSnapshot, UiaInspectResult, UiaMatchKind, UiaProvider, UiaQueryOptions, VirtualKey,
+    WindowInfo, WindowManager, WindowsError, DEFAULT_UIA_CONFIDENCE_THRESHOLD,
 };
 use serde_json::{json, Value};
 
@@ -267,7 +267,21 @@ impl DesktopToolExecutor {
         joined.ok()?.ok()?
     }
 
-    /// Run the L1 UIA pass for a semantic target.
+    /// Deep UIA inspection with options (popups/region/query/focused).
+    pub async fn inspect_ui_with_options(
+        &self,
+        options: UiaQueryOptions,
+    ) -> Result<UiaInspectResult, WindowsError> {
+        let uia = Arc::clone(&self.uia);
+        tokio::task::spawn_blocking(move || uia.inspect_with_options(&options))
+            .await
+            .map_err(|error| {
+                WindowsError::Platform(format!("blocking deep UIA task failed: {error}"))
+            })?
+    }
+
+    /// Run the L1 UIA pass for a semantic target: local approx-region first,
+    /// then a global keyword-filtered deep query, then fall back to grounding.
     pub async fn localize_with_uia(
         &self,
         target: &str,
@@ -277,25 +291,71 @@ impl DesktopToolExecutor {
         if target_text.is_empty() {
             return LocalizationAttempt::NeedsGrounding(UiaLocalizationTrace::default());
         }
-        match self.inspect_ui(UIA_TARGET_LOOKUP_LIMIT).await {
-            Ok(snapshot) => {
-                let trace = UiaLocalizationTrace::from_snapshot(&snapshot);
-                match match_uia_control(&snapshot.controls, target_text, approx_xy, self.monitor) {
-                    Some(matched) if matched.confidence >= DEFAULT_UIA_CONFIDENCE_THRESHOLD => {
-                        let source = match matched.kind {
-                            UiaMatchKind::ExactName | UiaMatchKind::ExactAutomationId => {
-                                LocalizationSource::UiaExact
+        let mut last_trace: Option<UiaLocalizationTrace> = None;
+        let mut local_elapsed: Option<Duration> = None;
+        if let Some(approx) = approx_xy {
+            if let Ok(point) = self.approx_to_point(approx) {
+                if let Some(region) = local_uia_region_around(point, self.monitor) {
+                    let local_started = Instant::now();
+                    let options = UiaQueryOptions {
+                        limit: UIA_TARGET_LOOKUP_LIMIT,
+                        region: Some(region),
+                        query: None,
+                        include_same_process_popups: true,
+                        include_focused: false,
+                    };
+                    match self.inspect_ui_with_options(options).await {
+                        Ok(result) => {
+                            let trace = UiaLocalizationTrace::from_snapshot(&result.tree);
+                            if let Some(resolved) = match_tree_for_target(
+                                &result.tree.controls,
+                                target_text,
+                                approx_xy,
+                                self.monitor,
+                                &trace,
+                            ) {
+                                return LocalizationAttempt::Resolved(resolved);
                             }
-                            _ => LocalizationSource::UiaContains,
-                        };
-                        LocalizationAttempt::Resolved(ResolvedTarget {
-                            point: matched.point,
-                            source,
-                            uia_trace: Some(trace),
-                        })
+                            last_trace = Some(trace);
+                        }
+                        Err(WindowsError::ElevationRequired) => {
+                            return LocalizationAttempt::Failed {
+                                code: "elevation_required".to_owned(),
+                                message:
+                                    "target window runs at a higher integrity level (UIPI); cannot interact"
+                                        .to_owned(),
+                                uia_trace: None,
+                            };
+                        }
+                        Err(_) => {}
                     }
-                    _ => LocalizationAttempt::NeedsGrounding(trace),
+                    local_elapsed = Some(local_started.elapsed());
                 }
+            }
+        }
+        if local_elapsed.is_some_and(|elapsed| elapsed >= Duration::from_millis(220)) {
+            return LocalizationAttempt::NeedsGrounding(last_trace.unwrap_or_default());
+        }
+        let options = UiaQueryOptions {
+            limit: UIA_TARGET_LOOKUP_LIMIT,
+            region: None,
+            query: Some(target_text.to_owned()),
+            include_same_process_popups: true,
+            include_focused: false,
+        };
+        match self.inspect_ui_with_options(options).await {
+            Ok(result) => {
+                let trace = UiaLocalizationTrace::from_snapshot(&result.tree);
+                if let Some(resolved) = match_tree_for_target(
+                    &result.tree.controls,
+                    target_text,
+                    approx_xy,
+                    self.monitor,
+                    &trace,
+                ) {
+                    return LocalizationAttempt::Resolved(resolved);
+                }
+                LocalizationAttempt::NeedsGrounding(last_trace.unwrap_or(trace))
             }
             Err(WindowsError::ElevationRequired) => LocalizationAttempt::Failed {
                 code: "elevation_required".to_owned(),
@@ -303,7 +363,7 @@ impl DesktopToolExecutor {
                     .to_owned(),
                 uia_trace: None,
             },
-            Err(_) => LocalizationAttempt::NeedsGrounding(UiaLocalizationTrace::default()),
+            Err(_) => LocalizationAttempt::NeedsGrounding(last_trace.unwrap_or_default()),
         }
     }
 
@@ -458,7 +518,7 @@ impl DesktopToolExecutor {
         }
 
         match call {
-            DesktopToolCall::DesktopInspectUi { limit } => {
+            DesktopToolCall::DesktopInspectUi { limit, .. } => {
                 let snapshot = self
                     .inspect_ui(*limit)
                     .await
@@ -745,6 +805,16 @@ impl DesktopToolExecutor {
                 "task_update_plan is handled by the session engine, not the desktop executor"
                     .to_owned(),
             )),
+            DesktopToolCall::DesktopZoomRegion { .. } => Err((
+                "unsupported".to_owned(),
+                "desktop_zoom_region is handled by the session engine, not the desktop executor"
+                    .to_owned(),
+            )),
+            DesktopToolCall::DesktopFindAndAct { .. } => Err((
+                "unsupported".to_owned(),
+                "desktop_find_and_act is handled by the session engine, not the desktop executor"
+                    .to_owned(),
+            )),
             DesktopToolCall::SystemShell { command, cwd } => {
                 let system = Arc::clone(&self.system);
                 let command_owned = command.clone();
@@ -924,7 +994,9 @@ pub fn is_write_like(call: &DesktopToolCall) -> bool {
         | DesktopToolCall::DesktopFocusWindow { .. }
         | DesktopToolCall::DiscoverMcpTools { .. }
         | DesktopToolCall::DesktopReadScreenText { .. }
-        | DesktopToolCall::TaskUpdatePlan { .. } => false,
+        | DesktopToolCall::TaskUpdatePlan { .. }
+        | DesktopToolCall::DesktopZoomRegion { .. }
+        | DesktopToolCall::DesktopFindAndAct { .. } => false,
     }
 }
 
@@ -986,6 +1058,52 @@ fn truncate_output(text: &str) -> String {
     } else {
         head
     }
+}
+
+fn local_uia_region_around(point: PhysicalPoint, monitor: MonitorRect) -> Option<MonitorRect> {
+    if monitor.width == 0 || monitor.height == 0 {
+        return None;
+    }
+    let half = 320i64;
+    let monitor_left = i64::from(monitor.origin_x);
+    let monitor_top = i64::from(monitor.origin_y);
+    let monitor_right = monitor_left + i64::from(monitor.width);
+    let monitor_bottom = monitor_top + i64::from(monitor.height);
+    let left = (i64::from(point.x) - half).max(monitor_left);
+    let top = (i64::from(point.y) - half).max(monitor_top);
+    let right = (i64::from(point.x) + half).min(monitor_right);
+    let bottom = (i64::from(point.y) + half).min(monitor_bottom);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(MonitorRect {
+        origin_x: i32::try_from(left).ok()?,
+        origin_y: i32::try_from(top).ok()?,
+        width: u32::try_from(right - left).ok()?,
+        height: u32::try_from(bottom - top).ok()?,
+    })
+}
+
+fn match_tree_for_target(
+    controls: &[UiaControlSnapshot],
+    target_text: &str,
+    approx_xy: Option<NormalizedPoint>,
+    monitor: MonitorRect,
+    trace: &UiaLocalizationTrace,
+) -> Option<ResolvedTarget> {
+    let matched = match_uia_control(controls, target_text, approx_xy, monitor)?;
+    if matched.confidence < DEFAULT_UIA_CONFIDENCE_THRESHOLD {
+        return None;
+    }
+    let source = match matched.kind {
+        UiaMatchKind::ExactName | UiaMatchKind::ExactAutomationId => LocalizationSource::UiaExact,
+        _ => LocalizationSource::UiaContains,
+    };
+    Some(ResolvedTarget {
+        point: matched.point,
+        source,
+        uia_trace: Some(trace.clone()),
+    })
 }
 
 fn map_windows_error(context: &str, error: WindowsError) -> (String, String) {
@@ -1231,7 +1349,13 @@ mod tests {
         let inspect = executor
             .execute(
                 ActionId(2),
-                &DesktopToolCall::DesktopInspectUi { limit: 10 },
+                &DesktopToolCall::DesktopInspectUi {
+                    limit: 10,
+                    query: None,
+                    region_image_xy: None,
+                    include_popups: true,
+                    include_focused: true,
+                },
             )
             .await;
         assert!(inspect.success);

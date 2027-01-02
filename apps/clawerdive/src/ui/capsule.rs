@@ -847,6 +847,7 @@ pub fn show_capsule_with_before_action<F: FnMut(&'static str)>(
                 });
             });
         if let Some(approved) = resolution {
+            before_submit("confirm");
             let _ = app.resolve_confirmation(approved, cmd_tx);
         }
     }
@@ -1516,5 +1517,100 @@ mod tests {
         assert!(!cleared.shapes.iter().any(|clipped| {
             find_text_center(&clipped.shape, "进度 2/4 · 切换设计主题配色").is_some()
         }));
+    }
+    #[test]
+    fn confirmation_allow_click_restores_focus_before_resolve_confirmation_enqueue() {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<UiCommand>(32);
+        let mut app = UiAppState::new(preview_launch_config());
+        app.apply_update(UiUpdate::StateChanged(SessionState::Listening));
+        app.apply_update(UiUpdate::ConfirmationRequested {
+            action_id: 42,
+            tool_name: "desktop_click".to_owned(),
+            summary: "点击删除".to_owned(),
+        });
+        assert_eq!(app.state, SessionState::Confirming);
+        assert!(app.pending_confirmation.is_some());
+        let ctx = egui::Context::default();
+        let screen_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(580.0, 220.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_capsule(&mut app, ui, &cmd_tx);
+                });
+            },
+        );
+        let allow_center = output
+            .shapes
+            .iter()
+            .find_map(|clipped| find_text_center(&clipped.shape, "允许"))
+            .expect("allow confirmation button should render");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.05),
+                events: vec![
+                    egui::Event::PointerMoved(allow_center),
+                    egui::Event::PointerButton {
+                        pos: allow_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_capsule(&mut app, ui, &cmd_tx);
+                });
+            },
+        );
+        let callback_calls = std::cell::Cell::new(0u32);
+        let callback_reason = std::cell::Cell::new(None::<&'static str>);
+        let callback_saw_empty_queue = std::cell::Cell::new(false);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.1),
+                events: vec![
+                    egui::Event::PointerMoved(allow_center),
+                    egui::Event::PointerButton {
+                        pos: allow_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_capsule_with_before_action(&mut app, ui, &cmd_tx, |reason| {
+                        callback_calls.set(callback_calls.get() + 1);
+                        callback_reason.set(Some(reason));
+                        callback_saw_empty_queue.set(cmd_rx.try_recv().is_err());
+                    });
+                });
+            },
+        );
+        assert_eq!(callback_calls.get(), 1);
+        assert_eq!(callback_reason.get(), Some("confirm"));
+        assert!(
+            callback_saw_empty_queue.get(),
+            "focus restore must run before ResolveConfirmation is queued"
+        );
+        assert_eq!(
+            cmd_rx.try_recv(),
+            Ok(UiCommand::ResolveConfirmation {
+                action_id: 42,
+                approved: true
+            })
+        );
+        assert!(app.pending_confirmation.is_none());
     }
 }

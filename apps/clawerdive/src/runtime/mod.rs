@@ -2,6 +2,8 @@
 
 pub mod engine;
 pub mod executor;
+pub mod locator_subagent;
+pub mod playbook;
 #[cfg(test)]
 mod tests;
 pub mod tools;

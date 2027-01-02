@@ -249,6 +249,7 @@ impl LiveRuntimeFactory {
                 stream_max_width: config.capture.stream_max_width,
                 mcp_router,
                 overlay: parts.overlay,
+                realtime_provider: Some(Arc::clone(&provider)),
             };
             let engine_options = EngineOptions {
                 mode: request.mode,
@@ -1694,6 +1695,7 @@ mod tests {
                     stream_max_width: 1280,
                     mcp_router: None,
                     overlay: None,
+                    realtime_provider: None,
                 };
                 let session = RealtimeSessionConfig {
                     modalities: vec![RealtimeModality::Text],

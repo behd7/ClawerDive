@@ -352,6 +352,14 @@ privacy_window_patterns = ["(?i)1password", "(?i)bitwarden", "(?i)keepass"]
 - [x] 动态思考与决策轮次预算：`should_enable_initial_thinking` 仅复杂长任务首轮/批熔断/停滞/连续失败/继续执行时一次性 `thinking=enabled`；按 `response_id` 统计决策轮次，剩余 ≤3 轮预警，触顶后发 `disable_tools=true` 收尾总结并发布 `TurnBudgetReached`
 - [x] 胶囊桌面 UI 新增「继续执行」按钮与任务进度行、`ContinueTask` 续跑入口，保留任务规划板并清空预算状态；`config.example.toml` 默认示例更新为 `max_tool_rounds = 25`
 
+### Phase 4B：桌面类 DOM UIA、高清局部放大/SoM、App Playbook 与隔离定位子流程（已完成离线总装）
+- [x] UIA 类 DOM 接入：`desktop_inspect_ui` 支持 `query` / `region_image_xy` / `include_popups` / `include_focused`，返回可直接点击的截图 `image_xy`、物理 bounds 与焦点控件，双层隐私门控拦截；`localize_with_uia` 升级为 approx 局部区域 `inspect_with_options` 优先、全局关键词 query 穿透回退。
+- [x] `desktop_batch` 同进程弹窗防误熔断：同进程无标题菜单/返回已知窗口平滑重基线不熔断；同进程全新命名模态对话框精准熔断并标记 `same_process_dialog=true`；跨进程抢焦立即硬熔断。
+- [x] 新增 `desktop_zoom_region`：基于原生高分原始帧局部裁剪 + 2× 放大与 Set-of-Marks `[1][2][3]` 标框，经 `NextRequestOptions.extra_images` 一次性多图附件随下一轮观测发送（不污染静态 system prompt，隐私窗不裁剪不上传）。
+- [x] 新增 `playbook.rs` 轻量 GUI 应用秘籍（PowerPoint/Excel/Word），按前台进程通过 `observation_note` 动态注入操作提示，不改系统提示词保护 KV Cache。
+- [x] 新增 `desktop_find_and_act` 隔离定位子流程：独立 Provider 连接 + 7 个纯可视化工具白名单 + 精简单点 Prompt + 硬步数上限 5，支持 region_hint 首轮 SoM 放大图、子流程逐步安全门控/高风险确认、180ms 光标滑行、每步写操作刷新验证帧、退出 close 连接，并以精简交付包 + 主流程统一 1 次 Verifying 截图返回。
+- [x] System Prompt 升级为 15 个桌面工具与分工原则（主流程高频操作 / inspect_ui 面板焦点 / zoom_region 密集小图标色块 / find_and_act 单点微专家）。
+
 ### Phase 4：全双工语音打磨与 Guide 模式（后续演进）
 - [ ] 集成回声消除（WebRTC AEC）与本地 Silero VAD，实现外放扬声器场景下的自然插话打断
 - [ ] 完善长连接自动续传（Session Rollover）与 Token/费用实时统计面板

@@ -220,6 +220,10 @@ pub enum DesktopToolCall {
     },
     DesktopInspectUi {
         limit: usize,
+        query: Option<String>,
+        region_image_xy: Option<[f64; 4]>,
+        include_popups: bool,
+        include_focused: bool,
     },
     SystemOpenApp {
         name_or_path: String,
@@ -260,6 +264,19 @@ pub enum DesktopToolCall {
         steps: Vec<TaskPlanStep>,
         note: Option<String>,
     },
+    /// Crop and upscale a high-resolution screen region with optional SoM marks.
+    DesktopZoomRegion {
+        region_image_xy: [f64; 4],
+        annotate_som: bool,
+        query: Option<String>,
+        max_marks: usize,
+    },
+    /// Delegate one isolated control/function localization to a short-context subagent.
+    DesktopFindAndAct {
+        goal: String,
+        region_hint_image_xy: Option<[f64; 4]>,
+        max_steps: usize,
+    },
 }
 
 impl DesktopToolCall {
@@ -279,6 +296,8 @@ impl DesktopToolCall {
             Self::DesktopReadScreenText { .. } => "desktop_read_screen_text",
             Self::DesktopBatch { .. } => "desktop_batch",
             Self::TaskUpdatePlan { .. } => "task_update_plan",
+            Self::DesktopZoomRegion { .. } => "desktop_zoom_region",
+            Self::DesktopFindAndAct { .. } => "desktop_find_and_act",
         }
     }
 
@@ -317,6 +336,8 @@ impl DesktopToolCall {
             Self::DesktopReadScreenText { .. } => None,
             Self::DesktopBatch { goal, .. } => goal.as_deref(),
             Self::TaskUpdatePlan { .. } => None,
+            Self::DesktopZoomRegion { .. } => None,
+            Self::DesktopFindAndAct { goal, .. } => Some(goal.as_str()),
         }
     }
 
@@ -373,7 +394,15 @@ impl DesktopToolCall {
                 }
                 format!("desktop_scroll {}", parts.join(" "))
             }
-            Self::DesktopInspectUi { limit } => format!("desktop_inspect_ui limit={limit}"),
+            Self::DesktopInspectUi {
+                limit,
+                query,
+                region_image_xy,
+                include_popups,
+                include_focused,
+            } => format!(
+                "desktop_inspect_ui limit={limit} query={query:?} region={region_image_xy:?} include_popups={include_popups} include_focused={include_focused}"
+            ),
             Self::SystemOpenApp { name_or_path, args } => {
                 format!("system_open_app name_or_path={name_or_path:?} args={args:?}")
             }
@@ -410,6 +439,21 @@ impl DesktopToolCall {
             Self::TaskUpdatePlan { goal, steps, note } => format!(
                 "task_update_plan goal={goal:?} steps={} note={note:?}",
                 steps.len()
+            ),
+            Self::DesktopZoomRegion {
+                region_image_xy,
+                annotate_som,
+                query,
+                max_marks,
+            } => format!(
+                "desktop_zoom_region region={region_image_xy:?} annotate_som={annotate_som} query={query:?} max_marks={max_marks}"
+            ),
+            Self::DesktopFindAndAct {
+                goal,
+                region_hint_image_xy,
+                max_steps,
+            } => format!(
+                "desktop_find_and_act goal={goal:?} region_hint={region_hint_image_xy:?} max_steps={max_steps}"
             ),
         };
         truncate_text(&raw, 300)
@@ -545,12 +589,22 @@ pub fn core_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "desktop_inspect_ui".to_owned(),
-            description: "Read a bounded UI Automation snapshot of the foreground window."
+            description: "Read a bounded UI Automation snapshot of the foreground window (including same-process popup menus/dialogs by default); supports region screenshot bounding box, keyword query, popup/focused controls, and returns image_xy centers usable directly for desktop_click."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 150, "default": 50}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 150, "default": 60},
+                    "query": {"type": "string", "description": "Optional case-insensitive keyword filter on name/automation_id/control_type."},
+                    "region_image_xy": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional screenshot pixel rectangle [x1,y1,x2,y2] to limit inspection to a local region."
+                    },
+                    "include_popups": {"type": "boolean", "default": true},
+                    "include_focused": {"type": "boolean", "default": true}
                 }
             }),
         },
@@ -722,6 +776,47 @@ pub fn core_tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["goal", "steps"]
             }),
         },
+        ToolDefinition {
+            name: "desktop_zoom_region".to_owned(),
+            description: "从原生高分屏幕帧裁剪指定截图像素区域并放大（最高 2x），可叠加高对比 [1][2][3] Set-of-Marks 编号标框；适用于密集小图标、无文字调色板色块、小下拉箭头等看不清的场景。返回全屏截图坐标系 image_xy 与编号对照表，供 desktop_click 零误差点击。"
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "region_image_xy": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Screenshot pixel rectangle [x1,y1,x2,y2] to crop and zoom (width/height must be >= 8)."
+                    },
+                    "annotate_som": {"type": "boolean", "default": true},
+                    "query": {"type": "string", "description": "Optional keyword filter for SoM marks."},
+                    "max_marks": {"type": "integer", "minimum": 1, "maximum": 80, "default": 40}
+                },
+                "required": ["region_image_xy"]
+            }),
+        },
+        ToolDefinition {
+            name: "desktop_find_and_act".to_owned(),
+            description: "委托同步上下文隔离的单点定位微专家（最多 5 步）查找并触发一个具体控件/功能；仅用于深层藏匿菜单或反复点不准的单个控件/功能，严禁把整页完整任务打包给它。"
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string", "description": "要寻找并触发的单个具体控件或功能描述。"},
+                    "region_hint_image_xy": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional rough screenshot pixel search rectangle [x1,y1,x2,y2]."
+                    },
+                    "max_steps": {"type": "integer", "minimum": 1, "maximum": 5, "default": 5}
+                },
+                "required": ["goal"]
+            }),
+        },
     ]
 }
 
@@ -802,6 +897,44 @@ fn optional_bool(map: &Map<String, Value>, key: &str) -> Result<bool, String> {
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(format!("`{key}` must be a boolean")),
     }
+}
+
+fn optional_bool_or(map: &Map<String, Value>, key: &str, default: bool) -> Result<bool, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("`{key}` must be a boolean")),
+    }
+}
+
+fn optional_region_box(map: &Map<String, Value>, key: &str) -> Result<Option<[f64; 4]>, String> {
+    let raw = match map.get(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(value) => value,
+    };
+    let items = raw
+        .as_array()
+        .ok_or_else(|| format!("`{key}` must be an array [x1, y1, x2, y2]"))?;
+    if items.len() != 4 {
+        return Err(format!("`{key}` must contain exactly four numbers"));
+    }
+    let mut values = [0.0f64; 4];
+    for (index, item) in items.iter().enumerate() {
+        let value = item
+            .as_f64()
+            .ok_or_else(|| format!("`{key}` coordinates must be numbers"))?;
+        if !value.is_finite() || !(0.0..=16384.0).contains(&value) {
+            return Err(format!(
+                "`{key}` coordinates must be finite non-negative numbers within [0, 16384]"
+            ));
+        }
+        values[index] = value;
+    }
+    let min_x = values[0].min(values[2]);
+    let max_x = values[0].max(values[2]);
+    let min_y = values[1].min(values[3]);
+    let max_y = values[1].max(values[3]);
+    Ok(Some([min_x, min_y, max_x, max_y]))
 }
 
 fn optional_i64(map: &Map<String, Value>, key: &str) -> Result<Option<i64>, String> {
@@ -1139,12 +1272,22 @@ pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall,
             })
         }
         "desktop_inspect_ui" => {
-            let limit = optional_i64(&map, "limit")?.unwrap_or(50);
+            let limit = optional_i64(&map, "limit")?.unwrap_or(60);
             if limit <= 0 {
                 return Err("`limit` must be positive".to_owned());
             }
             let limit = usize::try_from(limit).unwrap_or(usize::MAX).min(150);
-            Ok(DesktopToolCall::DesktopInspectUi { limit })
+            let query = optional_trimmed_string(&map, "query")?;
+            let region_image_xy = optional_region_box(&map, "region_image_xy")?;
+            let include_popups = optional_bool_or(&map, "include_popups", true)?;
+            let include_focused = optional_bool_or(&map, "include_focused", true)?;
+            Ok(DesktopToolCall::DesktopInspectUi {
+                limit,
+                query,
+                region_image_xy,
+                include_popups,
+                include_focused,
+            })
         }
         "system_open_app" => {
             let name_or_path = required_string(&map, "name_or_path")?;
@@ -1284,6 +1427,39 @@ pub fn parse_tool_call(request: &FunctionCallRequest) -> Result<DesktopToolCall,
                 .filter(|value| !value.is_empty());
             Ok(DesktopToolCall::TaskUpdatePlan { goal, steps, note })
         }
+        "desktop_zoom_region" => {
+            let region_image_xy = optional_region_box(&map, "region_image_xy")?
+                .ok_or_else(|| "missing required array `region_image_xy`".to_owned())?;
+            if region_image_xy[2] - region_image_xy[0] < 8.0
+                || region_image_xy[3] - region_image_xy[1] < 8.0
+            {
+                return Err(
+                    "`region_image_xy` crop width and height must both be at least 8 pixels"
+                        .to_owned(),
+                );
+            }
+            let annotate_som = optional_bool_or(&map, "annotate_som", true)?;
+            let query = optional_trimmed_string(&map, "query")?;
+            let max_marks = optional_i64(&map, "max_marks")?.unwrap_or(40).clamp(1, 80);
+            let max_marks = usize::try_from(max_marks).unwrap_or(40);
+            Ok(DesktopToolCall::DesktopZoomRegion {
+                region_image_xy,
+                annotate_som,
+                query,
+                max_marks,
+            })
+        }
+        "desktop_find_and_act" => {
+            let goal = required_string(&map, "goal")?.trim().to_owned();
+            let region_hint_image_xy = optional_region_box(&map, "region_hint_image_xy")?;
+            let max_steps = optional_i64(&map, "max_steps")?.unwrap_or(5).clamp(1, 5);
+            let max_steps = usize::try_from(max_steps).unwrap_or(5);
+            Ok(DesktopToolCall::DesktopFindAndAct {
+                goal,
+                region_hint_image_xy,
+                max_steps,
+            })
+        }
         "discover_mcp_tools" => {
             let query = optional_string(&map, "query")?
                 .map(|value| value.trim().to_owned())
@@ -1314,9 +1490,9 @@ mod tests {
     }
 
     #[test]
-    fn registers_exactly_thirteen_core_tools() {
+    fn registers_exactly_fifteen_core_tools() {
         let definitions = core_tool_definitions();
-        assert_eq!(definitions.len(), 13);
+        assert_eq!(definitions.len(), 15);
         let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1333,7 +1509,9 @@ mod tests {
                 "discover_mcp_tools",
                 "desktop_read_screen_text",
                 "desktop_batch",
-                "task_update_plan"
+                "task_update_plan",
+                "desktop_zoom_region",
+                "desktop_find_and_act"
             ]
         );
         assert!(definitions
@@ -1426,7 +1604,13 @@ mod tests {
             .expect("inspect parses");
         assert!(matches!(
             inspect,
-            DesktopToolCall::DesktopInspectUi { limit: 150 }
+            DesktopToolCall::DesktopInspectUi {
+                limit: 150,
+                query: None,
+                region_image_xy: None,
+                include_popups: true,
+                include_focused: true,
+            }
         ));
 
         let open = parse_tool_call(&request(
@@ -1916,5 +2100,138 @@ mod tests {
             .find(|tool| tool.name == "task_update_plan")
             .expect("plan definition");
         assert_eq!(plan_def.parameters["properties"]["steps"]["maxItems"], 8);
+    }
+    #[test]
+    fn parses_upgraded_desktop_inspect_ui_options_and_defaults() {
+        let defaulted =
+            parse_tool_call(&request("desktop_inspect_ui", "{}")).expect("defaults parse");
+        match defaulted {
+            DesktopToolCall::DesktopInspectUi {
+                limit,
+                query,
+                region_image_xy,
+                include_popups,
+                include_focused,
+            } => {
+                assert_eq!(limit, 60);
+                assert!(query.is_none());
+                assert!(region_image_xy.is_none());
+                assert!(include_popups);
+                assert!(include_focused);
+            }
+            other => panic!("unexpected inspect: {other:?}"),
+        }
+        let parsed = parse_tool_call(&request(
+            "desktop_inspect_ui",
+            r#"{"limit":500,"query":" 背景格式 ","region_image_xy":[800,600,100,200],"include_popups":false,"include_focused":false}"#,
+        ))
+        .expect("explicit options parse");
+        match parsed {
+            DesktopToolCall::DesktopInspectUi {
+                limit,
+                query,
+                region_image_xy,
+                include_popups,
+                include_focused,
+            } => {
+                assert_eq!(limit, 150);
+                assert_eq!(query.as_deref(), Some("背景格式"));
+                assert_eq!(region_image_xy, Some([100.0, 200.0, 800.0, 600.0]));
+                assert!(!include_popups);
+                assert!(!include_focused);
+            }
+            other => panic!("unexpected inspect: {other:?}"),
+        }
+        for invalid in [
+            r#"{"region_image_xy":[1,2,3]}"#,
+            r#"{"region_image_xy":[1,2,3,-4]}"#,
+            r#"{"region_image_xy":[1,2,3,20000]}"#,
+            r#"{"include_popups":"yes"}"#,
+        ] {
+            assert!(parse_tool_call(&request("desktop_inspect_ui", invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_desktop_zoom_region_and_rejects_invalid_boundaries() {
+        let parsed = parse_tool_call(&request(
+            "desktop_zoom_region",
+            r#"{"region_image_xy":[500,400,100,100],"annotate_som":false,"query":"红","max_marks":500}"#,
+        ))
+        .expect("zoom parse");
+        match parsed {
+            DesktopToolCall::DesktopZoomRegion {
+                region_image_xy,
+                annotate_som,
+                query,
+                max_marks,
+            } => {
+                assert_eq!(region_image_xy, [100.0, 100.0, 500.0, 400.0]);
+                assert!(!annotate_som);
+                assert_eq!(query.as_deref(), Some("红"));
+                assert_eq!(max_marks, 80);
+            }
+            other => panic!("unexpected zoom: {other:?}"),
+        }
+        let defaulted = parse_tool_call(&request(
+            "desktop_zoom_region",
+            r#"{"region_image_xy":[10,20,100,100],"max_marks":0}"#,
+        ))
+        .expect("clamped defaults");
+        assert!(matches!(
+            defaulted,
+            DesktopToolCall::DesktopZoomRegion {
+                annotate_som: true,
+                max_marks: 1,
+                ..
+            }
+        ));
+        for invalid in [
+            r#"{}"#,
+            r#"{"region_image_xy":[1,1,5,20]}"#,
+            r#"{"region_image_xy":[1,1,20,5]}"#,
+            r#"{"region_image_xy":[1,1,2,3,4]}"#,
+            r#"{"region_image_xy":[0,0,-1,50]}"#,
+            r#"{"region_image_xy":[0,0,20000,50]}"#,
+            r#"{"region_image_xy":[0,0,50,50],"annotate_som":"no"}"#,
+        ] {
+            assert!(parse_tool_call(&request("desktop_zoom_region", invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_desktop_find_and_act_and_clamps_max_steps() {
+        let parsed = parse_tool_call(&request(
+            "desktop_find_and_act",
+            r#"{"goal":"打开设置背景格式","region_hint_image_xy":[900,900,100,100],"max_steps":99}"#,
+        ))
+        .expect("find_and_act parse");
+        match parsed {
+            DesktopToolCall::DesktopFindAndAct {
+                goal,
+                region_hint_image_xy,
+                max_steps,
+            } => {
+                assert_eq!(goal, "打开设置背景格式");
+                assert_eq!(region_hint_image_xy, Some([100.0, 100.0, 900.0, 900.0]));
+                assert_eq!(max_steps, 5);
+            }
+            other => panic!("unexpected find_and_act: {other:?}"),
+        }
+        let defaulted = parse_tool_call(&request(
+            "desktop_find_and_act",
+            r#"{"goal":"查字体颜色","max_steps":0}"#,
+        ))
+        .expect("defaults parse");
+        assert!(matches!(
+            defaulted,
+            DesktopToolCall::DesktopFindAndAct {
+                max_steps: 1,
+                region_hint_image_xy: None,
+                ..
+            }
+        ));
+        assert!(parse_tool_call(&request("desktop_find_and_act", r#"{}"#)).is_err());
+        assert!(parse_tool_call(&request("desktop_find_and_act", r#"{"goal":"   "}"#)).is_err());
     }
 }
