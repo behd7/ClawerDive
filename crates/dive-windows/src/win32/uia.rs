@@ -1,25 +1,26 @@
 //! Deep desktop-DOM UIA capture with same-process popup penetration and
-//! batched `FindAllBuildCache` traversal.
+//! strictly time-bounded `ControlViewWalker` BFS traversal.
 //!
 //! COM is initialized for the calling thread; traversal is bounded by a wall
-//! clock budget, depth and a hard element cap. `FindAllBuildCache` is the
-//! primary path for each root window and falls back to bounded BFS walking if
-//! the bulk query fails.
+//! clock budget, depth and a hard element cap. The main foreground window and
+//! same-process popup roots never issue an unbounded `FindAllBuildCache`
+//! subtree query (which can block for seconds on large Office windows); every
+//! node and sibling step checks the deadline. Region-scoped queries also prune
+//! off-screen spatial container subtrees early.
 
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, RPC_E_CHANGED_MODE, VARIANT_BOOL};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, RPC_E_CHANGED_MODE};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
-    IUIAutomationElement, IUIAutomationTreeWalker, TreeScope, TreeScope_Element, TreeScope_Subtree,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_NamePropertyId,
+    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationTreeWalker, TreeScope, TreeScope_Element, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_NamePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
@@ -31,8 +32,8 @@ use crate::error::WindowsError;
 use crate::uia::{
     control_matches_query, is_interactive_control_type_name, is_valid_control_snapshot,
     rects_intersect, uia_control_type_name, UiaControlSnapshot, UiaInspectResult, UiaProvider,
-    UiaQueryOptions, UiaTreeSnapshot, UIA_DEEP_MAX_ELEMENTS, UIA_DEEP_TIMEOUT_MS, UIA_MAX_DEPTH,
-    UIA_MAX_ELEMENTS, UIA_TIMEOUT_MS,
+    UiaQueryOptions, UiaTreeSnapshot, UIA_DEEP_MAX_ELEMENTS, UIA_MAX_DEPTH, UIA_MAX_ELEMENTS,
+    UIA_TIMEOUT_MS,
 };
 
 /// Safety cap on queued (not yet visited) elements to avoid unbounded BFS
@@ -40,6 +41,24 @@ use crate::uia::{
 const UIA_MAX_PENDING_ELEMENTS: usize = 600;
 /// Maximum number of visible same-process popup/menu/dialog windows scanned.
 const POPUP_WINDOW_LIMIT: usize = 6;
+/// Wall-clock budget for one deep `inspect_with_options` capture. Kept at
+/// 160 ms (below the legacy 220 ms constant) so a heavy Office window cannot
+/// stall callers waiting on UIA.
+const WIN32_DEEP_INSPECT_BUDGET_MS: u64 = 160;
+/// Spatial container control types whose off-region subtrees can be pruned
+/// safely during region-scoped queries.
+const SPATIAL_PRUNE_CONTAINER_TYPES: [&str; 10] = [
+    "Pane",
+    "Group",
+    "ToolBar",
+    "Tab",
+    "List",
+    "Tree",
+    "TitleBar",
+    "StatusBar",
+    "MenuBar",
+    "Document",
+];
 
 struct ComInit {
     should_uninitialize: bool,
@@ -103,28 +122,6 @@ fn build_cache_request(
     unsafe { cache.SetTreeScope(scope) }
         .map_err(|error| map_uia_error("CacheRequest::SetTreeScope", error))?;
     Ok(cache)
-}
-
-fn visible_elements_condition(automation: &IUIAutomation) -> Option<IUIAutomationCondition> {
-    let value = VARIANT {
-        Anonymous: VARIANT_0 {
-            Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
-                vt: VT_BOOL,
-                wReserved1: 0,
-                wReserved2: 0,
-                wReserved3: 0,
-                Anonymous: VARIANT_0_0_0 {
-                    boolVal: VARIANT_BOOL(0),
-                },
-            }),
-        },
-    };
-    if let Ok(condition) =
-        unsafe { automation.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &value) }
-    {
-        return Some(condition);
-    }
-    unsafe { automation.CreateTrueCondition() }.ok()
 }
 
 fn read_cached_snapshot(element: &IUIAutomationElement) -> Option<UiaControlSnapshot> {
@@ -373,37 +370,37 @@ impl ScanState {
     }
 }
 
-fn collect_root_bulk(
-    root: &IUIAutomationElement,
-    bulk_cache: &IUIAutomationCacheRequest,
-    condition: &IUIAutomationCondition,
-    root_order: usize,
-    scan: &mut ScanState,
-) -> windows::core::Result<()> {
-    let array = unsafe { root.FindAllBuildCache(TreeScope_Subtree, condition, bulk_cache) }?;
-    let length = unsafe { array.Length() }?;
-    let count = usize::try_from(length.max(0)).unwrap_or(0);
-    for index in 0..count {
-        if scan.timed_out_now() {
-            scan.timed_out = true;
-            break;
-        }
-        let element = match i32::try_from(index)
-            .map_err(|_| ())
-            .and_then(|index| unsafe { array.GetElement(index) }.map_err(|_| ()))
-        {
-            Ok(element) => element,
-            Err(_) => continue,
-        };
-        scan.visited_nodes = scan.visited_nodes.saturating_add(1);
-        if let Some(snapshot) = read_cached_snapshot(&element) {
-            scan.offer(snapshot, root_order);
-        }
-        if scan.is_done() {
-            break;
-        }
+/// Whether a BFS node's entire subtree can be skipped because it is an
+/// off-region spatial container while a region filter is active.
+///
+/// Root nodes (depth 0), `Window` nodes, zero-sized nodes and non-container
+/// control types are never pruned so descendants are never lost accidentally.
+fn should_prune_spatial_subtree(
+    depth: u32,
+    snapshot: Option<&UiaControlSnapshot>,
+    region: Option<MonitorRect>,
+) -> bool {
+    let Some(region) = region else {
+        return false;
+    };
+    if depth == 0 {
+        return false;
     }
-    Ok(())
+    let Some(snapshot) = snapshot else {
+        return false;
+    };
+    if snapshot.control_type == "Window" {
+        return false;
+    }
+    if snapshot.bounds.width == 0 || snapshot.bounds.height == 0 {
+        return false;
+    }
+    if rects_intersect(snapshot.bounds, region) {
+        return false;
+    }
+    SPATIAL_PRUNE_CONTAINER_TYPES
+        .iter()
+        .any(|control_type| *control_type == snapshot.control_type)
 }
 
 fn collect_root_bfs(
@@ -424,8 +421,9 @@ fn collect_root_bfs(
             break;
         }
         scan.visited_nodes = scan.visited_nodes.saturating_add(1);
-        if let Some(snapshot) = read_cached_snapshot(&element) {
-            scan.offer(snapshot, root_order);
+        let snapshot = read_cached_snapshot(&element);
+        if let Some(snapshot) = snapshot.as_ref() {
+            scan.offer(snapshot.clone(), root_order);
         }
         if scan.is_done() {
             break;
@@ -438,18 +436,32 @@ fn collect_root_bfs(
             depth_limited = true;
             continue;
         }
+        if should_prune_spatial_subtree(depth, snapshot.as_ref(), scan.region) {
+            continue;
+        }
+        if scan.timed_out_now() {
+            scan.timed_out = true;
+            break;
+        }
         let mut next_child = unsafe { walker.GetFirstChildElementBuildCache(&element, cache) };
         loop {
-            let child = match next_child {
-                Ok(child) => child,
-                Err(_) => break,
-            };
             if scan.timed_out_now() {
                 scan.timed_out = true;
                 break;
             }
+            if scan.is_done() {
+                break;
+            }
+            let child = match next_child {
+                Ok(child) => child,
+                Err(_) => break,
+            };
             if queue.len() >= UIA_MAX_PENDING_ELEMENTS {
                 queue_limited = true;
+                break;
+            }
+            if scan.timed_out_now() {
+                scan.timed_out = true;
                 break;
             }
             let sibling = unsafe { walker.GetNextSiblingElementBuildCache(&child, cache) };
@@ -483,10 +495,8 @@ fn capture_foreground_with_options(
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
             .map_err(|error| map_uia_error("CoCreateInstance(CUIAutomation)", error))?;
     let element_cache = build_cache_request(&automation, TreeScope_Element)?;
-    let bulk_cache = build_cache_request(&automation, TreeScope_Subtree)?;
     let walker = unsafe { automation.ControlViewWalker() }
         .map_err(|error| map_uia_error("ControlViewWalker", error))?;
-    let condition = visible_elements_condition(&automation);
 
     let popups = if options.include_same_process_popups {
         enumerate_same_process_popups(hwnd)
@@ -518,18 +528,10 @@ fn capture_foreground_with_options(
                     continue;
                 }
             };
-        let mut bulk_succeeded = false;
-        if let Some(condition) = condition.as_ref() {
-            if collect_root_bulk(&root, &bulk_cache, condition, root_order, &mut scan).is_ok() {
-                bulk_succeeded = true;
-            }
-        }
-        if !bulk_succeeded {
-            collect_root_bfs(root, &walker, &element_cache, root_order, &mut scan);
-        }
+        collect_root_bfs(root, &walker, &element_cache, root_order, &mut scan);
     }
 
-    let focused = if options.include_focused {
+    let focused = if options.include_focused && !scan.timed_out {
         match unsafe { automation.GetFocusedElementBuildCache(&element_cache) } {
             Ok(element) => read_cached_snapshot(&element),
             Err(_) => None,
@@ -554,8 +556,8 @@ fn capture_foreground_with_options(
 }
 
 /// Capture a bounded cached UIA snapshot of the current foreground window.
-/// The fast path still scans visible same-process popups first and uses the
-/// batched `FindAllBuildCache` walker, but enforces the 80 ms fast budget.
+/// The fast path scans visible same-process popups first with strictly
+/// time-bounded `ControlViewWalker` BFS and enforces the 80 ms fast budget.
 pub fn capture_foreground_ui_tree(limit: usize) -> Result<UiaTreeSnapshot, WindowsError> {
     let options = UiaQueryOptions {
         limit: limit.clamp(1, UIA_MAX_ELEMENTS),
@@ -587,7 +589,7 @@ impl UiaProvider for Win32UiaProvider {
             include_same_process_popups: options.include_same_process_popups,
             include_focused: options.include_focused,
         };
-        capture_foreground_with_options(&clamped, UIA_DEEP_TIMEOUT_MS)
+        capture_foreground_with_options(&clamped, WIN32_DEEP_INSPECT_BUDGET_MS)
     }
 }
 
@@ -602,19 +604,106 @@ mod tests {
         let result = provider
             .inspect_with_options(&UiaQueryOptions::default())
             .expect("deep UIA inspect should succeed on the interactive desktop");
+        let deep_elapsed = started.elapsed();
         assert!(
-            started.elapsed().as_millis() < 1500,
-            "deep UIA inspect took too long: {}ms",
-            started.elapsed().as_millis()
+            deep_elapsed.as_millis() < 260,
+            "deep UIA inspect must stay strictly bounded, took {}ms",
+            deep_elapsed.as_millis()
         );
         assert!(result.tree.elapsed_ms >= 0.0);
         assert!(result.tree.controls.len() <= UIA_DEEP_MAX_ELEMENTS);
         assert!(result.popup_window_count <= POPUP_WINDOW_LIMIT);
         let _ = result.focused;
 
+        let fast_started = Instant::now();
         let fast = provider
             .foreground_tree(150)
             .expect("fast foreground tree works");
+        let fast_elapsed = fast_started.elapsed();
+        assert!(
+            fast_elapsed.as_millis() < 260,
+            "fast UIA foreground_tree must stay strictly bounded, took {}ms",
+            fast_elapsed.as_millis()
+        );
         assert!(fast.controls.len() <= UIA_MAX_ELEMENTS);
+    }
+
+    #[test]
+    fn region_query_prunes_off_region_spatial_containers_only() {
+        let region = MonitorRect {
+            origin_x: 1200,
+            origin_y: 50,
+            width: 600,
+            height: 800,
+        };
+        let make = |control_type: &str, origin_x: i32, width: u32| UiaControlSnapshot {
+            name: "node".to_owned(),
+            automation_id: String::new(),
+            control_type: control_type.to_owned(),
+            bounds: MonitorRect {
+                origin_x,
+                origin_y: 100,
+                width,
+                height: 100,
+            },
+            is_enabled: true,
+            is_offscreen: false,
+        };
+        let off_region_ribbon = make("Pane", 0, 1000);
+        assert!(should_prune_spatial_subtree(
+            2,
+            Some(&off_region_ribbon),
+            Some(region)
+        ));
+        // Root nodes are never pruned.
+        assert!(!should_prune_spatial_subtree(
+            0,
+            Some(&off_region_ribbon),
+            Some(region)
+        ));
+        // Window nodes are never pruned.
+        let off_region_window = make("Window", 0, 1000);
+        assert!(!should_prune_spatial_subtree(
+            1,
+            Some(&off_region_window),
+            Some(region)
+        ));
+        // Intersecting containers are expanded.
+        let intersecting_pane = make("Pane", 1300, 100);
+        assert!(!should_prune_spatial_subtree(
+            2,
+            Some(&intersecting_pane),
+            Some(region)
+        ));
+        // Zero-sized containers are not pruned (bounds unknown).
+        let zero_pane = make("Pane", 0, 0);
+        assert!(!should_prune_spatial_subtree(
+            2,
+            Some(&zero_pane),
+            Some(region)
+        ));
+        // Non-spatial-container control types are not pruned.
+        let off_region_text = make("Text", 0, 1000);
+        assert!(!should_prune_spatial_subtree(
+            2,
+            Some(&off_region_text),
+            Some(region)
+        ));
+        // Without a region no pruning happens.
+        assert!(!should_prune_spatial_subtree(
+            2,
+            Some(&off_region_ribbon),
+            None
+        ));
+        // Every documented spatial container type is eligible.
+        for control_type in SPATIAL_PRUNE_CONTAINER_TYPES {
+            let node = make(control_type, 0, 1000);
+            assert!(
+                should_prune_spatial_subtree(1, Some(&node), Some(region)),
+                "{control_type} should be pruned when off-region"
+            );
+        }
+        // Missing snapshot/read failure falls back to expanding.
+        assert!(!should_prune_spatial_subtree(2, None, Some(region)));
     }
 }

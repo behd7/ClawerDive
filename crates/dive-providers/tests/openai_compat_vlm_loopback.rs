@@ -470,6 +470,24 @@ fn single_tool_session() -> RealtimeSessionConfig {
     }
 }
 
+/// Minimal structurally-valid JPEG declaring the given pixel size so
+/// `dive_core::jpeg_dimensions` can annotate image captions.
+fn tiny_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xD8];
+    bytes.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+    bytes.extend_from_slice(&[0u8; 14]);
+    bytes.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x45]);
+    bytes.extend_from_slice(&[0u8; 67]);
+    bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B]);
+    bytes.push(8);
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.push(1);
+    bytes.extend_from_slice(&[0x01, 0x11, 0x00]);
+    bytes.extend_from_slice(&[0xFF, 0xD9]);
+    bytes
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn next_request_options_one_shot_overrides_notes_and_cancel() {
     let (port, mut requests) = spawn_scripted_server(vec![
@@ -777,8 +795,8 @@ async fn extra_images_send_once_compress_in_history_and_redact_wire() {
         .await
         .expect("connect");
     let (sender, mut events): (RealtimeSender, _) = connection.split();
-    let main_jpeg = vec![0xFF, 0xD8, 0x11, 0x22, 0x33, 0xFF, 0xD9];
-    let zoom_jpeg = vec![0xFF, 0xD8, 0x44, 0x55, 0x66, 0x77, 0xFF, 0xD9];
+    let main_jpeg = tiny_jpeg(1280, 800);
+    let zoom_jpeg = tiny_jpeg(760, 408);
     sender
         .send_image_jpeg(main_jpeg.clone())
         .await
@@ -819,16 +837,24 @@ async fn extra_images_send_once_compress_in_history_and_redact_wire() {
     let main_text = parts1[0]["text"].as_str().expect("main text");
     assert!(main_text.contains("看这里"));
     assert!(main_text.contains("请看局部放大图"));
+    assert!(main_text.contains("[当前截图尺寸: 1280x800 像素"));
+    assert!(main_text.contains("使用 desktop_click 的 image_xy 可直接填图上像素坐标"));
     let primary_url = parts1[1]["image_url"]["url"].as_str().expect("primary url");
     let zoom_url = parts1[3]["image_url"]["url"].as_str().expect("zoom url");
     assert!(primary_url.starts_with("data:image/jpeg;base64,"));
     assert!(zoom_url.starts_with("data:image/jpeg;base64,"));
     assert_ne!(primary_url, zoom_url);
     assert_eq!(parts1[2]["type"], "text");
-    assert!(parts1[2]["text"]
-        .as_str()
-        .expect("caption")
-        .contains("SoM 局部放大：色块 1"));
+    let zoom_caption = parts1[2]["text"].as_str().expect("caption");
+    assert!(zoom_caption.contains("SoM 局部放大：色块 1"));
+    assert!(zoom_caption.contains("[局部放大图分辨率: 760x408 像素"));
+    assert!(zoom_caption.contains("仅供看清细节与核对编号"));
+    assert!(zoom_caption.contains("请勿填局部图坐标"));
+    assert!(zoom_caption.contains("全屏 image_xy 或工具返回的 marks 坐标"));
+    assert!(
+        !zoom_caption.contains("可直接填图上像素坐标"),
+        "extra image caption must not tell the VLM to use local crop coordinates"
+    );
     assert!(!body1.to_string().contains("空图应跳过"));
     collect_until_response_done(&mut events).await;
 
@@ -900,7 +926,7 @@ async fn extra_images_attach_to_tool_observation_and_restore_next_turn() {
         .expect("connect");
     let (sender, mut events): (RealtimeSender, _) = connection.split();
     sender
-        .send_image_jpeg(vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9])
+        .send_image_jpeg(tiny_jpeg(1280, 800))
         .await
         .expect("send main image");
     sender.send_text("点击", true).await.expect("send text");
@@ -915,7 +941,7 @@ async fn extra_images_attach_to_tool_observation_and_restore_next_turn() {
             observation_note: Some("局部放大见附图".to_owned()),
             extra_images: vec![ExtraImage {
                 caption: "放大图 A".to_owned(),
-                jpeg_bytes: vec![0xFF, 0xD8, 0xCC, 0xDD, 0xFF, 0xD9],
+                jpeg_bytes: tiny_jpeg(760, 408),
             }],
         })
         .await
@@ -946,15 +972,23 @@ async fn extra_images_attach_to_tool_observation_and_restore_next_turn() {
     let observation_text = parts2[0]["text"].as_str().expect("observation text");
     assert!(observation_text.contains("这是操作后的最新屏幕截图"));
     assert!(observation_text.contains("局部放大见附图"));
+    assert!(observation_text.contains("[当前截图尺寸: 1280x800 像素"));
+    assert!(observation_text.contains("使用 desktop_click 的 image_xy 可直接填图上像素坐标"));
     assert!(parts2[1]["image_url"]["url"]
         .as_str()
         .expect("main url")
         .starts_with("data:image/jpeg;base64,"));
     assert_eq!(parts2[2]["type"], "text");
-    assert!(parts2[2]["text"]
-        .as_str()
-        .expect("caption")
-        .contains("放大图 A"));
+    let zoom_caption = parts2[2]["text"].as_str().expect("caption");
+    assert!(zoom_caption.contains("放大图 A"));
+    assert!(zoom_caption.contains("[局部放大图分辨率: 760x408 像素"));
+    assert!(zoom_caption.contains("仅供看清细节与核对编号"));
+    assert!(zoom_caption.contains("请勿填局部图坐标"));
+    assert!(zoom_caption.contains("全屏 image_xy 或工具返回的 marks 坐标"));
+    assert!(
+        !zoom_caption.contains("可直接填图上像素坐标"),
+        "extra observation image caption must not advertise local crop coordinates"
+    );
     assert!(parts2[3]["image_url"]["url"]
         .as_str()
         .expect("zoom url")

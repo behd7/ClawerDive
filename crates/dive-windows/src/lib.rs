@@ -10,6 +10,7 @@ pub mod error;
 pub mod input;
 pub mod kill_switch;
 pub mod overlay;
+pub mod ppt;
 pub mod uia;
 pub mod uia_matcher;
 #[cfg(target_os = "windows")]
@@ -44,6 +45,13 @@ pub use overlay::{
     OverlayController, OverlayRenderList, OverlayScene, RipplePrimitive, TrailDotPrimitive,
     TrailPoint, MAX_HIGHLIGHTS, MAX_RIPPLES, MAX_TRAIL_DOTS, RIPPLE_END_RADIUS,
     RIPPLE_START_RADIUS,
+};
+pub use ppt::{
+    is_none_color, ole_color_to_hex, parse_hex_to_ole_color, PptBridge, PptEditOp, PptEditOpResult,
+    PptEditReport, PptEditRequest, PptGradientSpec, PptGradientStop, PptGradientStyle,
+    PptShapeInfo, PptShapeKind, PptSlideLayout, PptSlideSnapshot, PptTextAlign, PptZOrder,
+    UnsupportedPptBridge, PPT_MAX_EDIT_OPS, PPT_MAX_GRADIENT_STOPS, PPT_MIN_GRADIENT_STOPS,
+    PPT_SHAPE_TEXT_MAX_CHARS,
 };
 pub use uia::{
     control_matches_query, filter_tree_snapshot, is_interactive_control_type_name,
@@ -113,6 +121,8 @@ pub fn restore_foreground_window(_hwnd: isize) -> Result<bool, WindowsError> {
 pub use win32::dpapi::Win32DpapiProtector;
 #[cfg(target_os = "windows")]
 pub use win32::overlay::Win32Overlay;
+#[cfg(target_os = "windows")]
+pub use win32::ppt::Win32PptBridge;
 
 pub mod ocr;
 pub use ocr::{

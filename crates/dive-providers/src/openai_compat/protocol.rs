@@ -463,8 +463,9 @@ pub(crate) fn user_message(text: &str, jpeg: Option<&[u8]>) -> Value {
 ///    carries readable dimensions);
 /// 2. primary `image_url` part (when `primary_jpeg` is set);
 /// 3. for each non-empty extra image: a caption text part (caption plus
-///    `[局部图尺寸: ...]` when dimensions are readable) followed by its
-///    `image_url` part.
+///    `[局部放大图分辨率: ...]` clarifying the zoom-image coordinates must NOT
+///    be used as full-screen `image_xy` when dimensions are readable) followed
+///    by its `image_url` part.
 ///
 /// Empty `jpeg_bytes` entries are skipped safely. Without any usable image
 /// this returns the legacy plain string content message.
@@ -512,11 +513,11 @@ fn extra_image_caption_part(image: &ExtraImage) -> Value {
             caption.push('\n');
         }
         caption.push_str(&format!(
-            "[局部图尺寸: {width}x{height} 像素，使用 desktop_click 的 image_xy 可直接填图上像素坐标 [x, y]]"
+            "[局部放大图分辨率: {width}x{height} 像素，仅供看清细节与核对编号；调用 desktop_click/desktop_scroll 时请勿填局部图坐标，务必填写全屏 image_xy 或工具返回的 marks 坐标]"
         ));
     }
     if caption.is_empty() {
-        caption.push_str("附加局部图");
+        caption.push_str("附加局部放大图（仅供看清细节，点击请使用全屏 image_xy 或 marks 坐标）");
     }
     json!({"type": "text", "text": caption})
 }
@@ -1100,6 +1101,7 @@ mod tests {
         let main_text = parts[0]["text"].as_str().expect("main text");
         assert!(main_text.contains("请看主图与局部放大"));
         assert!(main_text.contains("1280x800"));
+        assert!(main_text.contains("使用 desktop_click 的 image_xy 可直接填图上像素坐标 [x, y]"));
         assert!(parts[1]["image_url"]["url"]
             .as_str()
             .expect("primary url")
@@ -1107,13 +1109,23 @@ mod tests {
         let caption_text = parts[2]["text"].as_str().expect("extra caption");
         assert!(caption_text.contains("SoM 局部放大：色块 1"));
         assert!(caption_text.contains("600x900"));
-        assert!(caption_text.contains("局部图尺寸"));
+        assert!(caption_text.contains("局部放大图分辨率"));
+        assert!(caption_text.contains("仅供看清细节与核对编号"));
+        assert!(caption_text.contains("请勿填局部图坐标"));
+        assert!(caption_text.contains("全屏 image_xy 或工具返回的 marks 坐标"));
+        assert!(!caption_text.contains("可直接填图上像素坐标"));
         assert!(parts[3]["image_url"]["url"]
             .as_str()
             .expect("zoom url")
             .starts_with("data:image/jpeg;base64,"));
         // Empty-bytes entry skipped; caption-only entry falls back safely.
-        assert_eq!(parts[4]["text"].as_str(), Some("附加局部图"));
+        let fallback_caption = parts[4]["text"].as_str().expect("fallback caption");
+        assert_eq!(
+            fallback_caption,
+            "附加局部放大图（仅供看清细节，点击请使用全屏 image_xy 或 marks 坐标）"
+        );
+        assert!(fallback_caption.contains("全屏 image_xy 或 marks 坐标"));
+        assert!(!fallback_caption.contains("可直接填图上像素坐标"));
         assert!(parts[5]["image_url"]["url"]
             .as_str()
             .expect("third url")
